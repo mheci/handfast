@@ -89,6 +89,12 @@ impl ClipboardPlugin {
             .await
             .map_err(|error| PluginError::Backend(error.to_string()))?;
         if !self.should_publish(text.as_deref()) {
+            // A cleared clipboard ends the previous selection. Forget both
+            // markers so copying the same text again is a fresh local change.
+            if text.as_deref().is_none_or(str::is_empty) {
+                self.last_sent = None;
+                self.last_applied = None;
+            }
             return Ok(None);
         }
         let text = text.unwrap_or_default();
@@ -232,6 +238,16 @@ mod tests {
             DeviceName::new("Test"),
             DeviceType::Desktop,
         )
+    }
+
+    async fn write_clipboard(desktop: &handfast_desktop::Desktop, text: &str) {
+        desktop
+            .clipboard
+            .as_ref()
+            .expect("the mock clipboard")
+            .write_text(text)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -471,6 +487,49 @@ mod tests {
 
         let output = plugin.on_tick(&mut ctx).await.unwrap();
         assert!(output.packets.is_empty(), "the applied text is not echoed");
+    }
+
+    #[tokio::test]
+    async fn local_change_before_first_tick_after_inbound_is_sent() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = ClipboardPlugin::new();
+        plugin
+            .on_packet(&mut ctx, &clipboard_packet("remote").unwrap())
+            .await
+            .unwrap();
+        write_clipboard(&desktop, "new local text").await;
+        let output = plugin.on_tick(&mut ctx).await.unwrap();
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].body["content"], json!("new local text"));
+        assert!(plugin.on_tick(&mut ctx).await.unwrap().packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn returning_to_previous_text_after_empty_selection_is_sent() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        write_clipboard(&desktop, "original").await;
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = ClipboardPlugin::new();
+        plugin.on_connect(&mut ctx).await.unwrap();
+        write_clipboard(&desktop, "").await;
+        assert!(plugin.on_tick(&mut ctx).await.unwrap().packets.is_empty());
+        write_clipboard(&desktop, "original").await;
+        let output = plugin.on_tick(&mut ctx).await.unwrap();
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].body["content"], json!("original"));
     }
 
     #[test]

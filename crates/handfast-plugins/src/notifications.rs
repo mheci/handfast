@@ -1,5 +1,7 @@
 //! Notifications plugin.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use handfast_desktop::Notification;
 use handfast_proto::{types, DeviceId, Packet};
@@ -13,6 +15,8 @@ use crate::roster;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
+// Bound memory and disconnect work even if a paired peer sends unbounded ids.
+const MAX_POSTED: usize = 256;
 
 /// A parsed `kdeconnect.notification` body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +116,7 @@ fn raw_id(id: &str) -> &str {
 /// place the session sends from.
 #[derive(Debug, Default)]
 pub struct NotificationsPlugin {
-    posted: Vec<String>,
+    posted: HashSet<String>,
     pending: Vec<Packet>,
 }
 
@@ -145,9 +149,9 @@ fn valid_key(value: &str) -> bool {
 impl NotificationsPlugin {
     /// Create a notifications plugin.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            posted: Vec::new(),
+            posted: HashSet::new(),
             pending: Vec::new(),
         }
     }
@@ -260,12 +264,17 @@ impl NotificationsPlugin {
         let mut accepted_replies: Vec<String> = Vec::new();
         match incoming {
             Incoming::Post(notification) => {
+                if let Some(id) = notification.id.as_ref() {
+                    if !self.posted.contains(id) && self.posted.len() >= MAX_POSTED {
+                        return Ok(warn(format!("notification limit of {MAX_POSTED} reached")));
+                    }
+                }
                 notifier
                     .notify(&notification)
                     .await
                     .map_err(|error| PluginError::Backend(error.to_string()))?;
                 if let Some(id) = notification.id.clone() {
-                    self.posted.push(id);
+                    self.posted.insert(id);
                 }
                 if notification.reply_id.is_some() {
                     // The notifier shows a reply prompt for this notification;
@@ -273,10 +282,13 @@ impl NotificationsPlugin {
                     accepted_replies.push(notification.id.clone().unwrap_or_default());
                 }
             }
-            Incoming::Cancel(id) => notifier
-                .close(&id)
-                .await
-                .map_err(|error| PluginError::Backend(error.to_string()))?,
+            Incoming::Cancel(id) => {
+                notifier
+                    .close(&id)
+                    .await
+                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                self.posted.remove(&id);
+            }
         }
         let mut output = PluginOutput::new();
         for id in accepted_replies {
@@ -465,6 +477,39 @@ mod tests {
             assert!(output.packets.is_empty());
         }
         assert!(mock.notifications().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notification_tracking_is_bounded_and_cancel_frees_capacity() {
+        let mock = MockDesktop::new();
+        let device = device();
+        let mut plugin = NotificationsPlugin::new();
+        for index in 0..MAX_POSTED {
+            dispatch(
+                &mut plugin,
+                &device,
+                &mock,
+                &post_with(&format!("id-{index}")),
+            )
+            .await;
+        }
+        // Repeated updates to an existing notification do not consume slots.
+        dispatch(&mut plugin, &device, &mock, &post_with("id-0")).await;
+        assert_eq!(plugin.posted.len(), MAX_POSTED);
+        let output = dispatch(&mut plugin, &device, &mock, &post_with("overflow")).await;
+        assert!(matches!(
+            output.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
+        assert_eq!(plugin.posted.len(), MAX_POSTED);
+        dispatch(&mut plugin, &device, &mock, &cancel("id-0")).await;
+        assert_eq!(plugin.posted.len(), MAX_POSTED - 1);
+        dispatch(&mut plugin, &device, &mock, &post_with("overflow")).await;
+        assert_eq!(plugin.posted.len(), MAX_POSTED);
+        assert!(plugin.posted.contains(&namespaced(&device, "overflow")));
     }
 
     #[test]
