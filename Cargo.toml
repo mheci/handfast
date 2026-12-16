@@ -23,7 +23,7 @@ repository = "https://github.com/mheci/handfast"
 [workspace.dependencies]
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
-fs4 = "1"
+fs4 = "1.1.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
