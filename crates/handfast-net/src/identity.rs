@@ -100,7 +100,7 @@ impl TlsIdentity {
     ///
     /// Fails when the provider cannot generate the key or the certificate.
     pub fn generate(device_id: DeviceId) -> Result<Self, TlsError> {
-        let key_pair = KeyPair::generate()
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|error| TlsError::Certificate(format!("key generation: {error}")))?;
 
         let mut params = CertificateParams::default();
@@ -503,7 +503,8 @@ mod tests {
     }
 
     fn certificate_with(common_names: &[&str]) -> Vec<u8> {
-        let key_pair = KeyPair::generate().expect("ring generates an ECDSA P-256 key");
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("ring generates an ECDSA P-256 key");
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
         for common_name in common_names {
@@ -520,7 +521,8 @@ mod tests {
     }
 
     fn certificate_without_common_name() -> Vec<u8> {
-        let key_pair = KeyPair::generate().expect("ring generates an ECDSA P-256 key");
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("ring generates an ECDSA P-256 key");
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
         params
@@ -535,7 +537,8 @@ mod tests {
     }
 
     fn certificate_with_foreign_issuer_and_expired_window(common_name: &str) -> Vec<u8> {
-        let issuer_key = KeyPair::generate().expect("ring generates an ECDSA P-256 key");
+        let issuer_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("ring generates an ECDSA P-256 key");
         let mut issuer_params = CertificateParams::default();
         issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         issuer_params.distinguished_name = DistinguishedName::new();
@@ -544,7 +547,8 @@ mod tests {
             .push(DnType::CommonName, "Test issuer");
         let issuer = Issuer::from_params(&issuer_params, &issuer_key);
 
-        let key_pair = KeyPair::generate().expect("ring generates an ECDSA P-256 key");
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("ring generates an ECDSA P-256 key");
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
         params

@@ -96,8 +96,10 @@ async fn assert_loopback(
     version: &'static rustls::SupportedProtocolVersion,
     expected: ProtocolVersion,
 ) {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let key_pair = KeyPair::generate().expect("ring generates an ECDSA P-256 key");
+    let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .expect("ring generates an ECDSA P-256 key");
     let mut params = CertificateParams::new(vec!["localhost".to_string()])
         .expect("localhost is a valid subject alternative name");
     params.distinguished_name = DistinguishedName::new();

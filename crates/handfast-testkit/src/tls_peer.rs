@@ -82,7 +82,7 @@ struct TestCredentials {
 
 impl TestCredentials {
     fn ecdsa(device_id: &str) -> Result<Self> {
-        let key_pair = KeyPair::generate()
+        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .map_err(|error| TestkitError::Protocol(format!("key generation: {error}")))?;
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
@@ -690,6 +690,7 @@ fn config(
     }
 }
 
+#[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
