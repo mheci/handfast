@@ -465,7 +465,8 @@ impl Store {
         let key = Self::plugin_key(device_id, plugin);
         let read = self.database.begin_read()?;
         let table = read.open_table(PLUGIN_STATE)?;
-        Ok(table.get(key.as_str())?.map(|value| value.value() != 0))
+        let enabled = table.get(key.as_str())?.map(|value| value.value() != 0);
+        Ok(enabled)
     }
 
     /// Read a setting.
@@ -476,7 +477,8 @@ impl Store {
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         let read = self.database.begin_read()?;
         let table = read.open_table(SETTINGS)?;
-        Ok(table.get(key)?.map(|value| value.value().to_string()))
+        let setting = table.get(key)?.map(|value| value.value().to_string());
+        Ok(setting)
     }
 
     /// Write a setting.
