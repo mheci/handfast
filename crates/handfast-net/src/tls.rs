@@ -36,6 +36,9 @@ use crate::identity::TlsIdentity;
 const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
 
+// rustls 0.23.48+ deprecates ring::default_provider for lacking post-quantum
+// KX; KDE Connect negotiates classical TLS 1.2/1.3 over ring.
+#[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
