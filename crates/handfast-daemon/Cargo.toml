@@ -16,7 +16,7 @@ gui = ["dep:eframe"]
 
 [dependencies]
 clap.workspace = true
-eframe = { version = "0.33", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "default_fonts",
     "glow",

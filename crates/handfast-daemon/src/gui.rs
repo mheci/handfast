@@ -240,11 +240,11 @@ impl HandfastApp {
         let _ = self.commands.send(command);
     }
 
-    fn draw(&mut self, ctx: &egui::Context) {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         while let Ok(state) = self.states.try_recv() {
             self.state = state;
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.header(ui);
                 ui.separator();
@@ -450,9 +450,9 @@ impl HandfastApp {
 }
 
 impl eframe::App for HandfastApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.draw(ctx);
-        ctx.request_repaint_after(POLL_INTERVAL);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+        ui.ctx().request_repaint_after(POLL_INTERVAL);
     }
 }
 
