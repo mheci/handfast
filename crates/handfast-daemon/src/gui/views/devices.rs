@@ -1,4 +1,4 @@
-//! View 2: Devices & Pairing Management â€” incoming & outbound SAS verification,
+//! View 2: Devices & Pairing Management Ã¢â‚¬â€ incoming & outbound SAS verification,
 //! paired TLS certificate directory with two-step unpair, custom ping & ring,
 //! search/filter, nearby discovered LAN peers, and `advanced_mode` diagnostics.
 
@@ -128,11 +128,9 @@ fn search_and_ping_bar(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&app.devices_view.search_edit)
                     .label("Filter paired and nearby devices")
-                    .placeholder("Search devices by name, form factor, or Device IDâ€¦")
+                    .placeholder("Search devices by name, form factor, or Device IDÃ¢â‚¬Â¦")
                     .width(None)
                     .leading_icon(&glyphs::SEARCH)
-                    .clear_button()
-                    .clear_button_label("Clear device filter")
                     .on_edit(|s: &mut HandfastApp| &mut s.devices_view.search_edit)
                     .build(k),
             ),
@@ -141,10 +139,8 @@ fn search_and_ping_bar(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&app.devices_view.custom_ping_edit)
                     .label("Optional custom ping message")
-                    .placeholder("Optional custom message sent with Pingâ€¦")
+                    .placeholder("Optional custom message sent with PingÃ¢â‚¬Â¦")
                     .width(None)
-                    .clear_button()
-                    .clear_button_label("Clear custom ping message")
                     .on_edit(|s: &mut HandfastApp| &mut s.devices_view.custom_ping_edit)
                     .build(k),
             ),
@@ -361,7 +357,7 @@ fn pending_pairings_section(app: &HandfastApp, k: &Kit, pending: &[PairingSummar
                     .flex_wrap()
                     .child(
                         text(format!(
-                            "ID: {}  â€¢  SHA-256: {}",
+                            "ID: {}  Ã¢â‚¬Â¢  SHA-256: {}",
                             req.device_id, req.fingerprint
                         ))
                         .font(k.ty.mono)
@@ -478,7 +474,7 @@ fn render_paired_device_row(
     if advanced_mode {
         badges = badges.child(widgets::status_pill(
             k,
-            "Protocol v8 â€¢ TLS 1.3",
+            "Protocol v8 Ã¢â‚¬Â¢ TLS 1.3",
             Tone::Info,
         ));
     }
@@ -501,7 +497,7 @@ fn render_paired_device_row(
         }
     } else {
         telemetry_row = telemetry_row.child(
-            text("Certificate pinned â€¢ Waiting for LAN reconnection")
+            text("Certificate pinned Ã¢â‚¬Â¢ Waiting for LAN reconnection")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         );
@@ -739,7 +735,7 @@ fn nearby_unpaired_section(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -
 
     if unpaired.is_empty() {
         let hint = if app.prefs.advanced_mode {
-            "No unpaired peers currently connected on UDP 1716 / TCP 1716â€“1764. Ensure both devices share the same subnet and UDP/TCP 1716â€“1764 are permitted in Settings -> Firewall."
+            "No unpaired peers currently connected on UDP 1716 / TCP 1716Ã¢â‚¬â€œ1764. Ensure both devices share the same subnet and UDP/TCP 1716Ã¢â‚¬â€œ1764 are permitted in Settings -> Firewall."
         } else {
             "No unpaired KDE Connect devices currently discovered on your LAN. Open the KDE Connect app on your phone on the same Wi-Fi network."
         };

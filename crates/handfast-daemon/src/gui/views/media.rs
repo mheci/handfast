@@ -1,4 +1,4 @@
-//! View 5: MPRIS Media, System Volume, Remote Commands, SFTP & Contacts â€”
+//! View 5: MPRIS Media, System Volume, Remote Commands, SFTP & Contacts Ã¢â‚¬â€
 //! interactive MPRIS media deck with `can_seek`-gated position slider, loop &
 //! shuffle controls, per-sink remote system volume sliders & mute switches,
 //! one-click remote commands, zeroized on-demand SFTP credentials, and a
@@ -355,7 +355,7 @@ fn render_mpris_card(
         player.artist.as_deref().filter(|s| !s.trim().is_empty()),
         player.album.as_deref().filter(|s| !s.trim().is_empty()),
     ) {
-        (Some(ar), Some(al)) => format!("{ar}  â€¢  {al}"),
+        (Some(ar), Some(al)) => format!("{ar}  Ã¢â‚¬Â¢  {al}"),
         (Some(ar), None) => ar.to_owned(),
         (None, Some(al)) => al.to_owned(),
         (None, None) => format!("Player: {}", player.player),
@@ -1118,7 +1118,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
             let pw_display = if revealed {
                 creds.password.clone()
             } else {
-                "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢".to_string()
+                "Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢".to_string()
             };
             let pw_copy = creds.password.clone();
 
@@ -1170,10 +1170,13 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
                     .justify_between()
                     .flex_wrap()
                     .child(
-                        text(format!("User: {}  â€¢  Password: {pw_display}", creds.user))
-                            .font(k.ty.mono)
-                            .color(k.c.text_base)
-                            .selectable(revealed),
+                        text(format!(
+                            "User: {}  Ã¢â‚¬Â¢  Password: {pw_display}",
+                            creds.user
+                        ))
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .selectable(revealed),
                     )
                     .child(
                         row()
@@ -1245,10 +1248,10 @@ fn render_virtual_contact_row(app: &HandfastApp, is_dark: bool, idx: usize) -> E
 
     let mut details = Vec::new();
     if !contact.phones.is_empty() {
-        details.push(contact.phones.join(" â€¢ "));
+        details.push(contact.phones.join(" Ã¢â‚¬Â¢ "));
     }
     if !contact.emails.is_empty() {
-        details.push(contact.emails.join(" â€¢ "));
+        details.push(contact.emails.join(" Ã¢â‚¬Â¢ "));
     }
     let subtitle = if details.is_empty() {
         format!("UID: {}", contact.uid)
@@ -1344,11 +1347,9 @@ fn render_contacts_card(
 
     let search = TextInput::new(&app.media_view.contacts_search_edit)
         .label("Search synchronized contacts by name, phone, or email")
-        .placeholder("Filter contacts by name, phone number, or emailâ€¦")
+        .placeholder("Filter contacts by name, phone number, or emailÃ¢â‚¬Â¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .clear_button_label("Clear contact search")
         .on_edit(|s: &mut HandfastApp| &mut s.media_view.contacts_search_edit)
         .build(k);
 

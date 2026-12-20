@@ -37,7 +37,7 @@ tracing-subscriber.workspace = true
 ureq.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e4fb82817c21cc588fb3e358fd97b700a3b9e56b", default-features = false, features = [
+rune = { version = "=0.0.1", git = "https://github.com/anomalyco/rune", rev = "e4fb82817c21cc588fb3e358fd97b700a3b9e56b", default-features = false, features = [
     "a11y-tree",
     "accessibility",
     "autohint",
@@ -61,7 +61,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "e4fb82817c21cc588fb3e
     "wgsl-compiler",
     "x11",
 ], optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e4fb82817c21cc588fb3e358fd97b700a3b9e56b", default-features = false, features = [
+rune-kit = { version = "=0.0.1", git = "https://github.com/anomalyco/rune", rev = "e4fb82817c21cc588fb3e358fd97b700a3b9e56b", default-features = false, features = [
     "extra-widgets",
     "menu",
     "shell-layout",

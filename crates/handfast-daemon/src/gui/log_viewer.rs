@@ -502,10 +502,9 @@ impl LogViewer {
                 col().grow(1.0).min_w(200.0).child(
                     TextInput::new(&viewer.search_edit)
                         .label("Filter daemon logs")
-                        .placeholder("Filter log lines by keyword, plugin, or eventâ€¦")
+                        .placeholder("Filter log lines by keyword, plugin, or eventÃ¢â‚¬Â¦")
                         .width(None)
                         .leading_icon(&glyphs::SEARCH)
-                        .clear_button()
                         .on_edit(|s: &mut HandfastApp| &mut s.log_viewer.search_edit)
                         .on_change(|s: &mut HandfastApp, _tx: &mut Tx| {
                             s.log_viewer.sync_search_from_edit();
@@ -676,7 +675,7 @@ mod tests {
                 _ => "ERROR",
             };
             big.push_str(&format!(
-                "2026-12-19T20:27:02.000000Z {lvl:>5} line-{idx:04} device=Pixelâ€¢Î±Î²Î³ payload=ok\n"
+                "2026-12-19T20:27:02.000000Z {lvl:>5} line-{idx:04} device=PixelÃ¢â‚¬Â¢ÃŽÂ±ÃŽÂ²ÃŽÂ³ payload=ok\n"
             ));
         }
         std::fs::write(&path, big.as_bytes()).expect("write large log");

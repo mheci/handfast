@@ -1,4 +1,4 @@
-//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock â€”
+//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock Ã¢â‚¬â€
 //! sub-pixel-accumulating virtual touchpad & normalized `[-1000..1000]` laser
 //! presenter canvas, pointer sensitivity slider, mouse buttons/hold/scroll,
 //! slide remote, remote keyboard with sticky `Ctrl`/`Alt`/`Shift`/`Super`
@@ -551,11 +551,9 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
     let dev_submit = device_id.clone();
     let text_input = TextInput::new(&r.text_input_edit)
         .label("Text string to type on remote peer")
-        .placeholder("Type text or shortcut letter and press Enter to dispatchâ€¦")
+        .placeholder("Type text or shortcut letter and press Enter to dispatchÃ¢â‚¬Â¦")
         .width(None)
         .leading_icon(&glyphs::KEYBOARD)
-        .clear_button()
-        .clear_button_label("Clear remote keyboard text")
         .on_edit(|s: &mut HandfastApp| &mut s.remote_input_view.text_input_edit)
         .on_submit(move |s: &mut HandfastApp, _tx: &mut Tx| {
             dispatch_remote_text(s, dev_submit.clone());
@@ -622,7 +620,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
     widgets::section_card(
         k,
         "Remote Keyboard & Special Keys",
-        Some("Send UTF-8 text, sticky modifier combinations, navigation keys, and F1â€“F12"),
+        Some("Send UTF-8 text, sticky modifier combinations, navigation keys, and F1Ã¢â‚¬â€œF12"),
         None,
         body,
     )

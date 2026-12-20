@@ -1,4 +1,4 @@
-//! View 3: Share & Drag-and-Drop Transfers â€” external file/folder/text/URL dropzone,
+//! View 3: Share & Drag-and-Drop Transfers Ã¢â‚¬â€ external file/folder/text/URL dropzone,
 //! native XDG portal file & folder pickers, `Ctrl+V` quick-share clipboard, text &
 //! validated URL push cards, active in-flight transfer progress with per-transfer
 //! `CancelTransfer` & multi-file batch `Cancel Remaining`, and bounded 50-item history.
@@ -161,7 +161,7 @@ fn dropzone_and_pickers_card(
     let drop_title = if hovering {
         match target_name {
             Some(peer) => format!("Release to Stream {count} Item(s) to {peer}"),
-            None => format!("Drop {count} Item(s) â€” Connect a Peer First"),
+            None => format!("Drop {count} Item(s) Ã¢â‚¬â€ Connect a Peer First"),
         }
     } else {
         match target_name {
@@ -190,7 +190,7 @@ fn dropzone_and_pickers_card(
         )
         .child(
             text(
-                "Encrypted TLS 1.3 payload streaming  â€¢  Press Ctrl+V outside text fields to quick-share clipboard",
+                "Encrypted TLS 1.3 payload streaming  Ã¢â‚¬Â¢  Press Ctrl+V outside text fields to quick-share clipboard",
             )
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
@@ -199,7 +199,7 @@ fn dropzone_and_pickers_card(
         );
 
     let id_files = target_id.clone();
-    let pick_files_btn = Button::new("Choose Filesâ€¦")
+    let pick_files_btn = Button::new("Choose FilesÃ¢â‚¬Â¦")
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SHARE)
@@ -213,7 +213,7 @@ fn dropzone_and_pickers_card(
         .key("share-choose-files");
 
     let id_folder = target_id;
-    let pick_folder_btn = Button::new("Choose Folderâ€¦")
+    let pick_folder_btn = Button::new("Choose FolderÃ¢â‚¬Â¦")
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
@@ -339,7 +339,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let text_area = TextArea::new(&app.share_view.text_edit)
         .label("Text payload to send to peer")
-        .placeholder("Type or paste text snippet (Ctrl+Enter to send to peer)â€¦")
+        .placeholder("Type or paste text snippet (Ctrl+Enter to send to peer)Ã¢â‚¬Â¦")
         .width(None)
         .rows(4)
         .return_inserts_newline(true)
@@ -405,8 +405,6 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
         .label("URL to open on peer browser")
         .placeholder("https://example.com or mailto:hello@example.com")
         .width(None)
-        .clear_button()
-        .clear_button_label("Clear URL draft")
         .invalid(url_invalid)
         .on_edit(|s: &mut HandfastApp| &mut s.share_view.url_edit)
         .on_submit(|s: &mut HandfastApp, _tx: &mut Tx| {
@@ -591,7 +589,7 @@ fn render_transfer_row(k: &Kit, snapshot: &GuiSnapshot, tr: &TransferSummary) ->
                                 .truncate(),
                         )
                         .child(
-                            text(format!("â€¢ {peer_name}"))
+                            text(format!("Ã¢â‚¬Â¢ {peer_name}"))
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted)
                                 .truncate(),
@@ -668,7 +666,7 @@ fn history_card(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -> El {
                                     .truncate(),
                             )
                             .child(
-                                text(format!("â†’ {peer_name}"))
+                                text(format!("Ã¢â€ â€™ {peer_name}"))
                                     .font(k.ty.text_xsmall)
                                     .color(k.c.text_muted)
                                     .truncate(),

@@ -1,7 +1,7 @@
-//! View 7: All-31-Plugins Feature Inclusions & Wire Capability Inspector â€”
+//! View 7: All-31-Plugins Feature Inclusions & Wire Capability Inspector Ã¢â‚¬â€
 //! global defaults vs per-paired-device override scope, bulk `Enable All Supported`
 //! & `Reset Scope Overrides`, 6 functional category tabs, 5 status filters,
-//! visual-restraint semantic badges (warnings/faults/overrides only â€” zero
+//! visual-restraint semantic badges (warnings/faults/overrides only Ã¢â‚¬â€ zero
 //! redundant green pill clutter), hot-toggled switches, and `advanced_mode`
 //! wire packet drawers.
 
@@ -590,7 +590,7 @@ fn render_scope_and_bulk_card(
         k,
         if override_count > 0 {
             format!(
-                "{active_count} / {} Enabled â€¢ {override_count} Overridden",
+                "{active_count} / {} Enabled Ã¢â‚¬Â¢ {override_count} Overridden",
                 all_rows.len()
             )
         } else {
@@ -635,12 +635,10 @@ fn render_filters_card(app: &HandfastApp, k: &Kit) -> El {
     let search = TextInput::new(&app.plugins_view.search_edit)
         .label("Search 31 KDE Connect plugins by name, feature, adapter, or wire packet")
         .placeholder(
-            "Filter plugins by feature, canonical name, OS adapter, or kdeconnect.* packetâ€¦",
+            "Filter plugins by feature, canonical name, OS adapter, or kdeconnect.* packetÃ¢â‚¬Â¦",
         )
         .width(None)
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .clear_button_label("Clear plugin search")
         .on_edit(|s: &mut HandfastApp| &mut s.plugins_view.search_edit)
         .build(k);
 
@@ -870,7 +868,7 @@ fn render_plugin_row_card(
                 .gap(2.0)
                 .child(
                     text(format!(
-                        "id: {}  â€¢  adapter: {}  â€¢  category: {}",
+                        "id: {}  Ã¢â‚¬Â¢  adapter: {}  Ã¢â‚¬Â¢  category: {}",
                         slot.name,
                         slot.requirement,
                         PluginCategory::classify(&slot.name).label()

@@ -457,8 +457,6 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             .label("Advertised desktop device name")
             .placeholder("OS hostname (default)")
             .width(None)
-            .clear_button()
-            .clear_button_label("Reset advertised device name")
             .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.device_name_edit)
             .on_change(|s: &mut HandfastApp, _tx: &mut Tx| {
                 s.settings_view.draft.mark_edited_from_inputs();
@@ -485,7 +483,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             ),
         )
         .child(
-            Button::new("Browse Downloadsâ€¦")
+            Button::new("Browse DownloadsÃ¢â‚¬Â¦")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .icon(&glyphs::FOLDER_OPEN)
@@ -515,7 +513,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&draft.contacts_directory_edit)
                     .label("Contacts vCard directory")
-                    .placeholder("Optional local .vcf folder for [contacts] exportâ€¦")
+                    .placeholder("Optional local .vcf folder for [contacts] exportÃ¢â‚¬Â¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| {
                         &mut s.settings_view.draft.contacts_directory_edit
@@ -527,7 +525,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             ),
         )
         .child(
-            Button::new("Browse vCard Folderâ€¦")
+            Button::new("Browse vCard FolderÃ¢â‚¬Â¦")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .icon(&glyphs::FOLDER_OPEN)
@@ -679,7 +677,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().w(120.0).child(
                 TextInput::new(&draft.new_cmd_key_edit)
                     .label("New RunCommand key")
-                    .placeholder("New keyâ€¦")
+                    .placeholder("New keyÃ¢â‚¬Â¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_key_edit)
                     .build(k),
@@ -689,7 +687,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(1.0).min_w(150.0).child(
                 TextInput::new(&draft.new_cmd_name_edit)
                     .label("New RunCommand display name")
-                    .placeholder("Display nameâ€¦")
+                    .placeholder("Display nameÃ¢â‚¬Â¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_name_edit)
                     .build(k),
@@ -699,14 +697,14 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(2.0).min_w(200.0).child(
                 TextInput::new(&draft.new_cmd_command_edit)
                     .label("New RunCommand executable and args")
-                    .placeholder("Direct executable + args (no shell)â€¦")
+                    .placeholder("Direct executable + args (no shell)Ã¢â‚¬Â¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_command_edit)
                     .build(k),
             ),
         )
         .child(
-            Button::new("Pick Exeâ€¦")
+            Button::new("Pick ExeÃ¢â‚¬Â¦")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
@@ -769,7 +767,7 @@ fn render_send_notifications_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(1.0).min_w(200.0).child(
                 TextInput::new(&draft.new_notif_app_edit)
                     .label("Desktop app name to allowlist for notification forwarding")
-                    .placeholder("Add desktop app name (e.g. Firefox, Slack, Thunderbird)â€¦")
+                    .placeholder("Add desktop app name (e.g. Firefox, Slack, Thunderbird)Ã¢â‚¬Â¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_notif_app_edit)
                     .on_submit(|s: &mut HandfastApp, _tx: &mut Tx| {
@@ -990,7 +988,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
         None => ("Not Queried", Tone::Neutral),
     };
     let (fw_label, fw_tone) = match info.firewall_present {
-        Some(true) => ("Ports 1716â€“1764 Open", Tone::Success),
+        Some(true) => ("Ports 1716Ã¢â‚¬â€œ1764 Open", Tone::Success),
         Some(false) => ("Firewall Rules Missing", Tone::Warning),
         None => ("Firewall Unmanaged", Tone::Neutral),
     };
@@ -1086,7 +1084,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
     widgets::section_card(
         k,
         "Session Autostart & Linux Firewall",
-        Some("Manage ~/.config/systemd/user/handfast.service and UDP/TCP 1716â€“1764 rules"),
+        Some("Manage ~/.config/systemd/user/handfast.service and UDP/TCP 1716Ã¢â‚¬â€œ1764 rules"),
         Some(badges),
         body,
     )
@@ -1104,7 +1102,7 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
         && !sv.applying_update;
 
     let check_btn = Button::new(if sv.checking_updates {
-        "Checking Releasesâ€¦"
+        "Checking ReleasesÃ¢â‚¬Â¦"
     } else {
         "Check for Updates"
     })
@@ -1119,7 +1117,7 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
     .key("settings-check-updates");
 
     let apply_btn = Button::new(if sv.applying_update {
-        "Verifying SHA-256 & Applyingâ€¦"
+        "Verifying SHA-256 & ApplyingÃ¢â‚¬Â¦"
     } else {
         "Download, Verify & Install"
     })
@@ -1225,7 +1223,7 @@ fn render_doctor_card(app: &HandfastApp, k: &Kit) -> El {
     });
 
     let run_btn = Button::new(if sv.running_doctor {
-        "Running Doctorâ€¦"
+        "Running DoctorÃ¢â‚¬Â¦"
     } else {
         "Run Doctor"
     })

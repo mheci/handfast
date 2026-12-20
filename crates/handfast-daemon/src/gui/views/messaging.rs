@@ -1,4 +1,4 @@
-//! View 4: Mirrored Phone Notifications & SMS Studio â€” active notification
+//! View 4: Mirrored Phone Notifications & SMS Studio Ã¢â‚¬â€ active notification
 //! stream with remote action buttons, dismiss, and inline replies, plus a
 //! two-pane SMS/MMS studio with `resolve_contact_display_name` resolution,
 //! virtualized conversation threads (`El::virtual_rows`), MMS attachment
@@ -311,11 +311,9 @@ fn render_notifications_tab(
 
     let search_input = TextInput::new(&app.messaging_view.notif_search_edit)
         .label("Filter mirrored phone notifications")
-        .placeholder("Filter notifications by app, sender, or body textâ€¦")
+        .placeholder("Filter notifications by app, sender, or body textÃ¢â‚¬Â¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .clear_button_label("Clear notification filter")
         .on_edit(|s: &mut HandfastApp| &mut s.messaging_view.notif_search_edit)
         .build(k);
 
@@ -506,7 +504,7 @@ fn render_notification_card(
 
         let reply_input = TextInput::new(current_edit)
             .label(format!("Inline reply to {}", notif.title))
-            .placeholder(format!("Reply to {}â€¦", notif.title))
+            .placeholder(format!("Reply to {}Ã¢â‚¬Â¦", notif.title))
             .width(None)
             .on_edit(move |s: &mut HandfastApp| {
                 s.messaging_view
@@ -636,10 +634,8 @@ fn render_sms_composer_card(app: &HandfastApp, k: &Kit) -> El {
 
     let addr_input = TextInput::new(&app.messaging_view.compose_addresses_edit)
         .label("SMS recipient phone numbers")
-        .placeholder("Recipient phone number(s), comma-separated (e.g. +15550109999)â€¦")
+        .placeholder("Recipient phone number(s), comma-separated (e.g. +15550109999)Ã¢â‚¬Â¦")
         .width(None)
-        .clear_button()
-        .clear_button_label("Clear SMS recipients")
         .on_edit(|s: &mut HandfastApp| &mut s.messaging_view.compose_addresses_edit)
         .build(k);
 
@@ -653,7 +649,7 @@ fn render_sms_composer_card(app: &HandfastApp, k: &Kit) -> El {
 
     let body_area = TextArea::new(&app.messaging_view.compose_body_edit)
         .label("SMS message body")
-        .placeholder("Write SMS message (Ctrl+Enter to send)â€¦")
+        .placeholder("Write SMS message (Ctrl+Enter to send)Ã¢â‚¬Â¦")
         .width(None)
         .rows(3)
         .return_inserts_newline(true)
@@ -810,11 +806,9 @@ fn render_threads_pane(
 ) -> El {
     let search = TextInput::new(&app.messaging_view.sms_search_edit)
         .label("Search SMS threads by contact name, phone number, or snippet")
-        .placeholder("Filter threads by contact name, number, or textâ€¦")
+        .placeholder("Filter threads by contact name, number, or textÃ¢â‚¬Â¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .clear_button_label("Clear SMS thread filter")
         .on_edit(|s: &mut HandfastApp| &mut s.messaging_view.sms_search_edit)
         .build(k);
 

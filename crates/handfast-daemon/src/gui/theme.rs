@@ -206,6 +206,8 @@ pub fn build_kit(dark: bool) -> Kit {
     let mut kit = Kit::from_palette_focus(seed, PaletteFocus::Accent);
     kit.segments_fit_labels = true;
     kit.popover_escape = true;
+    // Keep single-line TextInput inner editors at >= 24pt height for WCAG 2.2 AA touch targets.
+    kit.ty.ui_compact = kit.ty.ui_compact.lh(24.0);
 
     let surfaces = [kit.c.bg_base, kit.c.layer_01, kit.c.layer_02];
     kit.c.text_base = legible_on_all(kit.c.text_base, &surfaces, WCAG_AA_NORMAL_CONTRAST);
