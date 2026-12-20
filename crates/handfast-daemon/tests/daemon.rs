@@ -1173,14 +1173,20 @@ async fn fetch_status(data_dir: &Path) -> DaemonStatus {
 }
 
 async fn wait_for_transfer(data_dir: &Path) -> TransferSummary {
+    wait_for_transfer_progress(data_dir, 0).await
+}
+
+async fn wait_for_transfer_progress(data_dir: &Path, min_bytes: u64) -> TransferSummary {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(transfer) = fetch_status(data_dir).await.transfers.into_iter().next() {
-            return transfer;
+            if transfer.bytes >= min_bytes {
+                return transfer;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "the status never showed the in-flight transfer"
+            "the status never showed an in-flight transfer with at least {min_bytes} bytes"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1403,9 +1409,11 @@ async fn status_reports_identity_devices_and_transfers() {
         .expect("the payload reaches the halfway point")
         .expect("the sender signals the halfway point");
 
-    let transfer = wait_for_transfer(&data_dir).await;
+    let transfer = wait_for_transfer_progress(&data_dir, 4 * 1024 * 1024).await;
     assert_eq!(transfer.device_id.as_str(), TEST_PEER_ID);
     assert_eq!(transfer.total, Some(total));
+    assert_eq!(transfer.filename.as_deref(), Some("big.bin"));
+    assert_eq!(transfer.direction.as_deref(), Some("inbound"));
     assert!(
         transfer.bytes >= 4 * 1024 * 1024,
         "a progress event fills the transfer row: {transfer:?}"
