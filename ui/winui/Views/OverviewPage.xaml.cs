@@ -482,7 +482,7 @@ public sealed partial class OverviewPage : Page
         string? dir = _controller.Snapshot?.Status.IncomingDir;
         if (!WindowInterop.OpenFolderInExplorer(dir))
         {
-            _controller.PushWarningToast("Cannot Open Folder", "Incoming downloads folder does not exist yet.");
+            _controller.PushWarningToast("Folder Not Ready", "Downloads folder hasn't been created yet.");
         }
     }
 

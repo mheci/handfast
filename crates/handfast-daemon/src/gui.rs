@@ -1084,8 +1084,7 @@ impl HandfastApp {
                     if self.settings_view.copy_diagnostics_on_finish {
                         self.settings_view.copy_diagnostics_on_finish = false;
                         self.pending_clipboard_copy = Some(md.clone());
-                        self.toasts
-                            .success("Copied PII-redacted diagnostics Markdown to clipboard.");
+                        self.toasts.success("Diagnostics report copied.");
                     }
                     self.settings_view.last_doctor = Some((report, md));
                 }
@@ -1103,15 +1102,13 @@ impl HandfastApp {
                 WorkerUpdate::ClipboardLoaded(result) => match result {
                     Ok(Some(clip)) if !clip.is_empty() => {
                         self.share_view.set_text_payload(clip);
-                        self.toasts.info("Loaded local clipboard text.");
+                        self.toasts.info("Loaded text from your clipboard.");
                     }
                     Ok(_) => {
-                        self.toasts
-                            .warning("Local clipboard contains no plain text.");
+                        self.toasts.warning("Nothing to paste from your clipboard.");
                     }
                     Err(err) => {
-                        self.toasts
-                            .error(format!("Cannot read local clipboard: {err}"));
+                        self.toasts.error(err);
                     }
                 },
             }

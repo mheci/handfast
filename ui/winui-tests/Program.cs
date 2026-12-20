@@ -60,6 +60,7 @@ public static class Program
             Run("Zero-allocation regression assertion on 1,000 PluginActionPayload UTF-8 FFI request formats", TestZeroAllocationPluginActionFormatting);
             Run("TitleBarPalette Light/Dark/System/High-Contrast caption button contrast", TestTitleBarPaletteLightDarkAndHighContrast);
             await RunAsync("Default daemon supervision keeps daemon running unless explicitly stopped", TestDefaultDaemonSupervisionAndExplicitStopAsync);
+            await RunAsync("Toast sanitization strips CLI dumps, XAML internals, paths, and enforces concise single-line feedback", TestToastSanitizationAndFriendlyFeedbackAsync);
 
             Console.WriteLine($"PASS: {_passed} WinUI 3 headless interface test suites succeeded.");
 
@@ -909,6 +910,49 @@ public static class Program
         Assert(ctrl.DaemonExplicitlyStopped, "Tray stop_daemon latches DaemonExplicitlyStopped");
         await ctrl.RefreshSnapshotAsync(forceFull: true);
         AssertEqual(4, backend.StartDaemonCalls, "Tray stop_daemon prevents auto-restart on subsequent polls");
+    }
+
+    // -----------------------------------------------------------------------
+    // 45. Toast Sanitization & Minimal User-Friendly Feedback
+    // -----------------------------------------------------------------------
+    private static async Task TestToastSanitizationAndFriendlyFeedbackAsync()
+    {
+        string netshDump =
+            "registered tray autostart Handfast\n"
+            + "the Windows firewall rules are missing; add them as an administrator with:\n"
+            + "netsh advfirewall firewall add rule name=\"Handfast (UDP 1716)\" program=\"C:\\Users\\demo\\AppData\\Local\\handfast\\handfast.exe\" enable=yes";
+
+        string sanitizedCli = FormattingHelpers.SanitizeToastMessage(netshDump);
+        Assert(!sanitizedCli.Contains("netsh", StringComparison.OrdinalIgnoreCase), "No raw netsh commands in toasts");
+        Assert(!sanitizedCli.Contains("C:\\Users", StringComparison.OrdinalIgnoreCase), "No raw user file paths in toasts");
+        Assert(!sanitizedCli.Contains('\n'), "Toasts are single-line");
+        Assert(sanitizedCli.Length <= FormattingHelpers.MaxToastMessageLength, "Toast respects max length");
+
+        string xamlErr = FormattingHelpers.SanitizeToastMessage(
+            "Failed to assign to property 'Microsoft.UI.Xaml.Controls.Primitives.RangeBase.Minimum' [Line: 0 Position: 0]");
+        Assert(!xamlErr.Contains("Microsoft.UI.Xaml", StringComparison.Ordinal), "No XAML internals in toasts");
+        Assert(!xamlErr.Contains("[Line:", StringComparison.Ordinal), "No line/position jargon in toasts");
+
+        string pipeErr = FormattingHelpers.SanitizeToastMessage(@"cannot open named pipe \\.\pipe\handfast-123 (os error 2)");
+        AssertEqual("Handfast isn't running yet.", pipeErr, "Pipe error maps to plain English");
+
+        // End-to-end: InstallAutostartServiceAsync with raw netsh note emits a clean, minimal toast.
+        var backend = new InMemoryDaemonBackend
+        {
+            InstallServiceNotes = [netshDump],
+            SnapshotResult = RunningSnapshotWithPeers(("peer_toast_1", "Phone", true, false)),
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+        await ctrl.InstallAutostartServiceAsync();
+
+        ToastNotification? toast = ctrl.Toasts.LastOrDefault();
+        Assert(toast is not null, "Autostart install produced a toast");
+        Assert(!toast!.Message.Contains("netsh", StringComparison.OrdinalIgnoreCase), "Autostart toast never dumps netsh commands");
+        Assert(!toast.Message.Contains("registered tray autostart", StringComparison.OrdinalIgnoreCase), "Autostart toast never dumps raw service notes");
+        Assert(!toast.Message.Contains('\n'), "Autostart toast has no newlines");
+        Assert(toast.Message.Length <= FormattingHelpers.MaxToastMessageLength, "Autostart toast stays concise");
     }
 
     // -----------------------------------------------------------------------

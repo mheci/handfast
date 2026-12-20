@@ -687,8 +687,8 @@ impl WorkerRuntime<'_> {
                         self.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Start Failed".to_string(),
-                            message: format!("Cannot start daemon: {error}"),
+                            title: "Couldn't Start".to_string(),
+                            message: error.to_string(),
                         },
                     );
                 }
@@ -825,8 +825,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
-                                title: "Daemon Starting".to_string(),
-                                message: "Background Handfast daemon spawned.".to_string(),
+                                title: "Handfast Started".to_string(),
+                                message: "Running in the background.".to_string(),
                             },
                         );
                     }
@@ -836,8 +836,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
-                                title: "Start Failed".to_string(),
-                                message: format!("Cannot start daemon: {error}"),
+                                title: "Couldn't Start".to_string(),
+                                message: error.to_string(),
                             },
                         );
                     }
@@ -856,8 +856,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Info,
-                            title: "Daemon Stopping".to_string(),
-                            message: "Shutdown signal accepted by daemon.".to_string(),
+                            title: "Handfast Stopped".to_string(),
+                            message: "Background service stopped.".to_string(),
                         },
                     );
                 }
@@ -867,8 +867,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Stop Failed".to_string(),
-                            message: format!("Cannot stop daemon: {error}"),
+                            title: "Couldn't Stop".to_string(),
+                            message: error.to_string(),
                         },
                     );
                 }
@@ -898,8 +898,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
-                            title: "Daemon Restarted".to_string(),
-                            message: "Daemon restarted with updated settings.".to_string(),
+                            title: "Handfast Restarted".to_string(),
+                            message: "Background service is running.".to_string(),
                         },
                     );
                 }
@@ -909,8 +909,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Restart Failed".to_string(),
-                            message: format!("Cannot respawn daemon: {error}"),
+                            title: "Couldn't Restart".to_string(),
+                            message: error.to_string(),
                         },
                     );
                 }
@@ -944,7 +944,6 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                 .pairing_decision(&device_id, accept, &fingerprint)
             {
                 Ok(()) => {
-                    let verb = if accept { "Accepted" } else { "Rejected" };
                     let _ = send_update(
                         rt.updates,
                         rt.on_wake,
@@ -954,8 +953,16 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             } else {
                                 ToastKind::Info
                             },
-                            title: format!("Pairing {verb}"),
-                            message: format!("{verb} pairing request for {device_id}."),
+                            title: if accept {
+                                "Device Paired".to_string()
+                            } else {
+                                "Pairing Declined".to_string()
+                            },
+                            message: if accept {
+                                "This device is now trusted.".to_string()
+                            } else {
+                                "Pairing request declined.".to_string()
+                            },
                         },
                     );
                 }
@@ -965,7 +972,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Pairing Decision Failed".to_string(),
+                            title: "Pairing Failed".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -990,7 +997,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Info,
                             title: "Pairing Requested".to_string(),
-                            message: format!("Verify key {key} on peer {device_id}."),
+                            message: format!("Confirm code {key} on the other device."),
                         },
                     );
                 }
@@ -1000,7 +1007,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Pair Request Failed".to_string(),
+                            title: "Pairing Failed".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1017,7 +1024,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Info,
                             title: "Device Unpaired".to_string(),
-                            message: format!("Removed trust pin for {device_id}."),
+                            message: "Device removed.".to_string(),
                         },
                     );
                 }
@@ -1042,7 +1049,6 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             if !quiet {
                 rt.idle_streak = 0;
             }
-            let plugin_name = action.target_plugin();
             match rt.control.plugin_action(&device_id, action) {
                 Ok(()) => {
                     if !quiet {
@@ -1051,8 +1057,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
-                                title: "Action Dispatched".to_string(),
-                                message: format!("Sent {plugin_name} action to {device_id}."),
+                                title: "Sent".to_string(),
+                                message: "Done.".to_string(),
                             },
                         );
                     }
@@ -1063,7 +1069,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: format!("{plugin_name} Failed"),
+                            title: "Action Failed".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1097,7 +1103,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Info,
                             title: "Transfer Cancelled".to_string(),
-                            message: format!("Cancelled transfer #{transfer_id}."),
+                            message: "Stopped the transfer.".to_string(),
                         },
                     );
                 }
@@ -1107,10 +1113,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Warning,
-                            title: "Transfer Already Finished".to_string(),
-                            message: format!(
-                                "Transfer #{transfer_id} was no longer active on the daemon."
-                            ),
+                            title: "Transfer Finished".to_string(),
+                            message: "This transfer is already done.".to_string(),
                         },
                     );
                 }
@@ -1120,7 +1124,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Cancel Transfer Failed".to_string(),
+                            title: "Couldn't Cancel".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1136,8 +1140,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             match rt.control.set_global_plugin_enabled(&plugin, enabled) {
                 Ok(()) => {
                     let state_str = match enabled {
-                        Some(true) => "enabled globally",
-                        Some(false) => "disabled globally",
+                        Some(true) => "turned on",
+                        Some(false) => "turned off",
                         None => "reset to default",
                     };
                     let _ = send_update(
@@ -1145,8 +1149,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
-                            title: "Plugin Default Updated".to_string(),
-                            message: format!("Plugin '{plugin}' {state_str}."),
+                            title: "Feature Updated".to_string(),
+                            message: format!("Feature {state_str}."),
                         },
                     );
                 }
@@ -1156,7 +1160,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Plugin Toggle Failed".to_string(),
+                            title: "Update Failed".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1175,17 +1179,17 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             {
                 Ok(()) => {
                     let state_str = match enabled {
-                        Some(true) => "enabled for device",
-                        Some(false) => "disabled for device",
-                        None => "reset to global default",
+                        Some(true) => "turned on for this device",
+                        Some(false) => "turned off for this device",
+                        None => "reset to default",
                     };
                     let _ = send_update(
                         rt.updates,
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
-                            title: "Device Plugin Updated".to_string(),
-                            message: format!("Plugin '{plugin}' {state_str}."),
+                            title: "Feature Updated".to_string(),
+                            message: format!("Feature {state_str}."),
                         },
                     );
                 }
@@ -1195,7 +1199,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Device Plugin Toggle Failed".to_string(),
+                            title: "Update Failed".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1212,9 +1216,9 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::ConfigSaved { restart_required },
                     );
                     let message = if restart_required {
-                        "Configuration saved. Restart the daemon to apply device name, incoming folder, or active-session plugin config changes."
+                        "Restart Handfast to apply all changes."
                     } else {
-                        "Configuration saved and reloaded live."
+                        "Your changes are active."
                     };
                     let _ = send_update(
                         rt.updates,
@@ -1225,7 +1229,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             } else {
                                 ToastKind::Success
                             },
-                            title: "Configuration Saved".to_string(),
+                            title: "Settings Saved".to_string(),
                             message: message.to_string(),
                         },
                     );
@@ -1236,7 +1240,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "Save Config Failed".to_string(),
+                            title: "Couldn't Save".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1261,8 +1265,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Warning,
-                                title: "SFTP Not Ready".to_string(),
-                                message: "No active SFTP session reported by peer yet. Click 'Start SFTP Browse' first.".to_string(),
+                                title: "File Access Not Ready".to_string(),
+                                message: "Start file browsing on the device first.".to_string(),
                             },
                         );
                     }
@@ -1273,7 +1277,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "SFTP Credentials Failed".to_string(),
+                            title: "File Access Error".to_string(),
                             message: error.to_string(),
                         },
                     );
@@ -1310,8 +1314,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             &wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
-                                title: "Autostart Installed".to_string(),
-                                message: "Registered per-user background logon service."
+                                title: "Autostart Enabled".to_string(),
+                                message: "Handfast will start automatically when you sign in."
                                     .to_string(),
                             },
                         );
@@ -1322,7 +1326,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             &wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
-                                title: "Autostart Install Failed".to_string(),
+                                title: "Autostart Failed".to_string(),
                                 message: error.to_string(),
                             },
                         );
@@ -1345,9 +1349,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             &wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Info,
-                                title: "Autostart Removed".to_string(),
-                                message: "Unregistered per-user background logon service."
-                                    .to_string(),
+                                title: "Autostart Off".to_string(),
+                                message: "Handfast will no longer start on sign-in.".to_string(),
                             },
                         );
                     }
@@ -1357,7 +1360,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             &wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
-                                title: "Autostart Removal Failed".to_string(),
+                                title: "Autostart Failed".to_string(),
                                 message: error.to_string(),
                             },
                         );
@@ -1390,7 +1393,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
                                 title: "Update Installed".to_string(),
-                                message: applied.to_string(),
+                                message: format!("Updated to Handfast v{}.", applied.version),
                             },
                         );
                     }
@@ -1518,10 +1521,8 @@ fn spawn_file_shares(
                     &on_wake,
                     WorkerUpdate::Toast {
                         kind: ToastKind::Info,
-                        title: "Batch Cancelled".to_string(),
-                        message: format!(
-                            "Skipped {remaining} remaining queued file(s) after {idx} completed."
-                        ),
+                        title: "Cancelled".to_string(),
+                        message: format!("Stopped remaining {remaining} file(s)."),
                     },
                 );
                 break;
@@ -1535,25 +1536,25 @@ fn spawn_file_shares(
                 .share_file(&device_id, path)
                 .map_err(|err| err.to_string());
             match &outcome {
-                Ok(bytes) => {
+                Ok(_) => {
                     let _ = send_update(
                         &updates,
                         &on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
                             title: "File Sent".to_string(),
-                            message: format!("Transferred {file_name} ({bytes} B) to {device_id}."),
+                            message: format!("Sent {file_name}."),
                         },
                     );
                 }
-                Err(error) => {
+                Err(_) => {
                     let _ = send_update(
                         &updates,
                         &on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
-                            title: "File Transfer Failed".to_string(),
-                            message: format!("{file_name}: {error}"),
+                            title: "Transfer Failed".to_string(),
+                            message: format!("Couldn't send {file_name}."),
                         },
                     );
                 }

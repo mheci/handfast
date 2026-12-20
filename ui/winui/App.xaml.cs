@@ -98,6 +98,8 @@ public partial class App : Application
 
         // Prevent non-fatal XAML/UI exceptions from tearing down the tray host when recoverable.
         e.Handled = true;
-        Controller?.PushErrorToast("Unexpected UI Error", e.Message);
+        Controller?.PushErrorToast(
+            "Something Went Wrong",
+            FormattingHelpers.SanitizeToastMessage(e.Message, "Please try that again."));
     }
 }

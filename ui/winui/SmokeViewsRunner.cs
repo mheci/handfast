@@ -351,8 +351,8 @@ internal static class SmokeViewsRunner
             await controller.LoadSftpCredentialsAsync("a1b2c3d4e5f60718293a4b5c6d7e8f90");
             await controller.CheckForUpdatesAsync();
             controller.PushInfoToast(
-                "Long Wrapping Smoke Toast",
-                "Verifying long unbroken token Microsoft.UI.Xaml.Controls.Primitives.RangeBase.Minimum wraps cleanly across multiple lines inside InfoBar without horizontal clipping.");
+                "Ready to Share",
+                "Your device is connected and ready to send files, links, notifications, and clipboard text.");
             await YieldLayoutAsync(window, "Populated snapshot loaded");
             VerifyToastWrapping(window);
             VerifyStatusPillDescenderBounds(window);

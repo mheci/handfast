@@ -524,6 +524,158 @@ impl Toast {
     }
 }
 
+/// Maximum character length for a toast heading.
+pub const MAX_TOAST_TITLE_CHARS: usize = 48;
+
+/// Maximum character length for a toast body line.
+pub const MAX_TOAST_MESSAGE_CHARS: usize = 110;
+
+/// Collapse whitespace and cap a toast heading to a short single line.
+#[must_use]
+pub fn sanitize_toast_title(raw: &str) -> String {
+    let flat = collapse_single_line(raw);
+    truncate_on_word_boundary(&flat, MAX_TOAST_TITLE_CHARS)
+}
+
+/// Guarantee every user-facing toast body is a short, plain-English single line
+/// free of raw CLI command dumps, OS error codes, IPC socket paths, or filesystem paths.
+#[must_use]
+pub fn sanitize_toast_message(raw: &str) -> String {
+    let flat = collapse_single_line(raw);
+    if flat.is_empty() {
+        return String::new();
+    }
+    let lower = flat.to_ascii_lowercase();
+
+    if [
+        "netsh ",
+        "advfirewall",
+        "ufw ",
+        "firewall-cmd",
+        "systemctl ",
+        "schtasks ",
+        "reg add",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return if lower.contains("firewall") {
+            "Allow Handfast in your firewall in Settings if devices can't connect.".to_string()
+        } else {
+            "Check Settings to finish setup.".to_string()
+        };
+    }
+
+    if [
+        "not running",
+        "control pipe",
+        "named pipe",
+        "\\\\.\\pipe\\",
+        "connection refused",
+        "control.sock",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "Handfast isn't running yet.".to_string();
+    }
+
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Request timed out. Make sure the device is nearby.".to_string();
+    }
+
+    if lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("unauthorized")
+    {
+        return "Permission denied.".to_string();
+    }
+
+    if [
+        "not connected",
+        "disconnected",
+        "broken pipe",
+        "reset by peer",
+        "unreachable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "Device isn't connected.".to_string();
+    }
+
+    if ["invalid json", "deserialize", "serde", "panic"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return "Something went wrong. Please try again.".to_string();
+    }
+
+    let cleaned = if let Some(idx) = lower.find("(os error") {
+        flat[..idx].trim().trim_end_matches([':', ';', ','])
+    } else {
+        flat.as_str()
+    };
+
+    if cleaned.is_empty() || contains_raw_path(cleaned) {
+        return "Something went wrong. Please try again.".to_string();
+    }
+
+    truncate_on_word_boundary(cleaned, MAX_TOAST_MESSAGE_CHARS)
+}
+
+fn contains_raw_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains(":\\")
+        || text.contains("\\\\")
+        || lower.contains("/home/")
+        || lower.contains("/users/")
+        || lower.contains("/var/")
+        || lower.contains("/tmp/")
+        || lower.contains("/run/user/")
+}
+
+fn collapse_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_on_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let limit = max_chars.saturating_sub(1);
+    let mut byte_end = text.len();
+    for (idx, (b, _)) in text.char_indices().enumerate() {
+        if idx == limit {
+            byte_end = b;
+            break;
+        }
+    }
+    let prefix = &text[..byte_end];
+    let cut = prefix
+        .rfind(' ')
+        .filter(|&pos| prefix[..pos].chars().count() >= max_chars / 2)
+        .unwrap_or(byte_end);
+    let trimmed = text[..cut].trim_end_matches([' ', ',', ';', ':']);
+    format!("{trimmed}…")
+}
+
 /// Bounded, auto-expiring, dismissible toast notification stack manager.
 #[derive(Debug, Default)]
 pub struct ToastManager {
@@ -563,11 +715,13 @@ impl ToastManager {
         while self.items.len() >= MAX_TOASTS {
             self.items.pop_front();
         }
+        let clean_title = sanitize_toast_title(&title.into());
+        let clean_message = sanitize_toast_message(&message.into());
         self.items.push_back(Toast {
             id,
             kind,
-            title: title.into(),
-            message: message.into(),
+            title: clean_title,
+            message: clean_message,
             created_at: now,
             ttl,
         });
@@ -1207,5 +1361,30 @@ mod tests {
                 "widget a11y issues (dark={system_dark}): {issues:#?}"
             );
         }
+    }
+
+    #[test]
+    fn toast_sanitizer_strips_cli_dumps_paths_and_newlines() {
+        let cli_dump = "registered tray autostart Handfast\nthe Windows firewall rules are missing; add them as an administrator with:\nnetsh advfirewall firewall add rule name=\"Handfast (UDP 1716)\" program=\"C:\\Users\\demo\\handfast.exe\"";
+        let clean = sanitize_toast_message(cli_dump);
+        assert!(!clean.contains("netsh"));
+        assert!(!clean.contains("C:\\Users"));
+        assert!(!clean.contains('\n'));
+        assert!(clean.chars().count() <= MAX_TOAST_MESSAGE_CHARS);
+
+        let pipe_err = sanitize_toast_message("cannot connect to control.sock (os error 111)");
+        assert_eq!(pipe_err, "Handfast isn't running yet.");
+
+        let mut mgr = ToastManager::new();
+        mgr.push_at(
+            ToastKind::Success,
+            "Autostart Enabled",
+            cli_dump,
+            Duration::from_secs(4),
+            Instant::now(),
+        );
+        let stored = mgr.iter().next().expect("toast stored");
+        assert!(!stored.message.contains("netsh"));
+        assert!(!stored.message.contains('\n'));
     }
 }
