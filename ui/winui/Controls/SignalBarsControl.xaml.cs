@@ -58,8 +58,8 @@ public sealed partial class SignalBarsControl : UserControl
         var colors = SemanticPalette.Resolve(tone, ActualTheme);
         bool dark = ActualTheme != ElementTheme.Light;
 
-        var activeBrush = new SolidColorBrush(colors.Foreground);
-        var inactiveBrush = new SolidColorBrush(
+        SolidColorBrush activeBrush = SemanticPalette.Brush(colors.Foreground);
+        SolidColorBrush inactiveBrush = SemanticPalette.Brush(
             dark ? Color.FromArgb(72, 148, 163, 184) : Color.FromArgb(72, 100, 116, 139));
 
         Bar1.Background = clamped >= 1 ? activeBrush : inactiveBrush;
@@ -71,9 +71,8 @@ public sealed partial class SignalBarsControl : UserControl
         NetworkText.Text = !string.IsNullOrEmpty(trimmed)
             ? trimmed
             : (clamped == 0 ? "No Signal" : "Cellular");
-        NetworkText.Foreground = new SolidColorBrush(
-            clamped > 0
-                ? (dark ? Color.FromArgb(255, 241, 245, 249) : Color.FromArgb(255, 15, 23, 42))
-                : colors.Foreground);
+        NetworkText.Foreground = clamped > 0
+            ? SemanticPalette.PrimaryTextBrush(ActualTheme)
+            : activeBrush;
     }
 }

@@ -123,31 +123,53 @@ public static class SemanticPalette
             _ => StatusTone.Success,
         };
 
+    [ThreadStatic]
+    private static Dictionary<uint, SolidColorBrush>? t_brushCache;
+
+    /// <summary>
+    /// Return a UI-thread cached <see cref="SolidColorBrush"/> singleton for <paramref name="color"/>,
+    /// eliminating per-frame and per-pointer-event WinRT COM RCW allocations.
+    /// </summary>
+    public static SolidColorBrush Brush(Color color)
+    {
+        Dictionary<uint, SolidColorBrush> cache = t_brushCache ??= new Dictionary<uint, SolidColorBrush>(32);
+        uint key = ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+        if (!cache.TryGetValue(key, out SolidColorBrush? brush))
+        {
+            brush = new SolidColorBrush(color);
+            cache[key] = brush;
+        }
+        return brush;
+    }
+
+    public static SolidColorBrush TransparentBrush() =>
+        Brush(Color.FromArgb(0, 0, 0, 0));
+
     public static SolidColorBrush CardStrokeBrush(ElementTheme actualTheme) =>
-        new(actualTheme == ElementTheme.Light
+        Brush(actualTheme == ElementTheme.Light
             ? Color.FromArgb(32, 15, 23, 42)
             : Color.FromArgb(36, 255, 255, 255));
 
     public static SolidColorBrush LayerFillBrush(ElementTheme actualTheme) =>
-        new(actualTheme == ElementTheme.Light
+        Brush(actualTheme == ElementTheme.Light
             ? Color.FromArgb(140, 255, 255, 255)
             : Color.FromArgb(20, 255, 255, 255));
 
     public static SolidColorBrush PrimaryTextBrush(ElementTheme actualTheme) =>
-        new(actualTheme == ElementTheme.Light
+        Brush(actualTheme == ElementTheme.Light
             ? Color.FromArgb(255, 15, 23, 42)
             : Color.FromArgb(255, 241, 245, 249));
 
     public static SolidColorBrush SecondaryTextBrush(ElementTheme actualTheme) =>
-        new(actualTheme == ElementTheme.Light
+        Brush(actualTheme == ElementTheme.Light
             ? Color.FromArgb(255, 71, 85, 105)
             : Color.FromArgb(255, 148, 163, 184));
 
     public static SolidColorBrush SuccessBrush(ElementTheme actualTheme) =>
-        new(Resolve(StatusTone.Success, actualTheme).Foreground);
+        Brush(Resolve(StatusTone.Success, actualTheme).Foreground);
 
     public static SolidColorBrush CriticalBrush(ElementTheme actualTheme) =>
-        new(Resolve(StatusTone.Danger, actualTheme).Foreground);
+        Brush(Resolve(StatusTone.Danger, actualTheme).Foreground);
 
     /// <summary>
     /// Windows 11 Settings visual restraint: only actionable warnings and errors
@@ -221,24 +243,25 @@ public sealed partial class StatusPill : UserControl
 
         if (boxed)
         {
-            PillBorder.Background = new SolidColorBrush(colors.Background);
-            PillBorder.BorderBrush = new SolidColorBrush(colors.Border);
+            PillBorder.Background = SemanticPalette.Brush(colors.Background);
+            PillBorder.BorderBrush = SemanticPalette.Brush(colors.Border);
             PillBorder.BorderThickness = new Thickness(1);
             PillBorder.Padding = new Thickness(9, 3, 9, 3);
-            LabelBlock.Foreground = new SolidColorBrush(colors.Foreground);
+            LabelBlock.Foreground = SemanticPalette.Brush(colors.Foreground);
             LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         }
         else
         {
-            PillBorder.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
-            PillBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+            SolidColorBrush transparent = SemanticPalette.TransparentBrush();
+            PillBorder.Background = transparent;
+            PillBorder.BorderBrush = transparent;
             PillBorder.BorderThickness = new Thickness(0);
             PillBorder.Padding = new Thickness(1, 1, 2, 1);
             LabelBlock.Foreground = SemanticPalette.SecondaryTextBrush(ActualTheme);
             LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
         }
 
-        DotEllipse.Fill = new SolidColorBrush(colors.Foreground);
+        DotEllipse.Fill = SemanticPalette.Brush(colors.Foreground);
         DotEllipse.Visibility = ShowDot ? Visibility.Visible : Visibility.Collapsed;
         LabelBlock.Text = Text ?? string.Empty;
     }

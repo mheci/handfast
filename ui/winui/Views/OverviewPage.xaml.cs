@@ -28,6 +28,7 @@ public sealed partial class OverviewPage : Page
     {
         base.OnNavigatedTo(e);
         _controller.StateChanged += Render;
+        _controller.UptimeChanged += RenderUptimeOnly;
         ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : _viewportWidth);
         Render();
     }
@@ -35,7 +36,22 @@ public sealed partial class OverviewPage : Page
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _controller.StateChanged -= Render;
+        _controller.UptimeChanged -= RenderUptimeOnly;
         base.OnNavigatedFrom(e);
+    }
+
+    private void RenderUptimeOnly()
+    {
+        if (_controller.ConnectionKind != DaemonConnectionKind.Running
+            || _controller.Snapshot is not { } snap)
+        {
+            return;
+        }
+
+        DaemonStatus status = snap.Status;
+        KpiDaemonSub.Text = _controller.AdvancedMode
+            ? $"v{status.Version} · PID {status.Pid} · up {FormattingHelpers.FormatUptime(status.UptimeSecs)}"
+            : $"Version {status.Version} · Up {FormattingHelpers.FormatUptime(status.UptimeSecs)}";
     }
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)

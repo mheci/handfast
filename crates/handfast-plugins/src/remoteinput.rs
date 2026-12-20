@@ -248,6 +248,14 @@ impl Plugin for RemoteControlPlugin {
         &roster::REMOTECONTROL
     }
 
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if self.pending.is_empty() {
             return Ok(PluginOutput::new());
@@ -408,6 +416,14 @@ impl RemoteKeyboardPlugin {
 impl Plugin for RemoteKeyboardPlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::REMOTEKEYBOARD
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
     }
 
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {

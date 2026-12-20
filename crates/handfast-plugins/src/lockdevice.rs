@@ -74,6 +74,14 @@ impl Plugin for LockDevicePlugin {
         &roster::LOCKDEVICE
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     async fn on_connect(
         &mut self,
         ctx: &mut PluginContext<'_>,

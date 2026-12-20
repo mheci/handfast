@@ -254,6 +254,7 @@ fn daemon_subcommand_binds_the_tcp_listener_and_writes_the_log_file() {
             log_file.to_str().unwrap(),
         ])
         .env_remove("XDG_RUNTIME_DIR")
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
@@ -298,6 +299,7 @@ fn daemon_creates_a_missing_log_directory() {
             log_file.to_str().unwrap(),
         ])
         .env_remove("XDG_RUNTIME_DIR")
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file))
         .spawn()

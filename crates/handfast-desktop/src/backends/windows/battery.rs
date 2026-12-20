@@ -92,9 +92,9 @@ impl WindowsBattery {
 #[async_trait]
 impl Battery for WindowsBattery {
     async fn status(&self) -> Result<BatteryStatus> {
-        let status = tokio::task::spawn_blocking(query_power_status)
-            .await
-            .map_err(|error| DesktopError::Backend(format!("battery query join: {error}")))?
+        // `GetSystemPowerStatus` is a ~1 us non-blocking kernel-data query;
+        // invoke inline instead of waking a Tokio blocking pool thread every tick.
+        let status = query_power_status()
             .map_err(|error| DesktopError::Backend(format!("GetSystemPowerStatus: {error}")))?;
         Ok(interpret_power_status(
             status.ACLineStatus,

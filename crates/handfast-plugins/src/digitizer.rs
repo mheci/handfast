@@ -213,6 +213,14 @@ impl Plugin for DigitizerPlugin {
         &roster::DIGITIZER
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,

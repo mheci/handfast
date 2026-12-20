@@ -89,6 +89,8 @@ pub struct TlsIdentity {
     spki_der: Vec<u8>,
     key_der: Zeroizing<Vec<u8>>,
     fingerprint: Fingerprint,
+    server_config: Arc<rustls::ServerConfig>,
+    client_config: Arc<rustls::ClientConfig>,
 }
 
 impl TlsIdentity {
@@ -177,12 +179,16 @@ impl TlsIdentity {
         }
 
         let fingerprint = Fingerprint::of_certificate(&cert_der);
+        let server_config = crate::tls::build_server_config(&cert_der, key_der.as_slice())?;
+        let client_config = crate::tls::build_client_config(&cert_der, key_der.as_slice())?;
         Ok(Self {
             device_id,
             cert_der,
             spki_der: parsed.spki_der,
             key_der,
             fingerprint,
+            server_config,
+            client_config,
         })
     }
 
@@ -223,6 +229,16 @@ impl TlsIdentity {
     #[must_use]
     pub fn key_der(&self) -> &[u8] {
         self.key_der.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn server_config(&self) -> &Arc<rustls::ServerConfig> {
+        &self.server_config
+    }
+
+    #[inline]
+    pub(crate) fn client_config(&self) -> &Arc<rustls::ClientConfig> {
+        &self.client_config
     }
 }
 

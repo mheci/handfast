@@ -173,6 +173,14 @@ impl Plugin for VirtualMonitorPlugin {
         &roster::VIRTUALMONITOR
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_disconnect(
         &mut self,
         ctx: &mut PluginContext<'_>,

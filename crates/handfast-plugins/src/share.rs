@@ -5,6 +5,7 @@
 //! desktop adapters own the side effects.
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use async_trait::async_trait;
 use handfast_proto::share::{text_request, url_request, ShareRequest};
@@ -13,6 +14,7 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
     PluginMeta, PluginOutput, Transfer,
 };
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -23,13 +25,81 @@ const URL_NOT_OPENED: &str = "share url could not be opened";
 const UNSAFE_URL: &str = "discarding share url with an unsafe scheme";
 const RECENT_LIMIT: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DedupKey {
-    ptype: String,
     id: i64,
-    body_json: String,
-    payload_size: Option<i64>,
-    payload_port: Option<u16>,
+    digest: u64,
+}
+
+struct FnvHasher(u64);
+
+impl FnvHasher {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+fn hash_json_map(map: &Map<String, Value>, hasher: &mut FnvHasher) {
+    map.len().hash(hasher);
+    for (k, v) in map {
+        k.hash(hasher);
+        hash_json_value(v, hasher);
+    }
+}
+
+fn hash_json_value(value: &Value, hasher: &mut FnvHasher) {
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(arr) => {
+            4u8.hash(hasher);
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            hash_json_map(map, hasher);
+        }
+    }
 }
 
 /// Applies inbound share requests and returns transfer intents.
@@ -58,14 +128,20 @@ impl SharePlugin {
         {
             return false;
         }
+        let mut hasher = FnvHasher::new();
+        packet.ptype.hash(&mut hasher);
+        packet.payload_size.hash(&mut hasher);
+        packet
+            .payload_transfer_info
+            .as_ref()
+            .map(|info| info.port)
+            .hash(&mut hasher);
+        hash_json_map(&packet.body, &mut hasher);
         let key = DedupKey {
-            ptype: packet.ptype.clone(),
             id: packet.id,
-            body_json: serde_json::to_string(&packet.body).unwrap_or_default(),
-            payload_size: packet.payload_size,
-            payload_port: packet.payload_transfer_info.as_ref().map(|info| info.port),
+            digest: hasher.finish(),
         };
-        if !self.seen_set.insert(key.clone()) {
+        if !self.seen_set.insert(key) {
             return true;
         }
         self.seen_order.push_back(key);
@@ -112,6 +188,14 @@ fn is_safe_url(url: &str) -> bool {
 impl Plugin for SharePlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::SHARE
+    }
+
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
     }
 
     async fn on_packet(
@@ -715,5 +799,53 @@ mod tests {
             1
         );
         assert_eq!(mock.shell_urls().len(), RECENT_LIMIT + 2);
+    }
+
+    #[tokio::test]
+    async fn structural_digest_distinguishes_same_id_different_urls_and_matches_reordered_keys() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let mut plugin = SharePlugin::new();
+
+        let mut first = Packet::new(
+            types::SHARE_REQUEST,
+            json!({"url": "https://example.com/a", "open": false}),
+        )
+        .unwrap();
+        first.id = 42;
+
+        let mut reordered_same = Packet::new(
+            types::SHARE_REQUEST,
+            json!({"open": false, "url": "https://example.com/a"}),
+        )
+        .unwrap();
+        reordered_same.id = 42;
+
+        let mut different_body_same_id = Packet::new(
+            types::SHARE_REQUEST,
+            json!({"url": "https://example.com/b", "open": false}),
+        )
+        .unwrap();
+        different_body_same_id.id = 42;
+
+        assert_eq!(
+            run_plugin(&mut plugin, &desktop, &first).await.events.len(),
+            1
+        );
+        assert!(
+            run_plugin(&mut plugin, &desktop, &reordered_same)
+                .await
+                .events
+                .is_empty(),
+            "identical id + structurally equal JSON body must deduplicate"
+        );
+        assert_eq!(
+            run_plugin(&mut plugin, &desktop, &different_body_same_id)
+                .await
+                .events
+                .len(),
+            1,
+            "same timestamp id with different URL must not collide"
+        );
     }
 }

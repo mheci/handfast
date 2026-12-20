@@ -462,8 +462,8 @@ public sealed partial class MessagingPage : Page
             };
             if (selected)
             {
-                rowBtn.Background = new SolidColorBrush(accent.Background);
-                rowBtn.BorderBrush = new SolidColorBrush(accent.Border);
+                rowBtn.Background = SemanticPalette.Brush(accent.Background);
+                rowBtn.BorderBrush = SemanticPalette.Brush(accent.Border);
             }
 
             var titleText = new TextBlock
@@ -558,6 +558,10 @@ public sealed partial class MessagingPage : Page
 
         TimelineMessagesPanel.Children.Clear();
         var sentColors = SemanticPalette.Resolve(StatusTone.Accent, ActualTheme);
+        SolidColorBrush sentBg = SemanticPalette.Brush(sentColors.Background);
+        SolidColorBrush sentBorder = SemanticPalette.Brush(sentColors.Border);
+        SolidColorBrush recvBg = SemanticPalette.LayerFillBrush(ActualTheme);
+        SolidColorBrush recvBorder = SemanticPalette.CardStrokeBrush(ActualTheme);
 
         foreach (SmsMessageItem msg in threadMsgs)
         {
@@ -568,12 +572,8 @@ public sealed partial class MessagingPage : Page
                 BorderThickness = new Thickness(1),
                 MaxWidth = 520,
                 HorizontalAlignment = msg.Sent ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                Background = msg.Sent
-                    ? new SolidColorBrush(sentColors.Background)
-                    : SemanticPalette.LayerFillBrush(ActualTheme),
-                BorderBrush = msg.Sent
-                    ? new SolidColorBrush(sentColors.Border)
-                    : SemanticPalette.CardStrokeBrush(ActualTheme),
+                Background = msg.Sent ? sentBg : recvBg,
+                BorderBrush = msg.Sent ? sentBorder : recvBorder,
             };
 
             var bStack = new StackPanel { Spacing = 6 };

@@ -425,12 +425,24 @@ pub trait Plugin: Send + Sync {
 
     /// Periodic opportunity to originate packets from local state.
     ///
-    /// The session calls this once per tick for every enabled plugin. Like the
-    /// other hooks the output's packets are sent to the peer and its events go
-    /// to the daemon. A plugin that has nothing to say returns an empty output,
-    /// which is the default.
+    /// The session calls this once per tick for every enabled plugin whose
+    /// [`Self::has_tick_work`] returns `true`. Like the other hooks the
+    /// output's packets are sent to the peer and its events go to the daemon.
+    /// A plugin that has nothing to say returns an empty output, which is the
+    /// default.
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         Ok(PluginOutput::new())
+    }
+
+    /// Whether [`Self::on_tick`] has pending outbound work or polls a host
+    /// adapter on this tick.
+    ///
+    /// Returning `false` allows [`crate::DeviceHost::on_tick`] to skip
+    /// allocating a boxed future for idle plugins. Defaults to `true` so custom
+    /// or test [`Plugin`] implementations that override [`Self::on_tick`] remain
+    /// active without extra boilerplate.
+    fn has_tick_work(&self) -> bool {
+        true
     }
 
     /// Handle an outbound user/CLI/GUI action targeting this plugin.
@@ -444,6 +456,15 @@ pub trait Plugin: Send + Sync {
         _action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
         Err(PluginError::UnsupportedAction(self.meta().name))
+    }
+
+    /// Whether [`Self::telemetry`] populates any field on [`DeviceTelemetry`].
+    ///
+    /// Returning `false` lets [`crate::DeviceHost::telemetry_for`] skip the
+    /// virtual dispatch when assembling snapshots. Defaults to `true` for custom
+    /// [`Plugin`] implementations.
+    fn has_telemetry(&self) -> bool {
+        true
     }
 
     /// Populate any cached peer state owned by this plugin into `telemetry`.

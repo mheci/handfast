@@ -65,30 +65,31 @@ public sealed partial class BatteryGauge : UserControl
             ? colors.Border
             : (dark ? Color.FromArgb(120, 148, 163, 184) : Color.FromArgb(120, 100, 116, 139));
 
-        ChassisBorder.BorderBrush = new SolidColorBrush(frameColor);
-        ChassisBorder.Background = new SolidColorBrush(
+        SolidColorBrush frameBrush = SemanticPalette.Brush(frameColor);
+        SolidColorBrush fgBrush = SemanticPalette.Brush(colors.Foreground);
+        ChassisBorder.BorderBrush = frameBrush;
+        ChassisBorder.Background = SemanticPalette.Brush(
             dark ? Color.FromArgb(64, 15, 23, 42) : Color.FromArgb(30, 148, 163, 184));
-        TerminalNub.Background = new SolidColorBrush(frameColor);
+        TerminalNub.Background = frameBrush;
 
         const double maxInnerWidth = 21.6;
         if (validCharge is int pct)
         {
             FillBar.Width = Math.Max(2.0, maxInnerWidth * (pct / 100.0));
-            FillBar.Background = new SolidColorBrush(colors.Foreground);
+            FillBar.Background = fgBrush;
             FillBar.Visibility = Visibility.Visible;
             ChargeText.Text = $"{pct}%";
-            ChargeText.Foreground = new SolidColorBrush(
-                dark ? Color.FromArgb(255, 241, 245, 249) : Color.FromArgb(255, 15, 23, 42));
+            ChargeText.Foreground = SemanticPalette.PrimaryTextBrush(ActualTheme);
         }
         else
         {
             FillBar.Width = 0;
             FillBar.Visibility = Visibility.Collapsed;
             ChargeText.Text = "Battery N/A";
-            ChargeText.Foreground = new SolidColorBrush(colors.Foreground);
+            ChargeText.Foreground = fgBrush;
         }
 
-        BoltIcon.Foreground = new SolidColorBrush(colors.Foreground);
+        BoltIcon.Foreground = fgBrush;
         BoltIcon.Visibility = IsCharging ? Visibility.Visible : Visibility.Collapsed;
     }
 }

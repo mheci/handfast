@@ -45,6 +45,11 @@ public sealed class RevisionGate
 /// </summary>
 public static class FluentCardBuilder
 {
+    [ThreadStatic]
+    private static Dictionary<string, Style>? t_styleCache;
+
+    [ThreadStatic]
+    private static FontFamily? t_monoFontFamily;
     public static Border Card(UIElement? child = null, Thickness? padding = null)
     {
         var border = new Border
@@ -96,8 +101,8 @@ public static class FluentCardBuilder
         var colors = SemanticPalette.Resolve(tone, actualTheme);
         return new Border
         {
-            Background = new SolidColorBrush(colors.Background),
-            BorderBrush = new SolidColorBrush(colors.Border),
+            Background = SemanticPalette.Brush(colors.Background),
+            BorderBrush = SemanticPalette.Brush(colors.Border),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
             Padding = padding ?? new Thickness(16, 12, 16, 12),
@@ -308,7 +313,7 @@ public static class FluentCardBuilder
     }
 
     public static FontFamily MonoFontFamily() =>
-        (FontFamily)Application.Current.Resources["HandfastMonoFont"];
+        t_monoFontFamily ??= (FontFamily)Application.Current.Resources["HandfastMonoFont"];
 
     public static Button AccentButton(string content, RoutedEventHandler? onClick = null)
     {
@@ -324,6 +329,14 @@ public static class FluentCardBuilder
         return btn;
     }
 
-    private static Style LookupStyle(string key) =>
-        (Style)Application.Current.Resources[key];
+    private static Style LookupStyle(string key)
+    {
+        Dictionary<string, Style> cache = t_styleCache ??= new Dictionary<string, Style>(8, StringComparer.Ordinal);
+        if (!cache.TryGetValue(key, out Style? style))
+        {
+            style = (Style)Application.Current.Resources[key];
+            cache[key] = style;
+        }
+        return style;
+    }
 }

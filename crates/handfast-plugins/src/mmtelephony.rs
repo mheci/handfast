@@ -144,6 +144,14 @@ impl Plugin for MmTelephonyPlugin {
         &roster::MMTELEPHONY
     }
 
+    fn has_tick_work(&self) -> bool {
+        true
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         let mut output = PluginOutput::new();
 

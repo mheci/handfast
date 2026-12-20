@@ -20,6 +20,8 @@ public sealed class EditableRunCommand
 /// </summary>
 public sealed class ConfigDraft
 {
+    private DaemonConfigSnapshot? _lastLoadedSnapshot;
+
     public bool Loaded { get; private set; }
     public bool Dirty { get; set; }
 
@@ -40,14 +42,16 @@ public sealed class ConfigDraft
     {
         Loaded = true;
         Dirty = false;
+        _lastLoadedSnapshot = cfg;
         DeviceName = cfg.ConfiguredDeviceName ?? string.Empty;
         IncomingDir = cfg.ConfiguredIncomingDir ?? string.Empty;
         ContactsDirectory = cfg.ContactsDirectory ?? string.Empty;
         MmTelephonyEnabled = cfg.MmTelephonyEnabled;
 
         RunCommands.Clear();
-        foreach (RunCommandEntry entry in cfg.RunCommands)
+        for (int i = 0; i < cfg.RunCommands.Count; i++)
         {
+            RunCommandEntry entry = cfg.RunCommands[i];
             RunCommands.Add(new EditableRunCommand
             {
                 Key = entry.Key,
@@ -62,10 +66,16 @@ public sealed class ConfigDraft
 
     public void SyncIfClean(DaemonConfigSnapshot cfg)
     {
-        if (!Loaded || !Dirty)
+        if (!Loaded)
         {
             LoadFrom(cfg);
+            return;
         }
+        if (Dirty || cfg.ContentEquals(_lastLoadedSnapshot))
+        {
+            return;
+        }
+        LoadFrom(cfg);
     }
 
     public void ApplyPickedExecutable(string path)

@@ -64,6 +64,14 @@ impl Plugin for FindMyPhonePlugin {
         Ok(PluginOutput::new())
     }
 
+    fn has_tick_work(&self) -> bool {
+        self.pending > 0
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if self.pending == 0 {
             return Ok(PluginOutput::new());

@@ -35,6 +35,8 @@ impl MalformedBudget {
 pub struct Discovery {
     socket: UdpSocket,
     identity: Identity,
+    announcement_bytes: Vec<u8>,
+    recv_buf: tokio::sync::Mutex<Vec<u8>>,
     port: u16,
     extra_broadcast_targets: Vec<SocketAddr>,
 }
@@ -51,6 +53,8 @@ impl Discovery {
         if identity.tcp_port.is_none() {
             identity.tcp_port = Some(tcp_port);
         }
+        let announcement_packet = identity.to_packet()?;
+        let announcement_bytes = serde_json::to_vec(&announcement_packet)?;
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         // SO_REUSEADDR lets a restart rebind a port still held by a closing
         // socket. It is Unix only, matching the TCP listener; on Windows it
@@ -67,6 +71,8 @@ impl Discovery {
         Ok(Self {
             socket,
             identity,
+            announcement_bytes,
+            recv_buf: tokio::sync::Mutex::new(vec![0u8; 64 * 1024]),
             port,
             extra_broadcast_targets: Vec::new(),
         })
@@ -115,9 +121,9 @@ impl Discovery {
     ///
     /// Fails when the identity cannot be encoded or the datagram is rejected.
     pub async fn announce(&self, target: SocketAddr) -> Result<()> {
-        let packet = self.identity.to_packet()?;
-        let bytes = serde_json::to_vec(&packet)?;
-        self.socket.send_to(&bytes, target).await?;
+        self.socket
+            .send_to(&self.announcement_bytes, target)
+            .await?;
         Ok(())
     }
 
@@ -131,13 +137,11 @@ impl Discovery {
     ///
     /// Fails when the identity cannot be encoded or every target send fails.
     pub async fn announce_broadcast(&self) -> Result<()> {
-        let packet = self.identity.to_packet()?;
-        let bytes = serde_json::to_vec(&packet)?;
         let targets = self.broadcast_targets();
         let mut sent = 0usize;
         let mut last_error = None;
         for target in targets {
-            match self.socket.send_to(&bytes, target).await {
+            match self.socket.send_to(&self.announcement_bytes, target).await {
                 Ok(_) => sent += 1,
                 Err(error) => {
                     tracing::debug!(%target, %error, "broadcast send failed on target");
@@ -165,7 +169,7 @@ impl Discovery {
     ///
     /// Fails when the socket read fails with a non-transient error.
     pub async fn recv(&self) -> Result<(SocketAddr, DiscoveryAnnouncement)> {
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut buffer = self.recv_buf.lock().await;
         let mut budget = MalformedBudget::default();
         loop {
             let (size, address) = match self.socket.recv_from(&mut buffer).await {

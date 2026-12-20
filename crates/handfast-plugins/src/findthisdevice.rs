@@ -48,6 +48,14 @@ impl Plugin for FindThisDevicePlugin {
         &roster::FINDTHISDEVICE
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,

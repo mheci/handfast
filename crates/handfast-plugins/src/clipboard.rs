@@ -143,6 +143,14 @@ impl Plugin for ClipboardPlugin {
         Ok(PluginOutput::new().with_packet(packet))
     }
 
+    fn has_tick_work(&self) -> bool {
+        true
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         match self.poll(ctx).await {
             Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),

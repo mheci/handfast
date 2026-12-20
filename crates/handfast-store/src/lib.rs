@@ -164,6 +164,22 @@ impl Drop for IdentityRecord {
 
 impl ZeroizeOnDrop for IdentityRecord {}
 
+/// Consolidated snapshot of GUI-relevant persistent state read in one `redb`
+/// read transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuiStateSnapshot {
+    /// All paired (certificate-pinned) devices sorted by device ID.
+    pub paired_devices: Vec<DeviceRecord>,
+    /// Global default plugin enable/disable overrides.
+    pub global_plugin_overrides: Vec<(String, bool)>,
+    /// Per-device plugin enable/disable overrides for paired devices.
+    pub device_plugin_overrides: Vec<(String, Vec<(String, bool)>)>,
+    /// Optional persisted custom device name.
+    pub configured_device_name: Option<String>,
+    /// Optional persisted custom incoming directory path string.
+    pub configured_incoming_dir: Option<String>,
+}
+
 /// Embedded state.
 pub struct Store {
     database: Database,
@@ -441,6 +457,97 @@ impl Store {
         format!("*\u{1f}{plugin}")
     }
 
+    fn plugin_prefix_range(prefix: &str) -> (String, String) {
+        let start = format!("{prefix}\u{1f}");
+        let end = format!("{prefix}\u{20}");
+        (start, end)
+    }
+
+    /// List every paired (certificate-pinned) device in one read transaction,
+    /// sorted by device ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn paired_devices(&self) -> Result<Vec<DeviceRecord>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(DEVICES)?;
+        let mut paired = Vec::new();
+        for entry in table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            if device.certificate_fingerprint.is_some() {
+                paired.push(device);
+            }
+        }
+        paired.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(paired)
+    }
+
+    /// Read all paired devices, global/per-device plugin overrides, and
+    /// configurable daemon settings in a single `redb` read transaction using
+    /// B-tree prefix range scans on `PLUGIN_STATE`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn gui_state_snapshot(&self) -> Result<GuiStateSnapshot> {
+        let read = self.database.begin_read()?;
+        let devices_table = read.open_table(DEVICES)?;
+        let mut paired_devices = Vec::new();
+        for entry in devices_table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            if device.certificate_fingerprint.is_some() {
+                paired_devices.push(device);
+            }
+        }
+        paired_devices.sort_by(|left, right| left.id.cmp(&right.id));
+
+        let plugins_table = read.open_table(PLUGIN_STATE)?;
+        let (global_start, global_end) = Self::plugin_prefix_range("*");
+        let mut global_plugin_overrides = Vec::new();
+        for entry in plugins_table.range(global_start.as_str()..global_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(global_start.as_str()) {
+                global_plugin_overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+
+        let mut device_plugin_overrides = Vec::with_capacity(paired_devices.len());
+        for device in &paired_devices {
+            let (dev_start, dev_end) = Self::plugin_prefix_range(&device.id);
+            let mut overrides = Vec::new();
+            for entry in plugins_table.range(dev_start.as_str()..dev_end.as_str())? {
+                let (key, value) = entry?;
+                if let Some(plugin) = key.value().strip_prefix(dev_start.as_str()) {
+                    overrides.push((plugin.to_string(), value.value() != 0));
+                }
+            }
+            if !overrides.is_empty() {
+                device_plugin_overrides.push((device.id.clone(), overrides));
+            }
+        }
+
+        let settings_table = read.open_table(SETTINGS)?;
+        let configured_device_name = settings_table
+            .get("device_name")?
+            .map(|value| value.value().trim().to_string())
+            .filter(|value| !value.is_empty());
+        let configured_incoming_dir = settings_table
+            .get("incoming_dir")?
+            .map(|value| value.value().trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        Ok(GuiStateSnapshot {
+            paired_devices,
+            global_plugin_overrides,
+            device_plugin_overrides,
+            configured_device_name,
+            configured_incoming_dir,
+        })
+    }
+
     /// List all stored device records sorted by device ID.
     ///
     /// # Errors
@@ -514,13 +621,13 @@ impl Store {
     ///
     /// Fails when the read fails.
     pub fn device_plugin_overrides(&self, device_id: &str) -> Result<Vec<(String, bool)>> {
-        let prefix = format!("{device_id}\u{1f}");
+        let (start, end) = Self::plugin_prefix_range(device_id);
         let read = self.database.begin_read()?;
         let table = read.open_table(PLUGIN_STATE)?;
         let mut overrides = Vec::new();
-        for entry in table.iter()? {
+        for entry in table.range(start.as_str()..end.as_str())? {
             let (key, value) = entry?;
-            if let Some(plugin) = key.value().strip_prefix(&prefix) {
+            if let Some(plugin) = key.value().strip_prefix(start.as_str()) {
                 overrides.push((plugin.to_string(), value.value() != 0));
             }
         }
@@ -579,12 +686,13 @@ impl Store {
     ///
     /// Fails when the read fails.
     pub fn global_plugin_overrides(&self) -> Result<Vec<(String, bool)>> {
+        let (start, end) = Self::plugin_prefix_range("*");
         let read = self.database.begin_read()?;
         let table = read.open_table(PLUGIN_STATE)?;
         let mut overrides = Vec::new();
-        for entry in table.iter()? {
+        for entry in table.range(start.as_str()..end.as_str())? {
             let (key, value) = entry?;
-            if let Some(plugin) = key.value().strip_prefix("*\u{1f}") {
+            if let Some(plugin) = key.value().strip_prefix(start.as_str()) {
                 overrides.push((plugin.to_string(), value.value() != 0));
             }
         }
@@ -793,6 +901,42 @@ mod tests {
         assert_eq!(record.name, "Phone");
         assert_eq!(record.device_type, "phone");
         assert_eq!(record.last_seen, Some(1_700_000_100));
+    }
+
+    #[test]
+    fn paired_devices_and_gui_state_snapshot_read_in_single_txn() {
+        let (_directory, store) = test_store();
+        store.upsert_device(&device("b_dev", "Phone B")).unwrap();
+        store.upsert_device(&device("a_dev", "Phone A")).unwrap();
+        store.upsert_device(&device("u_dev", "Unpaired")).unwrap();
+        store.set_trusted("b_dev", Some([0xBB; 32])).unwrap();
+        store.set_trusted("a_dev", Some([0xAA; 32])).unwrap();
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store.set_plugin_enabled("a_dev", "ping", true).unwrap();
+        store.set_plugin_enabled("a_dev", "battery", false).unwrap();
+        store.set_setting("device_name", "Lab Box").unwrap();
+        store.set_setting("incoming_dir", "  /tmp/in  ").unwrap();
+
+        let paired = store.paired_devices().unwrap();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].id, "a_dev");
+        assert_eq!(paired[1].id, "b_dev");
+
+        let snap = store.gui_state_snapshot().unwrap();
+        assert_eq!(snap.paired_devices, paired);
+        assert_eq!(
+            snap.global_plugin_overrides,
+            vec![("ping".to_string(), false)]
+        );
+        assert_eq!(
+            snap.device_plugin_overrides,
+            vec![(
+                "a_dev".to_string(),
+                vec![("battery".to_string(), false), ("ping".to_string(), true)]
+            )]
+        );
+        assert_eq!(snap.configured_device_name.as_deref(), Some("Lab Box"));
+        assert_eq!(snap.configured_incoming_dir.as_deref(), Some("/tmp/in"));
     }
 
     #[test]

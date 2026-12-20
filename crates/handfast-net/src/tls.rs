@@ -10,7 +10,7 @@
 //! until the plaintext hello, so a per-connection verifier would duplicate the
 //! policy.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -24,12 +24,11 @@ use crate::identity::TlsIdentity;
 
 // shortcut: the parsed EcdsaKeyPair rustls keeps for a config is not
 // zeroized on drop in ring 0.17; the PKCS#8 copy passed to rustls is
-// zeroized by its ring key provider after parsing. The per-handshake config
-// rebuild bounds that copy's exposure. rcgen 0.14 KeyPair::generate and
-// KeyPair::try_from also keep a serialized DER and a parsed ring key
-// unzeroized under the crypto and ring features. Upgrade when ring or rcgen
-// zeroizes a parsed key; rcgen's zeroize feature clears only the serialized
-// DER.
+// zeroized by its ring key provider after parsing. rcgen 0.14
+// KeyPair::generate and KeyPair::try_from also keep a serialized DER and a
+// parsed ring key unzeroized under the crypto and ring features. Upgrade when
+// ring or rcgen zeroizes a parsed key; rcgen's zeroize feature clears only
+// the serialized DER.
 
 /// TLS 1.3 first so a peer that offers both negotiates 1.3. TLS 1.2 stays for
 /// the official Android client, whose `SSLContext` caps it at 1.2.
@@ -40,32 +39,33 @@ const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
 // KX; KDE Connect negotiates classical TLS 1.2/1.3 over ring.
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
-/// The dialer's TLS server configuration.
-///
-/// The dialer presents its certificate and requires one from the listener.
-pub(crate) fn server_config(tls: &TlsIdentity) -> Result<Arc<ServerConfig>, TlsError> {
+/// Build the dialer's TLS server configuration once from DER material.
+pub(crate) fn build_server_config(
+    cert_der: &[u8],
+    key_der: &[u8],
+) -> Result<Arc<ServerConfig>, TlsError> {
     let provider = crypto_provider();
     let config = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(PROTOCOL_VERSIONS)
         .map_err(|error| TlsError::Certificate(format!("TLS versions: {error}")))?
         .with_client_cert_verifier(Arc::new(AcceptAnyClientCert { provider }))
         .with_single_cert(
-            vec![CertificateDer::from(tls.cert_der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(tls.key_der().to_vec())),
+            vec![CertificateDer::from(cert_der.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
         )
         .map_err(|error| TlsError::Certificate(format!("server certificate: {error}")))?;
     Ok(Arc::new(config))
 }
 
-/// The listener's TLS client configuration.
-///
-/// The listener presents its certificate and accepts any server chain. The
-/// server name is ignored by the verifier; the peer identity comes from the
-/// certificate common name after the handshake.
-pub(crate) fn client_config(tls: &TlsIdentity) -> Result<Arc<ClientConfig>, TlsError> {
+/// Build the listener's TLS client configuration once from DER material.
+pub(crate) fn build_client_config(
+    cert_der: &[u8],
+    key_der: &[u8],
+) -> Result<Arc<ClientConfig>, TlsError> {
     let provider = crypto_provider();
     let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(PROTOCOL_VERSIONS)
@@ -73,11 +73,23 @@ pub(crate) fn client_config(tls: &TlsIdentity) -> Result<Arc<ClientConfig>, TlsE
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
         .with_client_auth_cert(
-            vec![CertificateDer::from(tls.cert_der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(tls.key_der().to_vec())),
+            vec![CertificateDer::from(cert_der.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
         )
         .map_err(|error| TlsError::Certificate(format!("client certificate: {error}")))?;
     Ok(Arc::new(config))
+}
+
+/// The dialer's cached TLS server configuration.
+#[inline]
+pub(crate) fn server_config(tls: &TlsIdentity) -> Result<Arc<ServerConfig>, TlsError> {
+    Ok(Arc::clone(tls.server_config()))
+}
+
+/// The listener's cached TLS client configuration.
+#[inline]
+pub(crate) fn client_config(tls: &TlsIdentity) -> Result<Arc<ClientConfig>, TlsError> {
+    Ok(Arc::clone(tls.client_config()))
 }
 
 /// Accept-any server verifier. It checks proof of possession and defers the

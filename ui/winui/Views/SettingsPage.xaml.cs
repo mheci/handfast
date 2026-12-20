@@ -596,10 +596,11 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        var errColors = SemanticPalette.Resolve(StatusTone.Danger, ActualTheme);
-        var warnColors = SemanticPalette.Resolve(StatusTone.Warning, ActualTheme);
-        var infoColors = SemanticPalette.Resolve(StatusTone.Info, ActualTheme);
-        var mutedColors = SemanticPalette.Resolve(StatusTone.Neutral, ActualTheme);
+        Brush errBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Danger, ActualTheme).Foreground);
+        Brush warnBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Warning, ActualTheme).Foreground);
+        Brush infoBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Info, ActualTheme).Foreground);
+        Brush mutedBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Neutral, ActualTheme).Foreground);
+        Brush primaryBrush = SemanticPalette.PrimaryTextBrush(ActualTheme);
 
         foreach (LogEntry entry in filtered)
         {
@@ -610,11 +611,11 @@ public sealed partial class SettingsPage : Page
 
             Brush fg = (entry.Level ?? string.Empty).ToUpperInvariant() switch
             {
-                "ERROR" => new SolidColorBrush(errColors.Foreground),
-                "WARN" or "WARNING" => new SolidColorBrush(warnColors.Foreground),
-                "DEBUG" or "TRACE" => new SolidColorBrush(mutedColors.Foreground),
-                "INFO" => SemanticPalette.PrimaryTextBrush(ActualTheme),
-                _ => new SolidColorBrush(infoColors.Foreground),
+                "ERROR" => errBrush,
+                "WARN" or "WARNING" => warnBrush,
+                "DEBUG" or "TRACE" => mutedBrush,
+                "INFO" => primaryBrush,
+                _ => infoBrush,
             };
 
             TextBlock lineText = FluentCardBuilder.MonoText(rawLine, wrap: false);

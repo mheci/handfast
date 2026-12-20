@@ -391,7 +391,7 @@ public sealed partial class PluginsPage : Page
             {
                 Text = slot.FailureReason,
                 FontSize = 12,
-                Foreground = new SolidColorBrush(diagColors.Foreground),
+                Foreground = SemanticPalette.Brush(diagColors.Foreground),
                 TextWrapping = TextWrapping.Wrap,
             });
         }

@@ -194,8 +194,16 @@ impl Plugin for ShareInputDevicesRemotePlugin {
         Ok(PluginOutput::new())
     }
 
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
         telemetry.input_share_granted = self.state == ShareState::Granted;
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {

@@ -296,11 +296,13 @@ impl DeviceSession {
     ) -> Self {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let (stop_tx, stop_rx) = watch::channel(None);
+        let telemetry_revision = Arc::new(AtomicU64::new(1));
         let handle = SessionHandle {
             tx,
             stop_tx,
             delivery_timeout: limits.delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
+            telemetry_revision: Arc::clone(&telemetry_revision),
         };
         let task = tokio::spawn(run(
             peer,
@@ -315,6 +317,7 @@ impl DeviceSession {
             deps,
             config,
             plugin_overrides,
+            telemetry_revision,
         ));
         Self { task, handle }
     }
@@ -344,9 +347,17 @@ pub struct SessionHandle {
     stop_tx: watch::Sender<Option<String>>,
     delivery_timeout: Duration,
     drops: Arc<AtomicU64>,
+    telemetry_revision: Arc<AtomicU64>,
 }
 
 impl SessionHandle {
+    /// Lock-free monotonic revision counter bumped whenever this session's
+    /// plugin state or telemetry may have mutated (not bumped on idle no-op ticks).
+    #[must_use]
+    pub fn telemetry_revision(&self) -> u64 {
+        self.telemetry_revision.load(Ordering::Acquire)
+    }
+
     /// Deliver one packet without waiting. A full queue drops the packet.
     pub fn deliver(&self, packet: Packet) {
         if let Err(error) = self.tx.try_send(SessionInput::Packet(packet)) {
@@ -955,6 +966,7 @@ async fn run(
     deps: Option<TransferDeps>,
     config: Arc<PluginConfig>,
     plugin_overrides: Vec<(&'static str, bool)>,
+    telemetry_revision: Arc<AtomicU64>,
 ) {
     let SessionChannels {
         mut input,
@@ -980,6 +992,7 @@ async fn run(
     let mut runner = deps.map(|deps| TransferRunner::new(deps, events.clone()));
 
     let dispatch = host.on_connect().await;
+    telemetry_revision.fetch_add(1, Ordering::Release);
     let transfers = send_dispatch(&link, &events, &device_id, dispatch).await;
     if let Some(runner) = runner.as_mut() {
         runner.enqueue_all(transfers).await;
@@ -1036,10 +1049,26 @@ async fn run(
                 if let Some(reason) = stop.borrow().clone() {
                     break reason;
                 }
-                handle_input(input, &mut host, &mut runner, &link, &events, &device_id).await;
+                handle_input(
+                    input,
+                    &mut host,
+                    &mut runner,
+                    &link,
+                    &events,
+                    &device_id,
+                    &telemetry_revision,
+                )
+                .await;
             }
             SessionStep::Tick => {
                 let dispatch = host.on_tick().await;
+                if !dispatch.packets.is_empty()
+                    || !dispatch.events.is_empty()
+                    || !dispatch.errors.is_empty()
+                    || !dispatch.transfers.is_empty()
+                {
+                    telemetry_revision.fetch_add(1, Ordering::Release);
+                }
                 let transfers = send_dispatch(&link, &events, &device_id, dispatch).await;
                 if let Some(runner) = runner.as_mut() {
                     runner.enqueue_all(transfers).await;
@@ -1078,10 +1107,12 @@ async fn handle_input(
     link: &LinkHandle,
     events: &mpsc::Sender<DaemonEvent>,
     device_id: &DeviceId,
+    telemetry_revision: &AtomicU64,
 ) {
     match input {
         SessionInput::Packet(packet) | SessionInput::Share(packet) => {
             let dispatch = host.dispatch(&packet).await;
+            telemetry_revision.fetch_add(1, Ordering::Release);
             let transfers = send_dispatch(link, events, device_id, dispatch).await;
             if let Some(runner) = runner.as_mut() {
                 runner.enqueue_all(transfers).await;
@@ -1097,6 +1128,7 @@ async fn handle_input(
         },
         SessionInput::Action { action, reply } => {
             let dispatch = host.act(&action).await;
+            telemetry_revision.fetch_add(1, Ordering::Release);
             let error = dispatch.errors.first().map(ToString::to_string);
             let transfers = send_dispatch(link, events, device_id, dispatch).await;
             if let Some(runner) = runner.as_mut() {
@@ -1119,6 +1151,7 @@ async fn handle_input(
             reply,
         } => {
             let dispatch = host.set_plugin_enabled_live(&plugin, enabled).await;
+            telemetry_revision.fetch_add(1, Ordering::Release);
             let error = dispatch.errors.first().map(ToString::to_string);
             let transfers = send_dispatch(link, events, device_id, dispatch).await;
             if let Some(runner) = runner.as_mut() {
@@ -2355,6 +2388,7 @@ mod tests {
             stop_tx: watch::channel(None).0,
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
+            telemetry_revision: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));
@@ -2385,6 +2419,7 @@ mod tests {
             stop_tx: watch::channel(None).0,
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
+            telemetry_revision: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));
@@ -2729,6 +2764,7 @@ mod tests {
             stop_tx: watch::channel(None).0,
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
+            telemetry_revision: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));

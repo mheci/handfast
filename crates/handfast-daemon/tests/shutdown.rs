@@ -16,6 +16,7 @@ async fn run_returns_when_the_shutdown_future_completes() {
     // Keep the control socket under the temp data directory instead of the
     // user's runtime directory.
     std::env::remove_var("XDG_RUNTIME_DIR");
+    std::env::set_var("HANDFAST_HEADLESS_DESKTOP", "1");
     let directory = tempfile::tempdir().expect("create the test state directory");
     let tcp_port = free_tcp_port();
     let (shutdown, shutdown_rx) = oneshot::channel();
@@ -45,6 +46,7 @@ async fn run_returns_when_the_shutdown_future_completes() {
 async fn run_returns_when_the_control_channel_requests_shutdown() {
     let _serial = SERIAL.lock().await;
     std::env::remove_var("XDG_RUNTIME_DIR");
+    std::env::set_var("HANDFAST_HEADLESS_DESKTOP", "1");
     let directory = tempfile::tempdir().expect("create the test state directory");
     let data_dir = directory.path().join("data");
     let tcp_port = free_tcp_port();

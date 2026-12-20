@@ -84,6 +84,14 @@ impl Plugin for ConnectivityReportPlugin {
         &roster::CONNECTIVITY_REPORT
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     async fn on_packet(
         &mut self,
         _ctx: &mut PluginContext<'_>,

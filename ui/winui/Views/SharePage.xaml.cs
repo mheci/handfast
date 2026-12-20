@@ -105,7 +105,7 @@ public sealed partial class SharePage : Page
         var accent = SemanticPalette.Resolve(StatusTone.Accent, ActualTheme);
         if (hovered.Count > 0)
         {
-            DropzoneBorder.BorderBrush = new SolidColorBrush(accent.Foreground);
+            DropzoneBorder.BorderBrush = SemanticPalette.Brush(accent.Foreground);
             DropzoneBorder.BorderThickness = new Thickness(2);
             DropzoneTitleText.Text = $"Release to Send {hovered.Count} File(s)";
             DropzoneSubtitleText.Text = string.Join("  ·  ", hovered.Take(4));

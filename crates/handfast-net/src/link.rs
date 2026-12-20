@@ -228,12 +228,13 @@ pub(crate) async fn accept_handshake(
             remote_addr,
         },
         reader: LinkReader {
-            reader: BufReader::new(reader),
+            reader: BufReader::with_capacity(32 * 1024, reader),
+            line: Vec::with_capacity(512),
         },
         writer: LinkWriter {
             writer,
             write_timeout: limits.write_timeout,
-            line: Vec::new(),
+            line: Vec::with_capacity(512),
         },
         permit,
     })
@@ -336,12 +337,13 @@ pub async fn connect(
             remote_addr,
         },
         reader: LinkReader {
-            reader: BufReader::new(reader),
+            reader: BufReader::with_capacity(32 * 1024, reader),
+            line: Vec::with_capacity(512),
         },
         writer: LinkWriter {
             writer,
             write_timeout: limits.write_timeout,
-            line: Vec::new(),
+            line: Vec::with_capacity(512),
         },
         permit,
     })
@@ -393,6 +395,7 @@ impl LinkedPeer {
 /// The read half of an established link.
 pub struct LinkReader {
     reader: BufReader<ReadHalf<TlsStream<TcpStream>>>,
+    line: Vec<u8>,
 }
 
 impl LinkReader {
@@ -402,7 +405,11 @@ impl LinkReader {
     ///
     /// Fails on a truncated or malformed line or an oversized line.
     pub async fn recv(&mut self) -> Result<Option<Packet>> {
-        read_buffered_line(&mut self.reader, MAX_LINK_LINE).await
+        let result = read_buffered_line_into(&mut self.reader, &mut self.line, MAX_LINK_LINE).await;
+        if self.line.capacity() > 64 * 1024 {
+            self.line = Vec::with_capacity(4096);
+        }
+        result
     }
 }
 
@@ -413,6 +420,22 @@ pub struct LinkWriter {
     line: Vec<u8>,
 }
 
+async fn poll_once_or_timeout<F, T>(duration: Duration, fut: F) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    let first = std::future::poll_fn(|cx| match pinned.as_mut().poll(cx) {
+        std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await;
+    if let Some(val) = first {
+        return Ok(val);
+    }
+    timeout(duration, pinned).await.map_err(|_| ())
+}
+
 impl LinkWriter {
     /// Send one newline-delimited packet.
     ///
@@ -421,13 +444,16 @@ impl LinkWriter {
     /// Fails when the line cannot be encoded, the write times out or the
     /// stream rejects the write.
     pub async fn send(&mut self, packet: &Packet) -> Result<()> {
-        timeout(
+        let res = poll_once_or_timeout(
             self.write_timeout,
             send_line(&mut self.writer, &mut self.line, packet, MAX_LINK_LINE),
         )
         .await
-        .map_err(|_| NetError::Timeout("line write"))??;
-        Ok(())
+        .map_err(|()| NetError::Timeout("line write"))?;
+        if self.line.capacity() > 64 * 1024 {
+            self.line = Vec::with_capacity(4096);
+        }
+        res
     }
 
     /// Send TLS close-notify and close the link.
@@ -516,14 +542,16 @@ async fn read_line_unbuffered<R: AsyncRead + Unpin>(reader: &mut R, max: usize) 
     decode_line(&line)
 }
 
-/// Read one newline-terminated JSON line through a buffered reader.
+/// Read one newline-terminated JSON line through a buffered reader, reusing
+/// `line`.
 ///
 /// Returns `Ok(None)` on a clean EOF before the first byte.
-async fn read_buffered_line<R: AsyncBufRead + Unpin>(
+async fn read_buffered_line_into<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    line: &mut Vec<u8>,
     max: usize,
 ) -> Result<Option<Packet>> {
-    let mut line = Vec::new();
+    line.clear();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -535,14 +563,23 @@ async fn read_buffered_line<R: AsyncBufRead + Unpin>(
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take = newline.unwrap_or(available.len());
-        if line.len() + take > max {
-            return Err(line_too_large(line.len() + take, max));
+        let total = line.len() + take;
+        if total > max {
+            line.clear();
+            return Err(line_too_large(total, max));
+        }
+        if line.is_empty() {
+            if let Some(index) = newline {
+                let decoded = decode_line(&available[..index]);
+                reader.consume(index + 1);
+                return decoded.map(Some);
+            }
         }
         line.extend_from_slice(&available[..take]);
         let consumed = newline.map_or(available.len(), |index| index + 1);
         reader.consume(consumed);
         if newline.is_some() {
-            return decode_line(&line).map(Some);
+            return decode_line(line).map(Some);
         }
     }
 }

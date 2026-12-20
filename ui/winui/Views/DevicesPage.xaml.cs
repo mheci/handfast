@@ -153,7 +153,7 @@ public sealed partial class DevicesPage : Page
                 FontFamily = FluentCardBuilder.MonoFontFamily(),
                 FontSize = 20,
                 FontWeight = Microsoft.UI.Text.FontWeights.Bold,
-                Foreground = new SolidColorBrush(infoColors.Foreground),
+                Foreground = SemanticPalette.Brush(infoColors.Foreground),
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
@@ -220,13 +220,14 @@ public sealed partial class DevicesPage : Page
             }
 
             var sasStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            SolidColorBrush warnFgBrush = SemanticPalette.Brush(warnColors.Foreground);
             sasStack.Children.Add(new TextBlock
             {
                 Text = "PAIRING KEY",
                 FontSize = 10,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Foreground = new SolidColorBrush(warnColors.Foreground),
+                Foreground = warnFgBrush,
             });
             sasStack.Children.Add(new TextBlock
             {
@@ -235,11 +236,11 @@ public sealed partial class DevicesPage : Page
                 FontSize = 20,
                 FontWeight = Microsoft.UI.Text.FontWeights.Bold,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Foreground = new SolidColorBrush(warnColors.Foreground),
+                Foreground = warnFgBrush,
             });
 
             Border sasPlaque = FluentCardBuilder.CodeBox(sasStack, new Thickness(14, 6, 14, 6));
-            sasPlaque.BorderBrush = new SolidColorBrush(warnColors.Border);
+            sasPlaque.BorderBrush = SemanticPalette.Brush(warnColors.Border);
             sasPlaque.VerticalAlignment = VerticalAlignment.Center;
 
             Button acceptBtn = FluentCardBuilder.AccentButton(
@@ -392,9 +393,9 @@ public sealed partial class DevicesPage : Page
                 var confirmBtn = new Button
                 {
                     Content = "Confirm Unpair",
-                    Background = new SolidColorBrush(dangerColors.Background),
-                    BorderBrush = new SolidColorBrush(dangerColors.Border),
-                    Foreground = new SolidColorBrush(dangerColors.Foreground),
+                    Background = SemanticPalette.Brush(dangerColors.Background),
+                    BorderBrush = SemanticPalette.Brush(dangerColors.Border),
+                    Foreground = SemanticPalette.Brush(dangerColors.Foreground),
                 };
                 confirmBtn.Click += (_, _) => _ = _controller.UnpairDeviceAsync(devId);
                 actionButtons.Add(confirmBtn);

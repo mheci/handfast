@@ -413,6 +413,14 @@ impl Plugin for ContactsPlugin {
         &roster::CONTACTS
     }
 
+    fn has_tick_work(&self) -> bool {
+        self.sync_queued
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if !self.sync_queued {
             return Ok(PluginOutput::new());

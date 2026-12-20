@@ -1,26 +1,18 @@
+using Handfast.WinUI.State;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Handfast.WinUI.Interop;
 
 /// <summary>
-/// Shared JSON serializer options matching Rust <c>serde_json</c> wire encoding.
+/// Shared JSON serializer options matching Rust <c>serde_json</c> wire encoding,
+/// backed by source-generated <see cref="BridgeJsonContext"/> metadata (zero reflection).
 /// </summary>
 public static class BridgeJson
 {
-    public static readonly JsonSerializerOptions Options = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-        Converters =
-        {
-            new PairConverter<string, string>(),
-            new PairConverter<string, bool>(),
-            new PairConverter<string, DeviceTelemetry>(),
-            new PairConverter<string, List<Pair<string, bool>>>(),
-        },
-    };
+    public static JsonSerializerOptions Options => BridgeJsonContext.Default.Options;
 }
 
 /// <summary>
@@ -29,40 +21,310 @@ public static class BridgeJson
 /// </summary>
 public sealed record Pair<TFirst, TSecond>(TFirst First, TSecond Second);
 
-internal sealed class PairConverter<TFirst, TSecond> : JsonConverter<Pair<TFirst, TSecond>>
+internal sealed class StringStringPairConverter : JsonConverter<Pair<string, string>>
 {
-    public override Pair<TFirst, TSecond> Read(
+    public override Pair<string, string> Read(
         ref Utf8JsonReader reader,
         Type typeToConvert,
         JsonSerializerOptions options)
     {
         if (reader.TokenType != JsonTokenType.StartArray)
         {
-            throw new JsonException("Expected 2-element JSON array for Rust tuple.");
+            throw new JsonException("Expected 2-element JSON array for (String, String) tuple.");
         }
-        reader.Read();
-        TFirst first = JsonSerializer.Deserialize<TFirst>(ref reader, options)!;
-        reader.Read();
-        TSecond second = JsonSerializer.Deserialize<TSecond>(ref reader, options)!;
-        reader.Read();
-        if (reader.TokenType != JsonTokenType.EndArray)
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading first tuple element.");
+        }
+        string first = reader.GetString() ?? string.Empty;
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading second tuple element.");
+        }
+        string second = reader.GetString() ?? string.Empty;
+        if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
         {
             throw new JsonException("Expected end of 2-element JSON array.");
         }
-        return new Pair<TFirst, TSecond>(first, second);
+        return new Pair<string, string>(first, second);
     }
 
     public override void Write(
         Utf8JsonWriter writer,
-        Pair<TFirst, TSecond> value,
+        Pair<string, string> value,
         JsonSerializerOptions options)
     {
         writer.WriteStartArray();
-        JsonSerializer.Serialize(writer, value.First, options);
-        JsonSerializer.Serialize(writer, value.Second, options);
+        writer.WriteStringValue(value.First);
+        writer.WriteStringValue(value.Second);
         writer.WriteEndArray();
     }
 }
+
+internal sealed class StringBoolPairConverter : JsonConverter<Pair<string, bool>>
+{
+    public override Pair<string, bool> Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            throw new JsonException("Expected 2-element JSON array for (String, bool) tuple.");
+        }
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading first tuple element.");
+        }
+        string first = reader.GetString() ?? string.Empty;
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading second tuple element.");
+        }
+        bool second = reader.GetBoolean();
+        if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
+        {
+            throw new JsonException("Expected end of 2-element JSON array.");
+        }
+        return new Pair<string, bool>(first, second);
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        Pair<string, bool> value,
+        JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        writer.WriteStringValue(value.First);
+        writer.WriteBooleanValue(value.Second);
+        writer.WriteEndArray();
+    }
+}
+
+internal sealed class StringTelemetryPairConverter : JsonConverter<Pair<string, DeviceTelemetry>>
+{
+    public override Pair<string, DeviceTelemetry> Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            throw new JsonException("Expected 2-element JSON array for (String, DeviceTelemetry) tuple.");
+        }
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading device ID.");
+        }
+        string first = reader.GetString() ?? string.Empty;
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading DeviceTelemetry.");
+        }
+        DeviceTelemetry second = JsonSerializer.Deserialize(
+            ref reader,
+            BridgeJsonContext.Default.DeviceTelemetry) ?? new DeviceTelemetry();
+        if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
+        {
+            throw new JsonException("Expected end of 2-element JSON array.");
+        }
+        return new Pair<string, DeviceTelemetry>(first, second);
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        Pair<string, DeviceTelemetry> value,
+        JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        writer.WriteStringValue(value.First);
+        JsonSerializer.Serialize(writer, value.Second, BridgeJsonContext.Default.DeviceTelemetry);
+        writer.WriteEndArray();
+    }
+}
+
+internal sealed class StringDeviceOverridesPairConverter : JsonConverter<Pair<string, List<Pair<string, bool>>>>
+{
+    public override Pair<string, List<Pair<string, bool>>> Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            throw new JsonException("Expected 2-element JSON array for device overrides tuple.");
+        }
+        if (!reader.Read())
+        {
+            throw new JsonException("Unexpected EOF reading device ID.");
+        }
+        string deviceId = reader.GetString() ?? string.Empty;
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+        {
+            throw new JsonException("Expected array of [plugin, bool] pairs.");
+        }
+
+        var list = new List<Pair<string, bool>>();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (reader.TokenType != JsonTokenType.StartArray)
+            {
+                throw new JsonException("Expected [plugin, bool] tuple array.");
+            }
+            if (!reader.Read())
+            {
+                throw new JsonException("Unexpected EOF reading plugin slug.");
+            }
+            string plugin = reader.GetString() ?? string.Empty;
+            if (!reader.Read())
+            {
+                throw new JsonException("Unexpected EOF reading plugin enabled bool.");
+            }
+            bool enabled = reader.GetBoolean();
+            if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
+            {
+                throw new JsonException("Expected end of [plugin, bool] tuple array.");
+            }
+            list.Add(new Pair<string, bool>(plugin, enabled));
+        }
+
+        if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
+        {
+            throw new JsonException("Expected end of device overrides tuple.");
+        }
+        return new Pair<string, List<Pair<string, bool>>>(deviceId, list);
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        Pair<string, List<Pair<string, bool>>> value,
+        JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        writer.WriteStringValue(value.First);
+        writer.WriteStartArray();
+        for (int i = 0; i < value.Second.Count; i++)
+        {
+            Pair<string, bool> item = value.Second[i];
+            writer.WriteStartArray();
+            writer.WriteStringValue(item.First);
+            writer.WriteBooleanValue(item.Second);
+            writer.WriteEndArray();
+        }
+        writer.WriteEndArray();
+        writer.WriteEndArray();
+    }
+}
+
+/// <summary>Zero-allocation ack envelope for void FFI commands (<c>{"ok":true,"data":{}}</c>).</summary>
+internal readonly record struct BridgeAckEnvelope
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("error")] public string? Error { get; init; }
+}
+
+/// <summary>Zero-allocation typed envelope for FFI queries (<c>{"ok":true,"data":...}</c>).</summary>
+internal readonly record struct BridgeEnvelope<TData>
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("error")] public string? Error { get; init; }
+    [JsonPropertyName("data")] public TData? Data { get; init; }
+}
+
+internal readonly record struct SingleInstancePayload
+{
+    [JsonPropertyName("is_primary")] public bool IsPrimary { get; init; }
+}
+
+internal readonly record struct TrayStartPayload
+{
+    [JsonPropertyName("supported")] public bool Supported { get; init; }
+}
+
+internal readonly record struct TrayDrainPayload
+{
+    [JsonPropertyName("events")] public List<TrayEventDto>? Events { get; init; }
+}
+
+internal readonly record struct PairRequestPayload
+{
+    [JsonPropertyName("verification_key")] public string? VerificationKey { get; init; }
+}
+
+internal readonly record struct ShareFilePayload
+{
+    [JsonPropertyName("bytes")] public ulong Bytes { get; init; }
+}
+
+internal readonly record struct SaveConfigPayload
+{
+    [JsonPropertyName("restart_required")] public bool RestartRequired { get; init; }
+}
+
+internal readonly record struct SftpCredentialsPayload
+{
+    [JsonPropertyName("credentials")] public SftpCredentials? Credentials { get; init; }
+}
+
+internal readonly record struct LoadGuiPrefsPayload
+{
+    [JsonPropertyName("prefs")] public GuiPrefs? Prefs { get; init; }
+}
+
+internal readonly record struct InstallServicePayload
+{
+    [JsonPropertyName("notes")] public List<string>? Notes { get; init; }
+}
+
+[JsonSourceGenerationOptions(
+    PropertyNameCaseInsensitive = false,
+    DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    Converters =
+    [
+        typeof(StringStringPairConverter),
+        typeof(StringBoolPairConverter),
+        typeof(StringTelemetryPairConverter),
+        typeof(StringDeviceOverridesPairConverter),
+    ])]
+[JsonSerializable(typeof(BridgeAckEnvelope), TypeInfoPropertyName = "BridgeAckEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<SingleInstancePayload>), TypeInfoPropertyName = "SingleInstanceEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<TrayStartPayload>), TypeInfoPropertyName = "TrayStartEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<TrayDrainPayload>), TypeInfoPropertyName = "TrayDrainEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<TrayWaitResult>), TypeInfoPropertyName = "TrayWaitEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<GuiSnapshotResult>), TypeInfoPropertyName = "GuiSnapshotEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<GuiSnapshotIfChangedResult>), TypeInfoPropertyName = "GuiSnapshotIfChangedEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<PairRequestPayload>), TypeInfoPropertyName = "PairRequestEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<ShareFilePayload>), TypeInfoPropertyName = "ShareFileEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<SaveConfigPayload>), TypeInfoPropertyName = "SaveConfigEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<SftpCredentialsPayload>), TypeInfoPropertyName = "SftpCredentialsEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<LoadGuiPrefsPayload>), TypeInfoPropertyName = "LoadGuiPrefsEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<LogTailSnapshot>), TypeInfoPropertyName = "LogTailEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<ServiceStatusInfo>), TypeInfoPropertyName = "ServiceStatusEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<InstallServicePayload>), TypeInfoPropertyName = "InstallServiceEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<UpdateCheckInfo>), TypeInfoPropertyName = "UpdateCheckEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<UpdateApplyInfo>), TypeInfoPropertyName = "UpdateApplyEnvelope")]
+[JsonSerializable(typeof(TraySnapshotDto))]
+[JsonSerializable(typeof(TrayWaitResult))]
+[JsonSerializable(typeof(TrayEventDto))]
+[JsonSerializable(typeof(List<TrayEventDto>))]
+[JsonSerializable(typeof(GuiSnapshotResult))]
+[JsonSerializable(typeof(GuiSnapshotIfChangedResult))]
+[JsonSerializable(typeof(GuiSnapshot))]
+[JsonSerializable(typeof(DeviceTelemetry))]
+[JsonSerializable(typeof(SaveConfigRequest))]
+[JsonSerializable(typeof(GuiPrefs))]
+[JsonSerializable(typeof(SftpCredentials))]
+[JsonSerializable(typeof(LogTailSnapshot))]
+[JsonSerializable(typeof(ServiceStatusInfo))]
+[JsonSerializable(typeof(UpdateCheckInfo))]
+[JsonSerializable(typeof(UpdateApplyInfo))]
+[JsonSerializable(typeof(Pair<string, string>))]
+[JsonSerializable(typeof(Pair<string, bool>))]
+[JsonSerializable(typeof(Pair<string, DeviceTelemetry>))]
+[JsonSerializable(typeof(Pair<string, List<Pair<string, bool>>>))]
+[JsonSerializable(typeof(List<Pair<string, bool>>))]
+[JsonSerializable(typeof(List<string>))]
+internal partial class BridgeJsonContext : JsonSerializerContext;
 
 /// <summary>Exception thrown when a native <c>handfast_daemon.dll</c> bridge call fails.</summary>
 public sealed class HandfastBridgeException : Exception
@@ -78,27 +340,57 @@ public sealed class HandfastBridgeException : Exception
 public sealed record GuiSnapshotResult
 {
     /// <summary><c>"running"</c>, <c>"stopped"</c>, or <c>"unreachable"</c>.</summary>
-    [JsonPropertyName("daemon_state")] public string DaemonState { get; init; } = "stopped";
-    [JsonPropertyName("error")] public string? Error { get; init; }
-    [JsonPropertyName("snapshot")] public GuiSnapshot? Snapshot { get; init; }
+    [JsonPropertyName("daemon_state")] public string DaemonState { get; set; } = "stopped";
+    [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("snapshot")] public GuiSnapshot? Snapshot { get; set; }
     /// <summary>True if the running daemon only answered legacy <c>Status</c> (no enriched telemetry).</summary>
-    [JsonPropertyName("legacy_fallback")] public bool LegacyFallback { get; init; }
+    [JsonPropertyName("legacy_fallback")] public bool LegacyFallback { get; set; }
 }
+
+/// <summary>
+/// Zero-heap-allocation conditional revision-gated snapshot poll result (<c>"op": "gui_snapshot_if_changed"</c>).
+/// When <see cref="Changed"/> is <c>false</c>, <see cref="Snapshot"/> is <c>null</c> and only
+/// <see cref="Revision"/> and <see cref="UptimeSecs"/> are returned (~147 UTF-8 bytes vs ~32 KiB).
+/// </summary>
+public readonly record struct GuiSnapshotIfChangedResult
+{
+    public GuiSnapshotIfChangedResult()
+    {
+    }
+
+    /// <summary><c>"running"</c>, <c>"stopped"</c>, or <c>"unreachable"</c>.</summary>
+    [JsonPropertyName("daemon_state")] public string DaemonState { get; init; } = "stopped";
+    [JsonPropertyName("error")] public string? Error { get; init; } = null;
+    [JsonPropertyName("revision")] public ulong Revision { get; init; } = 0;
+    [JsonPropertyName("uptime_secs")] public ulong UptimeSecs { get; init; } = 0;
+    [JsonPropertyName("changed")] public bool Changed { get; init; } = true;
+    [JsonPropertyName("snapshot")] public GuiSnapshot? Snapshot { get; init; } = null;
+    [JsonPropertyName("legacy_fallback")] public bool LegacyFallback { get; init; } = false;
+}
+
+internal sealed record CachedDevicePluginRowsEntry(string ScopeDeviceId, IReadOnlyList<ResolvedPluginRow> Rows);
 
 public sealed record GuiSnapshot
 {
-    [JsonPropertyName("status")] public DaemonStatus Status { get; init; } = new();
-    [JsonPropertyName("telemetry")] public List<Pair<string, DeviceTelemetry>> Telemetry { get; init; } = [];
-    [JsonPropertyName("roster_plugins")] public List<PluginSlotStatus> RosterPlugins { get; init; } = [];
-    [JsonPropertyName("global_plugin_overrides")] public List<Pair<string, bool>> GlobalPluginOverrides { get; init; } = [];
-    [JsonPropertyName("device_plugin_overrides")] public List<Pair<string, List<Pair<string, bool>>>> DevicePluginOverrides { get; init; } = [];
-    [JsonPropertyName("config")] public DaemonConfigSnapshot Config { get; init; } = new();
+    [JsonPropertyName("revision")] public ulong Revision { get; set; }
+    [JsonPropertyName("status")] public DaemonStatus Status { get; set; } = new();
+    [JsonPropertyName("telemetry")] public List<Pair<string, DeviceTelemetry>> Telemetry { get; set; } = [];
+    [JsonPropertyName("roster_plugins")] public List<PluginSlotStatus> RosterPlugins { get; set; } = [];
+    [JsonPropertyName("global_plugin_overrides")] public List<Pair<string, bool>> GlobalPluginOverrides { get; set; } = [];
+    [JsonPropertyName("device_plugin_overrides")] public List<Pair<string, List<Pair<string, bool>>>> DevicePluginOverrides { get; set; } = [];
+    [JsonPropertyName("config")] public DaemonConfigSnapshot Config { get; set; } = new();
+
+    // Lock-free lazy memoized 31-plugin resolution slots attached to this immutable snapshot instance.
+    [JsonIgnore] internal IReadOnlyList<ResolvedPluginRow>? CachedGlobalPluginRows;
+    [JsonIgnore] internal CachedDevicePluginRowsEntry? CachedDevicePluginRows;
 
     public DeviceTelemetry? TelemetryFor(string? deviceId)
     {
         if (string.IsNullOrEmpty(deviceId)) return null;
-        foreach (var pair in Telemetry)
+        List<Pair<string, DeviceTelemetry>> list = Telemetry;
+        for (int i = 0; i < list.Count; i++)
         {
+            Pair<string, DeviceTelemetry> pair = list[i];
             if (string.Equals(pair.First, deviceId, StringComparison.Ordinal))
             {
                 return pair.Second;
@@ -109,8 +401,10 @@ public sealed record GuiSnapshot
 
     public bool? GlobalOverrideFor(string pluginName)
     {
-        foreach (var pair in GlobalPluginOverrides)
+        List<Pair<string, bool>> list = GlobalPluginOverrides;
+        for (int i = 0; i < list.Count; i++)
         {
+            Pair<string, bool> pair = list[i];
             if (string.Equals(pair.First, pluginName, StringComparison.Ordinal))
             {
                 return pair.Second;
@@ -119,17 +413,33 @@ public sealed record GuiSnapshot
         return null;
     }
 
+    public List<Pair<string, bool>>? DeviceOverridesListFor(string deviceId)
+    {
+        List<Pair<string, List<Pair<string, bool>>>> devs = DevicePluginOverrides;
+        for (int i = 0; i < devs.Count; i++)
+        {
+            Pair<string, List<Pair<string, bool>>> dev = devs[i];
+            if (string.Equals(dev.First, deviceId, StringComparison.Ordinal))
+            {
+                return dev.Second;
+            }
+        }
+        return null;
+    }
+
     public bool? DeviceOverrideFor(string deviceId, string pluginName)
     {
-        foreach (var dev in DevicePluginOverrides)
+        List<Pair<string, bool>>? list = DeviceOverridesListFor(deviceId);
+        if (list is null)
         {
-            if (!string.Equals(dev.First, deviceId, StringComparison.Ordinal)) continue;
-            foreach (var ov in dev.Second)
+            return null;
+        }
+        for (int i = 0; i < list.Count; i++)
+        {
+            Pair<string, bool> ov = list[i];
+            if (string.Equals(ov.First, pluginName, StringComparison.Ordinal))
             {
-                if (string.Equals(ov.First, pluginName, StringComparison.Ordinal))
-                {
-                    return ov.Second;
-                }
+                return ov.Second;
             }
         }
         return null;
@@ -138,86 +448,119 @@ public sealed record GuiSnapshot
 
 public sealed record DaemonStatus
 {
-    [JsonPropertyName("version")] public string Version { get; init; } = "";
-    [JsonPropertyName("pid")] public uint Pid { get; init; }
-    [JsonPropertyName("uptime_secs")] public ulong UptimeSecs { get; init; }
-    [JsonPropertyName("identity")] public IdentitySummary Identity { get; init; } = new();
-    [JsonPropertyName("incoming_dir")] public string IncomingDir { get; init; } = "";
-    [JsonPropertyName("connected")] public List<DeviceSummary> Connected { get; init; } = [];
-    [JsonPropertyName("paired")] public List<PairedDevice> Paired { get; init; } = [];
-    [JsonPropertyName("pending_pairings")] public List<PairingSummary> PendingPairings { get; init; } = [];
-    [JsonPropertyName("transfers")] public List<TransferSummary> Transfers { get; init; } = [];
-    [JsonPropertyName("truncated")] public bool Truncated { get; init; }
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("pid")] public uint Pid { get; set; }
+    [JsonPropertyName("uptime_secs")] public ulong UptimeSecs { get; set; }
+    [JsonPropertyName("identity")] public IdentitySummary Identity { get; set; } = new();
+    [JsonPropertyName("incoming_dir")] public string IncomingDir { get; set; } = "";
+    [JsonPropertyName("connected")] public List<DeviceSummary> Connected { get; set; } = [];
+    [JsonPropertyName("paired")] public List<PairedDevice> Paired { get; set; } = [];
+    [JsonPropertyName("pending_pairings")] public List<PairingSummary> PendingPairings { get; set; } = [];
+    [JsonPropertyName("transfers")] public List<TransferSummary> Transfers { get; set; } = [];
+    [JsonPropertyName("truncated")] public bool Truncated { get; set; }
 }
 
 public sealed record IdentitySummary
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("device_name")] public string DeviceName { get; init; } = "";
-    [JsonPropertyName("device_type")] public string DeviceType { get; init; } = "desktop";
-    [JsonPropertyName("fingerprint")] public string Fingerprint { get; init; } = "";
-    [JsonPropertyName("tcp_port")] public ushort TcpPort { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = "";
+    [JsonPropertyName("device_type")] public string DeviceType { get; set; } = "desktop";
+    [JsonPropertyName("fingerprint")] public string Fingerprint { get; set; } = "";
+    [JsonPropertyName("tcp_port")] public ushort TcpPort { get; set; }
 }
 
 public sealed record DeviceSummary
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("device_name")] public string DeviceName { get; init; } = "";
-    [JsonPropertyName("device_type")] public string DeviceType { get; init; } = "";
-    [JsonPropertyName("connected")] public bool Connected { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = "";
+    [JsonPropertyName("device_type")] public string DeviceType { get; set; } = "";
+    [JsonPropertyName("connected")] public bool Connected { get; set; }
 }
 
 public sealed record PairedDevice
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("device_name")] public string DeviceName { get; init; } = "";
-    [JsonPropertyName("device_type")] public string DeviceType { get; init; } = "";
-    [JsonPropertyName("connected")] public bool Connected { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = "";
+    [JsonPropertyName("device_type")] public string DeviceType { get; set; } = "";
+    [JsonPropertyName("connected")] public bool Connected { get; set; }
 }
 
 public sealed record PairingSummary
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("device_name")] public string DeviceName { get; init; } = "";
-    [JsonPropertyName("fingerprint")] public string Fingerprint { get; init; } = "";
-    [JsonPropertyName("verification_key")] public string? VerificationKey { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("device_name")] public string DeviceName { get; set; } = "";
+    [JsonPropertyName("fingerprint")] public string Fingerprint { get; set; } = "";
+    [JsonPropertyName("verification_key")] public string? VerificationKey { get; set; }
 }
 
 public sealed record TransferSummary
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("transfer_id")] public ulong TransferId { get; init; }
-    [JsonPropertyName("bytes")] public ulong Bytes { get; init; }
-    [JsonPropertyName("total")] public ulong? Total { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("transfer_id")] public ulong TransferId { get; set; }
+    [JsonPropertyName("bytes")] public ulong Bytes { get; set; }
+    [JsonPropertyName("total")] public ulong? Total { get; set; }
 }
 
 public sealed record RunCommandEntry
 {
-    [JsonPropertyName("key")] public string Key { get; init; } = "";
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("command")] public string Command { get; init; } = "";
+    [JsonPropertyName("key")] public string Key { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("command")] public string Command { get; set; } = "";
 }
 
 public sealed record DaemonConfigSnapshot
 {
-    [JsonPropertyName("configured_device_name")] public string? ConfiguredDeviceName { get; init; }
-    [JsonPropertyName("configured_incoming_dir")] public string? ConfiguredIncomingDir { get; init; }
-    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; init; } = [];
-    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; init; } = [];
-    [JsonPropertyName("contacts_directory")] public string? ContactsDirectory { get; init; }
-    [JsonPropertyName("mmtelephony_enabled")] public bool MmTelephonyEnabled { get; init; }
-    [JsonPropertyName("config_file")] public string ConfigFile { get; init; } = "";
-    [JsonPropertyName("log_file")] public string LogFile { get; init; } = "";
+    [JsonPropertyName("configured_device_name")] public string? ConfiguredDeviceName { get; set; }
+    [JsonPropertyName("configured_incoming_dir")] public string? ConfiguredIncomingDir { get; set; }
+    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; set; } = [];
+    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; set; } = [];
+    [JsonPropertyName("contacts_directory")] public string? ContactsDirectory { get; set; }
+    [JsonPropertyName("mmtelephony_enabled")] public bool MmTelephonyEnabled { get; set; }
+    [JsonPropertyName("config_file")] public string ConfigFile { get; set; } = "";
+    [JsonPropertyName("log_file")] public string LogFile { get; set; } = "";
+
+    public bool ContentEquals(DaemonConfigSnapshot? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        if (MmTelephonyEnabled != other.MmTelephonyEnabled
+            || !string.Equals(ConfiguredDeviceName, other.ConfiguredDeviceName, StringComparison.Ordinal)
+            || !string.Equals(ConfiguredIncomingDir, other.ConfiguredIncomingDir, StringComparison.Ordinal)
+            || !string.Equals(ContactsDirectory, other.ContactsDirectory, StringComparison.Ordinal)
+            || RunCommands.Count != other.RunCommands.Count
+            || SendNotificationsApps.Count != other.SendNotificationsApps.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < RunCommands.Count; i++)
+        {
+            if (RunCommands[i] != other.RunCommands[i])
+            {
+                return false;
+            }
+        }
+
+        for (int i = 0; i < SendNotificationsApps.Count; i++)
+        {
+            if (!string.Equals(SendNotificationsApps[i], other.SendNotificationsApps[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }
 
 public sealed record SaveConfigRequest
 {
-    [JsonPropertyName("device_name")] public string? DeviceName { get; init; }
-    [JsonPropertyName("incoming_dir")] public string? IncomingDir { get; init; }
-    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; init; } = [];
-    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; init; } = [];
-    [JsonPropertyName("contacts_directory")] public string? ContactsDirectory { get; init; }
-    [JsonPropertyName("mmtelephony_enabled")] public bool MmTelephonyEnabled { get; init; }
+    [JsonPropertyName("device_name")] public string? DeviceName { get; set; }
+    [JsonPropertyName("incoming_dir")] public string? IncomingDir { get; set; }
+    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; set; } = [];
+    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; set; } = [];
+    [JsonPropertyName("contacts_directory")] public string? ContactsDirectory { get; set; }
+    [JsonPropertyName("mmtelephony_enabled")] public bool MmTelephonyEnabled { get; set; }
 }
 
 // ---------------------------------------------------------------------------
@@ -226,152 +569,152 @@ public sealed record SaveConfigRequest
 
 public sealed record DeviceTelemetry
 {
-    [JsonPropertyName("battery")] public BatteryTelemetry? Battery { get; init; }
-    [JsonPropertyName("connectivity")] public ConnectivityTelemetry? Connectivity { get; init; }
-    [JsonPropertyName("players")] public List<RemotePlayerTelemetry> Players { get; init; } = [];
-    [JsonPropertyName("sinks")] public List<RemoteSinkTelemetry> Sinks { get; init; } = [];
-    [JsonPropertyName("commands")] public List<RemoteCommandItem> Commands { get; init; } = [];
-    [JsonPropertyName("notifications")] public List<NotificationTelemetry> Notifications { get; init; } = [];
-    [JsonPropertyName("sms")] public SmsTelemetry Sms { get; init; } = new();
-    [JsonPropertyName("contacts")] public ContactsTelemetry Contacts { get; init; } = new();
-    [JsonPropertyName("sftp")] public SftpTelemetry Sftp { get; init; } = new();
-    [JsonPropertyName("peer_locked")] public bool? PeerLocked { get; init; }
-    [JsonPropertyName("remote_keyboard_ready")] public bool RemoteKeyboardReady { get; init; }
-    [JsonPropertyName("input_share_granted")] public bool InputShareGranted { get; init; }
-    [JsonPropertyName("plugins")] public List<PluginSlotStatus> Plugins { get; init; } = [];
+    [JsonPropertyName("battery")] public BatteryTelemetry? Battery { get; set; }
+    [JsonPropertyName("connectivity")] public ConnectivityTelemetry? Connectivity { get; set; }
+    [JsonPropertyName("players")] public List<RemotePlayerTelemetry> Players { get; set; } = [];
+    [JsonPropertyName("sinks")] public List<RemoteSinkTelemetry> Sinks { get; set; } = [];
+    [JsonPropertyName("commands")] public List<RemoteCommandItem> Commands { get; set; } = [];
+    [JsonPropertyName("notifications")] public List<NotificationTelemetry> Notifications { get; set; } = [];
+    [JsonPropertyName("sms")] public SmsTelemetry Sms { get; set; } = new();
+    [JsonPropertyName("contacts")] public ContactsTelemetry Contacts { get; set; } = new();
+    [JsonPropertyName("sftp")] public SftpTelemetry Sftp { get; set; } = new();
+    [JsonPropertyName("peer_locked")] public bool? PeerLocked { get; set; }
+    [JsonPropertyName("remote_keyboard_ready")] public bool RemoteKeyboardReady { get; set; }
+    [JsonPropertyName("input_share_granted")] public bool InputShareGranted { get; set; }
+    [JsonPropertyName("plugins")] public List<PluginSlotStatus> Plugins { get; set; } = [];
 }
 
 public sealed record BatteryTelemetry
 {
-    [JsonPropertyName("charge")] public int? Charge { get; init; }
-    [JsonPropertyName("charging")] public bool Charging { get; init; }
-    [JsonPropertyName("threshold_event")] public int ThresholdEvent { get; init; }
+    [JsonPropertyName("charge")] public int? Charge { get; set; }
+    [JsonPropertyName("charging")] public bool Charging { get; set; }
+    [JsonPropertyName("threshold_event")] public int ThresholdEvent { get; set; }
 }
 
 public sealed record ConnectivityTelemetry
 {
-    [JsonPropertyName("subscriptions")] public List<SignalSubscription> Subscriptions { get; init; } = [];
+    [JsonPropertyName("subscriptions")] public List<SignalSubscription> Subscriptions { get; set; } = [];
 }
 
 public sealed record SignalSubscription
 {
-    [JsonPropertyName("slot_id")] public string SlotId { get; init; } = "";
-    [JsonPropertyName("network_type")] public string NetworkType { get; init; } = "";
-    [JsonPropertyName("signal_strength")] public byte SignalStrength { get; init; }
+    [JsonPropertyName("slot_id")] public string SlotId { get; set; } = "";
+    [JsonPropertyName("network_type")] public string NetworkType { get; set; } = "";
+    [JsonPropertyName("signal_strength")] public byte SignalStrength { get; set; }
 }
 
 public sealed record RemotePlayerTelemetry
 {
-    [JsonPropertyName("player")] public string Player { get; init; } = "";
-    [JsonPropertyName("title")] public string? Title { get; init; }
-    [JsonPropertyName("artist")] public string? Artist { get; init; }
-    [JsonPropertyName("album")] public string? Album { get; init; }
-    [JsonPropertyName("is_playing")] public bool IsPlaying { get; init; }
-    [JsonPropertyName("pos_ms")] public long PosMs { get; init; }
-    [JsonPropertyName("length_ms")] public long LengthMs { get; init; }
-    [JsonPropertyName("volume")] public byte? Volume { get; init; }
-    [JsonPropertyName("can_play")] public bool CanPlay { get; init; }
-    [JsonPropertyName("can_pause")] public bool CanPause { get; init; }
-    [JsonPropertyName("can_go_next")] public bool CanGoNext { get; init; }
-    [JsonPropertyName("can_go_previous")] public bool CanGoPrevious { get; init; }
-    [JsonPropertyName("can_seek")] public bool CanSeek { get; init; }
+    [JsonPropertyName("player")] public string Player { get; set; } = "";
+    [JsonPropertyName("title")] public string? Title { get; set; }
+    [JsonPropertyName("artist")] public string? Artist { get; set; }
+    [JsonPropertyName("album")] public string? Album { get; set; }
+    [JsonPropertyName("is_playing")] public bool IsPlaying { get; set; }
+    [JsonPropertyName("pos_ms")] public long PosMs { get; set; }
+    [JsonPropertyName("length_ms")] public long LengthMs { get; set; }
+    [JsonPropertyName("volume")] public byte? Volume { get; set; }
+    [JsonPropertyName("can_play")] public bool CanPlay { get; set; }
+    [JsonPropertyName("can_pause")] public bool CanPause { get; set; }
+    [JsonPropertyName("can_go_next")] public bool CanGoNext { get; set; }
+    [JsonPropertyName("can_go_previous")] public bool CanGoPrevious { get; set; }
+    [JsonPropertyName("can_seek")] public bool CanSeek { get; set; }
 }
 
 public sealed record RemoteSinkTelemetry
 {
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("description")] public string? Description { get; init; }
-    [JsonPropertyName("volume")] public byte? Volume { get; init; }
-    [JsonPropertyName("max_volume")] public uint MaxVolume { get; init; } = 100;
-    [JsonPropertyName("muted")] public bool Muted { get; init; }
-    [JsonPropertyName("enabled")] public bool Enabled { get; init; }
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("description")] public string? Description { get; set; }
+    [JsonPropertyName("volume")] public byte? Volume { get; set; }
+    [JsonPropertyName("max_volume")] public uint MaxVolume { get; set; } = 100;
+    [JsonPropertyName("muted")] public bool Muted { get; set; }
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
 }
 
 public sealed record RemoteCommandItem
 {
-    [JsonPropertyName("key")] public string Key { get; init; } = "";
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("command")] public string Command { get; init; } = "";
+    [JsonPropertyName("key")] public string Key { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("command")] public string Command { get; set; } = "";
 }
 
 public sealed record NotificationTelemetry
 {
-    [JsonPropertyName("id")] public string Id { get; init; } = "";
-    [JsonPropertyName("app_name")] public string AppName { get; init; } = "";
-    [JsonPropertyName("title")] public string Title { get; init; } = "";
-    [JsonPropertyName("text")] public string Text { get; init; } = "";
-    [JsonPropertyName("dismissable")] public bool Dismissable { get; init; }
-    [JsonPropertyName("reply_id")] public string? ReplyId { get; init; }
-    [JsonPropertyName("actions")] public List<string> Actions { get; init; } = [];
-    [JsonPropertyName("silent")] public bool Silent { get; init; }
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("app_name")] public string AppName { get; set; } = "";
+    [JsonPropertyName("title")] public string Title { get; set; } = "";
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("dismissable")] public bool Dismissable { get; set; }
+    [JsonPropertyName("reply_id")] public string? ReplyId { get; set; }
+    [JsonPropertyName("actions")] public List<string> Actions { get; set; } = [];
+    [JsonPropertyName("silent")] public bool Silent { get; set; }
 }
 
 public sealed record SmsTelemetry
 {
-    [JsonPropertyName("conversations")] public List<SmsConversationSummary> Conversations { get; init; } = [];
-    [JsonPropertyName("messages")] public List<SmsMessageItem> Messages { get; init; } = [];
+    [JsonPropertyName("conversations")] public List<SmsConversationSummary> Conversations { get; set; } = [];
+    [JsonPropertyName("messages")] public List<SmsMessageItem> Messages { get; set; } = [];
 }
 
 public sealed record SmsConversationSummary
 {
-    [JsonPropertyName("thread_id")] public long ThreadId { get; init; }
-    [JsonPropertyName("addresses")] public List<string> Addresses { get; init; } = [];
-    [JsonPropertyName("last_message_id")] public long? LastMessageId { get; init; }
-    [JsonPropertyName("snippet")] public string? Snippet { get; init; }
-    [JsonPropertyName("timestamp_ms")] public long? TimestampMs { get; init; }
-    [JsonPropertyName("unread")] public long? Unread { get; init; }
+    [JsonPropertyName("thread_id")] public long ThreadId { get; set; }
+    [JsonPropertyName("addresses")] public List<string> Addresses { get; set; } = [];
+    [JsonPropertyName("last_message_id")] public long? LastMessageId { get; set; }
+    [JsonPropertyName("snippet")] public string? Snippet { get; set; }
+    [JsonPropertyName("timestamp_ms")] public long? TimestampMs { get; set; }
+    [JsonPropertyName("unread")] public long? Unread { get; set; }
 }
 
 public sealed record SmsMessageItem
 {
-    [JsonPropertyName("id")] public long? Id { get; init; }
-    [JsonPropertyName("thread_id")] public long ThreadId { get; init; }
-    [JsonPropertyName("address")] public string? Address { get; init; }
-    [JsonPropertyName("addresses")] public List<string> Addresses { get; init; } = [];
-    [JsonPropertyName("body")] public string Body { get; init; } = "";
-    [JsonPropertyName("date_ms")] public long? DateMs { get; init; }
-    [JsonPropertyName("sent")] public bool Sent { get; init; }
-    [JsonPropertyName("attachments")] public List<SmsAttachmentTelemetry> Attachments { get; init; } = [];
+    [JsonPropertyName("id")] public long? Id { get; set; }
+    [JsonPropertyName("thread_id")] public long ThreadId { get; set; }
+    [JsonPropertyName("address")] public string? Address { get; set; }
+    [JsonPropertyName("addresses")] public List<string> Addresses { get; set; } = [];
+    [JsonPropertyName("body")] public string Body { get; set; } = "";
+    [JsonPropertyName("date_ms")] public long? DateMs { get; set; }
+    [JsonPropertyName("sent")] public bool Sent { get; set; }
+    [JsonPropertyName("attachments")] public List<SmsAttachmentTelemetry> Attachments { get; set; } = [];
 }
 
 public sealed record SmsAttachmentTelemetry
 {
-    [JsonPropertyName("part_id")] public long PartId { get; init; }
-    [JsonPropertyName("mime_type")] public string? MimeType { get; init; }
-    [JsonPropertyName("unique_identifier")] public string UniqueIdentifier { get; init; } = "";
+    [JsonPropertyName("part_id")] public long PartId { get; set; }
+    [JsonPropertyName("mime_type")] public string? MimeType { get; set; }
+    [JsonPropertyName("unique_identifier")] public string UniqueIdentifier { get; set; } = "";
 }
 
 public sealed record ContactsTelemetry
 {
-    [JsonPropertyName("total_reported")] public int TotalReported { get; init; }
-    [JsonPropertyName("contacts")] public List<ContactSummary> Contacts { get; init; } = [];
+    [JsonPropertyName("total_reported")] public int TotalReported { get; set; }
+    [JsonPropertyName("contacts")] public List<ContactSummary> Contacts { get; set; } = [];
 }
 
 public sealed record ContactSummary
 {
-    [JsonPropertyName("uid")] public string Uid { get; init; } = "";
-    [JsonPropertyName("full_name")] public string FullName { get; init; } = "";
-    [JsonPropertyName("phones")] public List<string> Phones { get; init; } = [];
-    [JsonPropertyName("emails")] public List<string> Emails { get; init; } = [];
+    [JsonPropertyName("uid")] public string Uid { get; set; } = "";
+    [JsonPropertyName("full_name")] public string FullName { get; set; } = "";
+    [JsonPropertyName("phones")] public List<string> Phones { get; set; } = [];
+    [JsonPropertyName("emails")] public List<string> Emails { get; set; } = [];
 }
 
 public sealed record SftpTelemetry
 {
-    [JsonPropertyName("running")] public bool Running { get; init; }
-    [JsonPropertyName("host")] public string? Host { get; init; }
-    [JsonPropertyName("port")] public ushort? Port { get; init; }
-    [JsonPropertyName("user")] public string? User { get; init; }
-    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; init; } = [];
-    [JsonPropertyName("last_error")] public string? LastError { get; init; }
+    [JsonPropertyName("running")] public bool Running { get; set; }
+    [JsonPropertyName("host")] public string? Host { get; set; }
+    [JsonPropertyName("port")] public ushort? Port { get; set; }
+    [JsonPropertyName("user")] public string? User { get; set; }
+    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; set; } = [];
+    [JsonPropertyName("last_error")] public string? LastError { get; set; }
 }
 
 public sealed record SftpCredentials
 {
-    [JsonPropertyName("host")] public string? Host { get; init; }
-    [JsonPropertyName("port")] public ushort Port { get; init; }
-    [JsonPropertyName("user")] public string User { get; init; } = "";
-    [JsonPropertyName("password")] public string Password { get; init; } = "";
-    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; init; } = [];
+    [JsonPropertyName("host")] public string? Host { get; set; }
+    [JsonPropertyName("port")] public ushort Port { get; set; }
+    [JsonPropertyName("user")] public string User { get; set; } = "";
+    [JsonPropertyName("password")] public string Password { get; set; } = "";
+    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; set; } = [];
 
     public string BuildSftpUri()
     {
@@ -383,15 +726,15 @@ public sealed record SftpCredentials
 
 public sealed record PluginSlotStatus
 {
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("summary")] public string Summary { get; init; } = "";
-    [JsonPropertyName("enabled")] public bool Enabled { get; init; }
-    [JsonPropertyName("healthy")] public bool Healthy { get; init; }
-    [JsonPropertyName("desktop_supported")] public bool DesktopSupported { get; init; }
-    [JsonPropertyName("requirement")] public string Requirement { get; init; } = "none";
-    [JsonPropertyName("incoming")] public List<string> Incoming { get; init; } = [];
-    [JsonPropertyName("outgoing")] public List<string> Outgoing { get; init; } = [];
-    [JsonPropertyName("failure_reason")] public string? FailureReason { get; init; }
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("healthy")] public bool Healthy { get; set; }
+    [JsonPropertyName("desktop_supported")] public bool DesktopSupported { get; set; }
+    [JsonPropertyName("requirement")] public string Requirement { get; set; } = "none";
+    [JsonPropertyName("incoming")] public List<string> Incoming { get; set; } = [];
+    [JsonPropertyName("outgoing")] public List<string> Outgoing { get; set; } = [];
+    [JsonPropertyName("failure_reason")] public string? FailureReason { get; set; }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,61 +744,61 @@ public sealed record PluginSlotStatus
 public sealed record GuiPrefs
 {
     /// <summary><c>"dark"</c>, <c>"light"</c>, or <c>"system"</c>.</summary>
-    [JsonPropertyName("theme")] public string Theme { get; init; } = "system";
-    [JsonPropertyName("close_to_tray")] public bool CloseToTray { get; init; } = true;
-    [JsonPropertyName("start_minimized")] public bool StartMinimized { get; init; } = false;
-    [JsonPropertyName("auto_start_daemon")] public bool AutoStartDaemon { get; init; } = false;
-    [JsonPropertyName("desktop_alerts")] public bool DesktopAlerts { get; init; } = true;
-    [JsonPropertyName("poll_ms_visible")] public ulong PollMsVisible { get; init; } = 1000;
-    [JsonPropertyName("poll_ms_hidden")] public ulong PollMsHidden { get; init; } = 3000;
-    [JsonPropertyName("touchpad_sensitivity")] public float TouchpadSensitivity { get; init; } = 1.5f;
-    [JsonPropertyName("advanced_mode")] public bool AdvancedMode { get; init; } = false;
+    [JsonPropertyName("theme")] public string Theme { get; set; } = "system";
+    [JsonPropertyName("close_to_tray")] public bool CloseToTray { get; set; } = true;
+    [JsonPropertyName("start_minimized")] public bool StartMinimized { get; set; } = false;
+    [JsonPropertyName("auto_start_daemon")] public bool AutoStartDaemon { get; set; } = false;
+    [JsonPropertyName("desktop_alerts")] public bool DesktopAlerts { get; set; } = true;
+    [JsonPropertyName("poll_ms_visible")] public ulong PollMsVisible { get; set; } = 1000;
+    [JsonPropertyName("poll_ms_hidden")] public ulong PollMsHidden { get; set; } = 3000;
+    [JsonPropertyName("touchpad_sensitivity")] public float TouchpadSensitivity { get; set; } = 1.5f;
+    [JsonPropertyName("advanced_mode")] public bool AdvancedMode { get; set; } = false;
 }
 
 public sealed record LogTailSnapshot
 {
-    [JsonPropertyName("entries")] public List<LogEntry> Entries { get; init; } = [];
-    [JsonPropertyName("truncated")] public bool Truncated { get; init; }
-    [JsonPropertyName("file_size")] public ulong FileSize { get; init; }
-    [JsonPropertyName("path")] public string Path { get; init; } = "";
+    [JsonPropertyName("entries")] public List<LogEntry> Entries { get; set; } = [];
+    [JsonPropertyName("truncated")] public bool Truncated { get; set; }
+    [JsonPropertyName("file_size")] public ulong FileSize { get; set; }
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
 }
 
 public sealed record LogEntry
 {
-    [JsonPropertyName("timestamp")] public string Timestamp { get; init; } = "";
+    [JsonPropertyName("timestamp")] public string Timestamp { get; set; } = "";
     /// <summary><c>"ERROR"</c>, <c>"WARN"</c>, <c>"INFO"</c>, <c>"DEBUG"</c>, <c>"TRACE"</c>, or <c>"OTHER"</c>.</summary>
-    [JsonPropertyName("level")] public string Level { get; init; } = "INFO";
-    [JsonPropertyName("target")] public string Target { get; init; } = "";
-    [JsonPropertyName("message")] public string Message { get; init; } = "";
-    [JsonPropertyName("raw")] public string Raw { get; init; } = "";
+    [JsonPropertyName("level")] public string Level { get; set; } = "INFO";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("raw")] public string Raw { get; set; } = "";
 }
 
 public sealed record ServiceStatusInfo
 {
-    [JsonPropertyName("installed")] public bool Installed { get; init; }
-    [JsonPropertyName("running")] public bool Running { get; init; }
-    [JsonPropertyName("pid")] public uint? Pid { get; init; }
-    [JsonPropertyName("uptime_secs")] public ulong? UptimeSecs { get; init; }
-    [JsonPropertyName("summary")] public string Summary { get; init; } = "";
-    [JsonPropertyName("firewall_ok")] public bool? FirewallOk { get; init; }
-    [JsonPropertyName("firewall_commands")] public string FirewallCommands { get; init; } = "";
+    [JsonPropertyName("installed")] public bool Installed { get; set; }
+    [JsonPropertyName("running")] public bool Running { get; set; }
+    [JsonPropertyName("pid")] public uint? Pid { get; set; }
+    [JsonPropertyName("uptime_secs")] public ulong? UptimeSecs { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
+    [JsonPropertyName("firewall_ok")] public bool? FirewallOk { get; set; }
+    [JsonPropertyName("firewall_commands")] public string FirewallCommands { get; set; } = "";
 }
 
 public sealed record UpdateCheckInfo
 {
-    [JsonPropertyName("current")] public string Current { get; init; } = "";
-    [JsonPropertyName("latest")] public string Latest { get; init; } = "";
-    [JsonPropertyName("asset")] public string Asset { get; init; } = "";
-    [JsonPropertyName("update_available")] public bool UpdateAvailable { get; init; }
-    [JsonPropertyName("summary")] public string Summary { get; init; } = "";
+    [JsonPropertyName("current")] public string Current { get; set; } = "";
+    [JsonPropertyName("latest")] public string Latest { get; set; } = "";
+    [JsonPropertyName("asset")] public string Asset { get; set; } = "";
+    [JsonPropertyName("update_available")] public bool UpdateAvailable { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
 }
 
 public sealed record UpdateApplyInfo
 {
-    [JsonPropertyName("version")] public string Version { get; init; } = "";
-    [JsonPropertyName("asset")] public string Asset { get; init; } = "";
-    [JsonPropertyName("restarted")] public bool Restarted { get; init; }
-    [JsonPropertyName("summary")] public string Summary { get; init; } = "";
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("asset")] public string Asset { get; set; } = "";
+    [JsonPropertyName("restarted")] public bool Restarted { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
 }
 
 // ---------------------------------------------------------------------------
@@ -464,32 +807,83 @@ public sealed record UpdateApplyInfo
 
 public sealed record TrayDeviceDto
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("paired")] public bool Paired { get; init; }
-    [JsonPropertyName("connected")] public bool Connected { get; init; }
-    [JsonPropertyName("battery_charge")] public byte? BatteryCharge { get; init; }
-    [JsonPropertyName("battery_charging")] public bool BatteryCharging { get; init; }
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("paired")] public bool Paired { get; set; }
+    [JsonPropertyName("connected")] public bool Connected { get; set; }
+    [JsonPropertyName("battery_charge")] public byte? BatteryCharge { get; set; }
+    [JsonPropertyName("battery_charging")] public bool BatteryCharging { get; set; }
 }
 
 public sealed record TrayPendingPairingDto
 {
-    [JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonPropertyName("name")] public string Name { get; init; } = "";
-    [JsonPropertyName("fingerprint")] public string Fingerprint { get; init; } = "";
-    [JsonPropertyName("verification_key")] public string VerificationKey { get; init; } = "";
+    [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("fingerprint")] public string Fingerprint { get; set; } = "";
+    [JsonPropertyName("verification_key")] public string VerificationKey { get; set; } = "";
 }
 
 public sealed record TraySnapshotDto
 {
     /// <summary><c>"connected"</c>, <c>"idle"</c>, <c>"attention"</c>, or <c>"stopped"</c>.</summary>
-    [JsonPropertyName("icon_state")] public string IconState { get; init; } = "idle";
-    [JsonPropertyName("daemon_running")] public bool DaemonRunning { get; init; }
-    [JsonPropertyName("window_visible")] public bool WindowVisible { get; init; }
-    [JsonPropertyName("connected_count")] public int ConnectedCount { get; init; }
-    [JsonPropertyName("devices")] public List<TrayDeviceDto> Devices { get; init; } = [];
-    [JsonPropertyName("pending_pairings")] public List<TrayPendingPairingDto> PendingPairings { get; init; } = [];
-    [JsonPropertyName("incoming_dir")] public string? IncomingDir { get; init; }
+    [JsonPropertyName("icon_state")] public string IconState { get; set; } = "idle";
+    [JsonPropertyName("daemon_running")] public bool DaemonRunning { get; set; }
+    [JsonPropertyName("window_visible")] public bool WindowVisible { get; set; }
+    [JsonPropertyName("connected_count")] public int ConnectedCount { get; set; }
+    [JsonPropertyName("devices")] public List<TrayDeviceDto> Devices { get; set; } = [];
+    [JsonPropertyName("pending_pairings")] public List<TrayPendingPairingDto> PendingPairings { get; set; } = [];
+    [JsonPropertyName("incoming_dir")] public string? IncomingDir { get; set; }
+
+    /// <summary>Zero-allocation structural comparison replacing JSON double-serialization on tray syncs.</summary>
+    public bool ContentEquals(TraySnapshotDto? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        if (DaemonRunning != other.DaemonRunning
+            || WindowVisible != other.WindowVisible
+            || ConnectedCount != other.ConnectedCount
+            || !string.Equals(IconState, other.IconState, StringComparison.Ordinal)
+            || !string.Equals(IncomingDir, other.IncomingDir, StringComparison.Ordinal)
+            || Devices.Count != other.Devices.Count
+            || PendingPairings.Count != other.PendingPairings.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < Devices.Count; i++)
+        {
+            if (Devices[i] != other.Devices[i])
+            {
+                return false;
+            }
+        }
+
+        for (int i = 0; i < PendingPairings.Count; i++)
+        {
+            if (PendingPairings[i] != other.PendingPairings[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
+
+public sealed record TrayWaitResult
+{
+    public static readonly TrayWaitResult Empty = new() { Events = [], Shutdown = false };
+    public static readonly TrayWaitResult ShutDownResult = new() { Events = [], Shutdown = true };
+
+    [JsonPropertyName("events")] public List<TrayEventDto> Events { get; set; } = [];
+    [JsonPropertyName("shutdown")] public bool Shutdown { get; set; }
+}
+
+public enum RealtimePointerKind
+{
+    Move,
+    Scroll,
+    Presenter,
 }
 
 public sealed record TrayEventDto
@@ -500,9 +894,9 @@ public sealed record TrayEventDto
     /// <c>accept_pairing</c>, <c>reject_pairing</c>, <c>ping_device</c>,
     /// <c>ring_device</c>, <c>quit</c>.
     /// </summary>
-    [JsonPropertyName("kind")] public string Kind { get; init; } = "";
-    [JsonPropertyName("device_id")] public string? DeviceId { get; init; }
-    [JsonPropertyName("fingerprint")] public string? Fingerprint { get; init; }
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("device_id")] public string? DeviceId { get; set; }
+    [JsonPropertyName("fingerprint")] public string? Fingerprint { get; set; }
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 ///
 /// Fails when the packet cannot be serialized or exceeds the frame limit.
 pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
-    let mut frame = Vec::new();
+    let mut frame = Vec::with_capacity(128);
     encode_into(packet, &mut frame)?;
     Ok(frame)
 }
@@ -32,6 +32,9 @@ pub fn encode_into(packet: &Packet, frame: &mut Vec<u8>) -> Result<()> {
     let capacity = frame.capacity();
     frame.clear();
     packet.validate()?;
+    if capacity == 0 {
+        frame.reserve(128);
+    }
     frame.extend_from_slice(&[0u8; 4]);
     if let Err(error) = serde_json::to_writer(&mut *frame, packet) {
         frame.clear();
@@ -95,10 +98,13 @@ pub fn decode(frame: &[u8]) -> Result<Packet> {
 /// Fails on a truncated header or body, an oversized frame or malformed JSON.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Packet>> {
     let mut header = [0u8; 4];
-    if reader.read(&mut header[..1]).await? == 0 {
+    let first = reader.read(&mut header).await?;
+    if first == 0 {
         return Ok(None);
     }
-    reader.read_exact(&mut header[1..]).await?;
+    if first < 4 {
+        reader.read_exact(&mut header[first..]).await?;
+    }
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 {
         return Err(ProtoError::EmptyFrame);

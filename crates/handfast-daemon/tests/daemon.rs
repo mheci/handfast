@@ -697,6 +697,9 @@ fn spawn_daemon_filtered(
         // Keep the control socket under the temp data directory instead of the
         // real runtime directory, so parallel tests cannot share it.
         .env_remove("XDG_RUNTIME_DIR")
+        // Never touch the host's real browser (`ShellExecuteW`/`xdg-open`),
+        // clipboard, notifications, or input devices during integration tests.
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .env("RUST_LOG", filter)
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr));
@@ -1450,6 +1453,10 @@ async fn paired_peer_sends_text_and_url_and_logs_redacted_events() {
     assert!(
         !log_text.contains("SECRET-SHARE-TEXT-BODY"),
         "the log must not contain the text body: {log_text}"
+    );
+    assert!(
+        log_text.contains("shell: false"),
+        "integration tests must keep real OS shell disabled: {log_text}"
     );
     assert!(
         !log_text.contains("SECRET-SHARE-URL-BODY"),

@@ -210,6 +210,7 @@ impl Packet {
     /// # Errors
     ///
     /// Fails when the packet type is malformed or a payload size is impossible.
+    #[inline]
     pub fn validate(&self) -> Result<()> {
         if !is_valid_packet_type(&self.ptype) {
             return Err(ProtoError::InvalidPacketType(self.ptype.clone()));
@@ -304,21 +305,48 @@ where
     deserializer.deserialize_any(IdVisitor)
 }
 
+const VALID_PTYPE_SEG_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut d = b'0';
+    while d <= b'9' {
+        table[d as usize] = true;
+        d += 1;
+    }
+    table[b'_' as usize] = true;
+    table
+};
+
 /// Check a packet type against `kdeconnect.<lowercase>[.<lowercase>]...`.
+#[inline]
 #[must_use]
 pub fn is_valid_packet_type(ptype: &str) -> bool {
-    let Some(rest) = ptype.strip_prefix("kdeconnect.") else {
-        return false;
-    };
-    if rest.is_empty() {
+    let bytes = ptype.as_bytes();
+    if bytes.len() <= 11 || !ptype.starts_with("kdeconnect.") {
         return false;
     }
-    rest.split('.').all(|segment| {
-        !segment.is_empty()
-            && segment
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    })
+    let rest = &bytes[11..];
+    let mut need_seg_char = true;
+    let mut idx = 0;
+    while idx < rest.len() {
+        let byte = rest[idx];
+        if byte == b'.' {
+            if need_seg_char {
+                return false;
+            }
+            need_seg_char = true;
+        } else if VALID_PTYPE_SEG_BYTE[byte as usize] {
+            need_seg_char = false;
+        } else {
+            return false;
+        }
+        idx += 1;
+    }
+    !need_seg_char
 }
 
 #[cfg(test)]

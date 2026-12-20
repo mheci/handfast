@@ -367,16 +367,18 @@ public sealed partial class TouchpadSurface : UserControl
         StatusTone activeTone = IsPresenterMode ? StatusTone.Danger : StatusTone.Accent;
         var accent = SemanticPalette.Resolve(activeTone, ActualTheme);
 
-        PadBorder.Background = new SolidColorBrush(
-            dark ? Color.FromArgb(185, 11, 16, 26) : Color.FromArgb(210, 241, 245, 249));
-        PadBorder.BorderBrush = new SolidColorBrush(
-            active
-                ? accent.Foreground
-                : (_hovered
-                    ? (dark ? Color.FromArgb(145, 148, 163, 184) : Color.FromArgb(145, 100, 116, 139))
-                    : (dark ? Color.FromArgb(72, 148, 163, 184) : Color.FromArgb(80, 148, 163, 184))));
+        SolidColorBrush accentFg = SemanticPalette.Brush(accent.Foreground);
+        SolidColorBrush accentBg = SemanticPalette.Brush(accent.Background);
 
-        var gridBrush = new SolidColorBrush(
+        PadBorder.Background = SemanticPalette.Brush(
+            dark ? Color.FromArgb(185, 11, 16, 26) : Color.FromArgb(210, 241, 245, 249));
+        PadBorder.BorderBrush = active
+            ? accentFg
+            : SemanticPalette.Brush(_hovered
+                ? (dark ? Color.FromArgb(145, 148, 163, 184) : Color.FromArgb(145, 100, 116, 139))
+                : (dark ? Color.FromArgb(72, 148, 163, 184) : Color.FromArgb(80, 148, 163, 184)));
+
+        SolidColorBrush gridBrush = SemanticPalette.Brush(
             dark ? Color.FromArgb(30, 148, 163, 184) : Color.FromArgb(32, 100, 116, 139));
         GridV1.BorderBrush = gridBrush;
         GridV2.BorderBrush = gridBrush;
@@ -390,22 +392,22 @@ public sealed partial class TouchpadSurface : UserControl
             ? "Emits normalized milli-deltas (-1000..1000) via kdeconnect.presenter"
             : "Tap = Left Click   •   Double-Tap = Double Click   •   Right-Click   •   Mouse Wheel = Remote Scroll";
 
-        HintTitleText.Foreground = new SolidColorBrush(
+        HintTitleText.Foreground = SemanticPalette.Brush(
             dark ? Color.FromArgb(190, 226, 232, 240) : Color.FromArgb(195, 30, 41, 59));
-        HintSubText.Foreground = new SolidColorBrush(
+        HintSubText.Foreground = SemanticPalette.Brush(
             dark ? Color.FromArgb(145, 148, 163, 184) : Color.FromArgb(165, 100, 116, 139));
         HintStack.Opacity = active ? 0.35 : 0.92;
 
-        HudBadge.Background = new SolidColorBrush(accent.Background);
-        HudBadge.BorderBrush = new SolidColorBrush(accent.Border);
-        HudText.Foreground = new SolidColorBrush(accent.Foreground);
+        HudBadge.Background = accentBg;
+        HudBadge.BorderBrush = SemanticPalette.Brush(accent.Border);
+        HudText.Foreground = accentFg;
         if (!active && (HudText.Text == "IDLE" || string.IsNullOrEmpty(HudText.Text)))
         {
             HudText.Text = IsPresenterMode ? "LASER READY" : $"{Sensitivity:0.00}x TRACKPAD";
         }
 
-        ReticleDot.Fill = new SolidColorBrush(accent.Foreground);
-        ReticleRing.Stroke = new SolidColorBrush(accent.Foreground);
-        ReticleRing.Fill = new SolidColorBrush(accent.Background);
+        ReticleDot.Fill = accentFg;
+        ReticleRing.Stroke = accentFg;
+        ReticleRing.Fill = accentBg;
     }
 }

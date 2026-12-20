@@ -21,15 +21,14 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use handfast_proto::DeviceId;
-use handfast_runtime::PluginAction;
+use handfast_runtime::{PluginAction, SftpCredentials};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
-use crate::control::{ControlClient, ControlError, ControlPool, SaveConfigRequest};
+use crate::control::{ControlClient, ControlError, ControlPool, GuiSnapshot, SaveConfigRequest};
 use crate::default_data_dir;
 use crate::icon::{self, ICO_SIZES};
 use crate::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
@@ -99,10 +98,39 @@ pub unsafe extern "C" fn handfast_ffi_free(ptr: *mut u8, len: usize) {
         return;
     }
     // SAFETY: Volatile-zeroize before deallocating so any serialized secret
-    // (such as on-demand SFTP credentials) is scrubbed from memory.
-    for offset in 0..len {
+    // (such as on-demand SFTP credentials) is scrubbed from memory. Word-wide
+    // `write_volatile` on the aligned interior keeps full scrubbing at 8x fewer
+    // loop iterations on 64-bit hosts.
+    let mut cursor = ptr;
+    let mut remaining = len;
+    let word_size = std::mem::size_of::<usize>();
+    let prefix = cursor.align_offset(word_size).min(remaining);
+    for offset in 0..prefix {
         unsafe {
-            std::ptr::write_volatile(ptr.add(offset), 0u8);
+            std::ptr::write_volatile(cursor.add(offset), 0u8);
+        }
+    }
+    unsafe {
+        cursor = cursor.add(prefix);
+    }
+    remaining -= prefix;
+
+    let words = remaining / word_size;
+    let word_ptr = cursor.cast::<usize>();
+    for idx in 0..words {
+        unsafe {
+            std::ptr::write_volatile(word_ptr.add(idx), 0usize);
+        }
+    }
+    let word_bytes = words * word_size;
+    unsafe {
+        cursor = cursor.add(word_bytes);
+    }
+    remaining -= word_bytes;
+
+    for offset in 0..remaining {
+        unsafe {
+            std::ptr::write_volatile(cursor.add(offset), 0u8);
         }
     }
     // SAFETY: Reconstructs the exact `Box<[u8]>` produced by `into_ffi_buffer`.
@@ -146,6 +174,13 @@ struct DataDirHeader {
 pub enum BridgeOp {
     /// Poll enriched [`crate::control::GuiSnapshot`] (with automatic fallback to legacy `Status`).
     GuiSnapshot,
+    /// Poll [`crate::control::GuiSnapshot`] only when the daemon's state revision has advanced
+    /// past `since_revision`, returning a tiny unchanged envelope on idle ticks.
+    GuiSnapshotIfChanged {
+        /// Last revision observed by the GUI (`None` or `Some(0)` forces a full snapshot).
+        #[serde(default)]
+        since_revision: Option<u64>,
+    },
     /// Start the local daemon (via installed autostart service or detached portable spawn).
     StartDaemon,
     /// Gracefully stop the running daemon.
@@ -253,6 +288,13 @@ pub enum BridgeOp {
     },
     /// Drain all queued system-tray and single-instance wakeup events without blocking.
     TrayDrainEvents,
+    /// Block efficiently on a condition variable until tray or single-instance
+    /// events arrive, the tray shuts down, or `timeout_ms` (default `30_000`) elapses.
+    TrayWaitEvents {
+        /// Maximum time in milliseconds to wait (`30_000` default, clamped to `1..=300_000`).
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     /// Shut down the system-tray thread and remove the notification-area icon (`NIM_DELETE`).
     TrayShutdown,
     /// Write the multi-size (`16`, `32`, `48`, `256`) Handfast brand `.ico` file to `path`.
@@ -260,6 +302,180 @@ pub enum BridgeOp {
         /// Destination `.ico` file path.
         path: PathBuf,
     },
+}
+
+#[derive(Debug, Serialize)]
+struct OkEnvelope<'a, T: Serialize> {
+    ok: bool,
+    data: &'a T,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrEnvelope<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct GuiSnapshotResp {
+    daemon_state: &'static str,
+    error: Option<String>,
+    snapshot: Option<GuiSnapshot>,
+    legacy_fallback: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct GuiSnapshotIfChangedResp {
+    daemon_state: &'static str,
+    error: Option<String>,
+    revision: u64,
+    uptime_secs: u64,
+    changed: bool,
+    snapshot: Option<GuiSnapshot>,
+    legacy_fallback: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StartedResp {
+    started: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StoppedResp {
+    stopped: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RestartedResp {
+    restarted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct VerificationKeyResp {
+    verification_key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DecidedResp {
+    decided: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UnpairedResp {
+    unpaired: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DispatchedResp {
+    dispatched: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BytesU64Resp {
+    bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct BytesUsizeResp {
+    bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct UpdatedResp {
+    updated: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RestartRequiredResp {
+    restart_required: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CredentialsResp {
+    credentials: Option<SftpCredentials>,
+}
+
+#[derive(Debug, Serialize)]
+struct LoadGuiPrefsResp {
+    prefs: GuiPrefs,
+    warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SavedResp {
+    saved: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct LogTailResp {
+    exists: bool,
+    file_size: u64,
+    file_len: u64,
+    path: String,
+    truncated: bool,
+    truncated_bytes: bool,
+    truncated_lines: bool,
+    entries: Vec<FfiLogEntry>,
+    read_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct QueryServiceResp {
+    installed: bool,
+    running: bool,
+    pid: Option<u32>,
+    uptime_secs: Option<u64>,
+    summary: String,
+    firewall_ok: Option<bool>,
+    firewall_commands: String,
+}
+
+#[derive(Debug, Serialize)]
+struct NotesResp {
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RemovedResp {
+    removed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckUpdatesResp {
+    current: String,
+    latest: String,
+    asset: String,
+    update_available: bool,
+    summary: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplyUpdateResp {
+    version: String,
+    asset: String,
+    restarted: bool,
+    summary: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PrimaryResp {
+    is_primary: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SupportedResp {
+    supported: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TrayEventsResp {
+    events: Vec<TrayEvent>,
+}
+
+#[derive(Debug, Serialize)]
+struct TrayWaitResp {
+    events: Vec<TrayEvent>,
+    shutdown: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,20 +507,21 @@ pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
         .unwrap_or_else(default_data_dir);
 
     match execute_op(&data_dir, op) {
-        Ok(data) => serde_json::to_vec(&json!({
-            "ok": true,
-            "data": data,
-        }))
-        .unwrap_or_else(|e| serialize_error(&format!("response serialization failed: {e}"))),
+        Ok(bytes) => bytes,
         Err(message) => serialize_error(&message),
     }
 }
 
+fn serialize_ok<T: Serialize>(data: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&OkEnvelope { ok: true, data })
+        .map_err(|e| format!("response serialization failed: {e}"))
+}
+
 fn serialize_error(message: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "ok": false,
-        "error": message,
-    }))
+    serde_json::to_vec(&ErrEnvelope {
+        ok: false,
+        error: message,
+    })
     .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"bridge serialization error\"}".to_vec())
 }
 
@@ -312,12 +529,102 @@ fn serialize_error(message: &str) -> Vec<u8> {
 // Tray / Single-Instance registry
 // ---------------------------------------------------------------------------
 
+struct TraySignalState {
+    wake_seq: u64,
+    shutdown: bool,
+}
+
+struct TrayEventSignal {
+    state: Mutex<TraySignalState>,
+    cvar: Condvar,
+}
+
+enum WaitOutcome {
+    Notified,
+    Shutdown,
+    TimedOut,
+}
+
+impl TrayEventSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TraySignalState {
+                wake_seq: 0,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, bool) {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (guard.wake_seq, guard.shutdown)
+    }
+
+    fn notify(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.wake_seq = guard.wake_seq.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    fn mark_shutdown(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.shutdown = true;
+        guard.wake_seq = guard.wake_seq.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    fn wait_until_changed(&self, since_seq: u64, timeout: Duration) -> WaitOutcome {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if guard.shutdown {
+                return WaitOutcome::Shutdown;
+            }
+            if guard.wake_seq != since_seq {
+                return WaitOutcome::Notified;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return WaitOutcome::TimedOut;
+            }
+            let (next_guard, wait_res) = match self.cvar.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if guard.shutdown {
+                return WaitOutcome::Shutdown;
+            }
+            if guard.wake_seq != since_seq {
+                return WaitOutcome::Notified;
+            }
+            if wait_res.timed_out() {
+                return WaitOutcome::TimedOut;
+            }
+        }
+    }
+}
+
 struct TrayBridgeState {
     single_instance: Option<GuiSingleInstance>,
     wake_tx: mpsc::Sender<TrayEvent>,
     wake_rx: mpsc::Receiver<TrayEvent>,
     tray: Option<TrayHandle>,
     tray_rx: Option<mpsc::Receiver<TrayEvent>>,
+    signal: Arc<TrayEventSignal>,
 }
 
 impl TrayBridgeState {
@@ -329,7 +636,21 @@ impl TrayBridgeState {
             wake_rx,
             tray: None,
             tray_rx: None,
+            signal: Arc::new(TrayEventSignal::new()),
         }
+    }
+
+    fn drain_events(&self) -> Vec<TrayEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.wake_rx.try_recv() {
+            events.push(ev);
+        }
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        events
     }
 }
 
@@ -339,9 +660,28 @@ fn tray_registry() -> &'static Mutex<HashMap<PathBuf, TrayBridgeState>> {
 }
 
 fn normalize_dir_key(data_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(data_dir).unwrap_or_else(|_| {
-        std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
-    })
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    const MAX_CACHE_ENTRIES: usize = 64;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(data_dir) {
+            return cached.clone();
+        }
+    }
+
+    match std::fs::canonicalize(data_dir) {
+        Ok(canonical) => {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(data_dir.to_path_buf(), canonical.clone());
+            }
+            canonical
+        }
+        Err(_) => std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+    }
 }
 
 /// Resolve the path to the Rust `handfast(.exe)` daemon/CLI executable even when
@@ -402,31 +742,67 @@ fn checkout_control(data_dir: &Path) -> Result<crate::control::PooledControl, St
 // Operation Dispatcher
 // ---------------------------------------------------------------------------
 
-fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
+fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
     match op {
         BridgeOp::GuiSnapshot => {
             let pooled = checkout_control(data_dir)?;
             let control = pooled.client().map_err(|e| e.to_string())?;
-            match control.gui_snapshot_with_fallback() {
-                Ok(result) => Ok(json!({
-                    "daemon_state": "running",
-                    "error": null,
-                    "snapshot": result.snapshot,
-                    "legacy_fallback": result.legacy_fallback,
-                })),
-                Err(ControlError::NotRunning) => Ok(json!({
-                    "daemon_state": "stopped",
-                    "error": null,
-                    "snapshot": null,
-                    "legacy_fallback": false,
-                })),
-                Err(error) => Ok(json!({
-                    "daemon_state": "unreachable",
-                    "error": error.to_string(),
-                    "snapshot": null,
-                    "legacy_fallback": false,
-                })),
-            }
+            let resp = match control.gui_snapshot_with_fallback() {
+                Ok(result) => GuiSnapshotResp {
+                    daemon_state: "running",
+                    error: None,
+                    snapshot: Some(result.snapshot),
+                    legacy_fallback: result.legacy_fallback,
+                },
+                Err(ControlError::NotRunning) => GuiSnapshotResp {
+                    daemon_state: "stopped",
+                    error: None,
+                    snapshot: None,
+                    legacy_fallback: false,
+                },
+                Err(error) => GuiSnapshotResp {
+                    daemon_state: "unreachable",
+                    error: Some(error.to_string()),
+                    snapshot: None,
+                    legacy_fallback: false,
+                },
+            };
+            serialize_ok(&resp)
+        }
+
+        BridgeOp::GuiSnapshotIfChanged { since_revision } => {
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let resp = match control.gui_snapshot_if_changed(since_revision) {
+                Ok(result) => GuiSnapshotIfChangedResp {
+                    daemon_state: "running",
+                    error: None,
+                    revision: result.revision,
+                    uptime_secs: result.uptime_secs,
+                    changed: result.changed,
+                    snapshot: result.snapshot,
+                    legacy_fallback: result.legacy_fallback,
+                },
+                Err(ControlError::NotRunning) => GuiSnapshotIfChangedResp {
+                    daemon_state: "stopped",
+                    error: None,
+                    revision: 0,
+                    uptime_secs: 0,
+                    changed: false,
+                    snapshot: None,
+                    legacy_fallback: false,
+                },
+                Err(error) => GuiSnapshotIfChangedResp {
+                    daemon_state: "unreachable",
+                    error: Some(error.to_string()),
+                    revision: 0,
+                    uptime_secs: 0,
+                    changed: false,
+                    snapshot: None,
+                    legacy_fallback: false,
+                },
+            };
+            serialize_ok(&resp)
         }
 
         BridgeOp::StartDaemon => {
@@ -439,7 +815,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             service
                 .start_or_spawn_detached(control)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "started": true }))
+            serialize_ok(&StartedResp { started: true })
         }
 
         BridgeOp::StopDaemon => {
@@ -450,7 +826,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let pooled = checkout_control(data_dir)?;
             let control = pooled.client().map_err(|e| e.to_string())?;
             service.stop(control).map_err(|e| e.to_string())?;
-            Ok(json!({ "stopped": true }))
+            serialize_ok(&StoppedResp { stopped: true })
         }
 
         BridgeOp::RestartDaemon => {
@@ -471,7 +847,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             service
                 .start_or_spawn_detached(control)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "restarted": true }))
+            serialize_ok(&RestartedResp { restarted: true })
         }
 
         BridgeOp::PairRequest { device_id } => {
@@ -482,7 +858,9 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .pair_request(&id)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "verification_key": key }))
+            serialize_ok(&VerificationKeyResp {
+                verification_key: key,
+            })
         }
 
         BridgeOp::PairingDecision {
@@ -497,7 +875,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .pairing_decision(&id, accept, &fingerprint)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "decided": true }))
+            serialize_ok(&DecidedResp { decided: true })
         }
 
         BridgeOp::Unpair { device_id } => {
@@ -508,7 +886,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .unpair(&id)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "unpaired": true }))
+            serialize_ok(&UnpairedResp { unpaired: true })
         }
 
         BridgeOp::PluginAction { device_id, action } => {
@@ -519,7 +897,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .plugin_action(&id, action)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "dispatched": true }))
+            serialize_ok(&DispatchedResp { dispatched: true })
         }
 
         BridgeOp::ShareFile { device_id, path } => {
@@ -528,7 +906,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let client = ControlClient::new(data_dir.to_path_buf())
                 .map_err(|e| format!("cannot initialize share client: {e}"))?;
             let bytes = client.share_file(&id, path).map_err(|e| e.to_string())?;
-            Ok(json!({ "bytes": bytes }))
+            serialize_ok(&BytesU64Resp { bytes })
         }
 
         BridgeOp::SetGlobalPluginEnabled { plugin, enabled } => {
@@ -538,7 +916,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .set_global_plugin_enabled(&plugin, enabled)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "updated": true }))
+            serialize_ok(&UpdatedResp { updated: true })
         }
 
         BridgeOp::SetDevicePluginEnabled {
@@ -553,7 +931,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .set_device_plugin_enabled(&id, &plugin, enabled)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "updated": true }))
+            serialize_ok(&UpdatedResp { updated: true })
         }
 
         BridgeOp::SaveConfig { config } => {
@@ -563,7 +941,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .save_config(config)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "restart_required": restart_required }))
+            serialize_ok(&RestartRequiredResp { restart_required })
         }
 
         BridgeOp::GetSftpCredentials { device_id } => {
@@ -574,20 +952,17 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?
                 .get_sftp_credentials(&id)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "credentials": credentials }))
+            serialize_ok(&CredentialsResp { credentials })
         }
 
         BridgeOp::LoadGuiPrefs => {
             let (prefs, warning) = GuiPrefs::load_or_default(data_dir);
-            Ok(json!({
-                "prefs": prefs,
-                "warning": warning,
-            }))
+            serialize_ok(&LoadGuiPrefsResp { prefs, warning })
         }
 
         BridgeOp::SaveGuiPrefs { prefs } => {
             prefs.save(data_dir).map_err(|e| e.to_string())?;
-            Ok(json!({ "saved": true }))
+            serialize_ok(&SavedResp { saved: true })
         }
 
         BridgeOp::ReadLogTail {
@@ -618,17 +993,17 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                     raw: e.raw,
                 })
                 .collect();
-            Ok(json!({
-                "exists": snap.exists,
-                "file_size": snap.file_len,
-                "file_len": snap.file_len,
-                "path": log_path.display().to_string(),
-                "truncated": snap.truncated_bytes || snap.truncated_lines,
-                "truncated_bytes": snap.truncated_bytes,
-                "truncated_lines": snap.truncated_lines,
-                "entries": entries,
-                "read_error": snap.read_error,
-            }))
+            serialize_ok(&LogTailResp {
+                exists: snap.exists,
+                file_size: snap.file_len,
+                file_len: snap.file_len,
+                path: log_path.display().to_string(),
+                truncated: snap.truncated_bytes || snap.truncated_lines,
+                truncated_bytes: snap.truncated_bytes,
+                truncated_lines: snap.truncated_lines,
+                entries,
+                read_error: snap.read_error,
+            })
         }
 
         BridgeOp::QueryService => {
@@ -642,15 +1017,15 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let firewall_ok = firewall_rules_present(&SystemCommands);
             let firewall_cmds = firewall_instructions(&exe);
             let summary = status.to_string();
-            Ok(json!({
-                "installed": status.installed,
-                "running": status.running,
-                "pid": status.pid,
-                "uptime_secs": status.uptime_secs,
-                "summary": summary,
-                "firewall_ok": firewall_ok,
-                "firewall_commands": firewall_cmds,
-            }))
+            serialize_ok(&QueryServiceResp {
+                installed: status.installed,
+                running: status.running,
+                pid: status.pid,
+                uptime_secs: status.uptime_secs,
+                summary,
+                firewall_ok,
+                firewall_commands: firewall_cmds,
+            })
         }
 
         BridgeOp::InstallService => {
@@ -661,7 +1036,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let pooled = checkout_control(data_dir)?;
             let control = pooled.client().map_err(|e| e.to_string())?;
             let notes = service.install(control).map_err(|e| e.to_string())?;
-            Ok(json!({ "notes": notes }))
+            serialize_ok(&NotesResp { notes })
         }
 
         BridgeOp::UninstallService => {
@@ -670,7 +1045,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
                 .map_err(|e| e.to_string())?;
             service.uninstall().map_err(|e| e.to_string())?;
-            Ok(json!({ "removed": true }))
+            serialize_ok(&RemovedResp { removed: true })
         }
 
         BridgeOp::CheckUpdates => {
@@ -684,13 +1059,13 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let verifier = Authenticode;
             let updater = Updater::new(&source, &verifier, control, &service);
             let check = updater.check().map_err(|e| e.to_string())?;
-            Ok(json!({
-                "current": check.current.to_string(),
-                "latest": check.latest.to_string(),
-                "asset": check.asset.clone(),
-                "update_available": check.update_available(),
-                "summary": check.to_string(),
-            }))
+            serialize_ok(&CheckUpdatesResp {
+                current: check.current.to_string(),
+                latest: check.latest.to_string(),
+                asset: check.asset.clone(),
+                update_available: check.update_available(),
+                summary: check.to_string(),
+            })
         }
 
         BridgeOp::ApplyUpdate => {
@@ -704,12 +1079,12 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let verifier = Authenticode;
             let updater = Updater::new(&source, &verifier, control, &service);
             let applied = updater.apply(&exe).map_err(|e| e.to_string())?;
-            Ok(json!({
-                "version": applied.version.to_string(),
-                "asset": applied.asset.clone(),
-                "restarted": applied.restarted,
-                "summary": applied.to_string(),
-            }))
+            serialize_ok(&ApplyUpdateResp {
+                version: applied.version.to_string(),
+                asset: applied.asset.clone(),
+                restarted: applied.restarted,
+                summary: applied.to_string(),
+            })
         }
 
         BridgeOp::SingleInstanceAcquire => {
@@ -719,21 +1094,27 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
                 .map_err(|_| "tray registry mutex poisoned".to_string())?;
             let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
             if entry.single_instance.is_some() {
-                return Ok(json!({ "is_primary": true }));
+                return serialize_ok(&PrimaryResp { is_primary: true });
             }
             match GuiSingleInstance::acquire_or_signal(data_dir).map_err(|e| e.to_string())? {
                 SingleInstanceStatus::Primary(guard) => {
-                    let _ = guard.spawn_wake_listener(entry.wake_tx.clone(), Arc::new(|| {}));
+                    let wake_signal = Arc::clone(&entry.signal);
+                    let _ = guard.spawn_wake_listener(
+                        entry.wake_tx.clone(),
+                        Arc::new(move || wake_signal.notify()),
+                    );
                     entry.single_instance = Some(guard);
-                    Ok(json!({ "is_primary": true }))
+                    serialize_ok(&PrimaryResp { is_primary: true })
                 }
-                SingleInstanceStatus::SignaledExisting => Ok(json!({ "is_primary": false })),
+                SingleInstanceStatus::SignaledExisting => {
+                    serialize_ok(&PrimaryResp { is_primary: false })
+                }
             }
         }
 
         BridgeOp::TrayStart { snapshot } => {
             if !TrayHandle::is_supported() {
-                return Ok(json!({ "supported": false }));
+                return serialize_ok(&SupportedResp { supported: false });
             }
             let key = normalize_dir_key(data_dir);
             let mut reg = tray_registry()
@@ -742,13 +1123,15 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
             if let Some(existing) = &entry.tray {
                 existing.update(snapshot);
-                return Ok(json!({ "supported": true }));
+                return serialize_ok(&SupportedResp { supported: true });
             }
-            let (handle, rx) =
-                TrayHandle::spawn(snapshot, Arc::new(|| {})).map_err(|e| e.to_string())?;
+            let wake_signal = Arc::clone(&entry.signal);
+            let (handle, rx) = TrayHandle::spawn(snapshot, Arc::new(move || wake_signal.notify()))
+                .map_err(|e| e.to_string())?;
             entry.tray = Some(handle);
             entry.tray_rx = Some(rx);
-            Ok(json!({ "supported": true }))
+            entry.signal.notify();
+            serialize_ok(&SupportedResp { supported: true })
         }
 
         BridgeOp::TrayUpdate { snapshot } => {
@@ -766,7 +1149,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             } else {
                 false
             };
-            Ok(json!({ "updated": updated }))
+            serialize_ok(&UpdatedResp { updated })
         }
 
         BridgeOp::TrayDrainEvents => {
@@ -774,32 +1157,98 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let reg = tray_registry()
                 .lock()
                 .map_err(|_| "tray registry mutex poisoned".to_string())?;
-            let mut events = Vec::new();
-            if let Some(entry) = reg.get(&key) {
-                while let Ok(ev) = entry.wake_rx.try_recv() {
-                    events.push(ev);
+            let events = reg
+                .get(&key)
+                .map_or_else(Vec::new, TrayBridgeState::drain_events);
+            serialize_ok(&TrayEventsResp { events })
+        }
+
+        BridgeOp::TrayWaitEvents { timeout_ms } => {
+            let key = normalize_dir_key(data_dir);
+            let wait_ms = timeout_ms.unwrap_or(30_000).clamp(1, 300_000);
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+
+            loop {
+                let (events, signal, seq_before, is_shutdown) = {
+                    let reg = tray_registry()
+                        .lock()
+                        .map_err(|_| "tray registry mutex poisoned".to_string())?;
+                    let Some(entry) = reg.get(&key) else {
+                        return serialize_ok(&TrayWaitResp {
+                            events: Vec::new(),
+                            shutdown: true,
+                        });
+                    };
+                    // Capture `wake_seq` BEFORE draining so any event pushed while
+                    // draining bumps `wake_seq` past `seq_before` and avoids lost wakeups.
+                    let (seq_before, is_shutdown) = entry.signal.snapshot();
+                    let events = entry.drain_events();
+                    (events, Arc::clone(&entry.signal), seq_before, is_shutdown)
+                };
+
+                if !events.is_empty() {
+                    return serialize_ok(&TrayWaitResp {
+                        events,
+                        shutdown: false,
+                    });
                 }
-                if let Some(rx) = &entry.tray_rx {
-                    while let Ok(ev) = rx.try_recv() {
-                        events.push(ev);
+
+                if is_shutdown {
+                    return serialize_ok(&TrayWaitResp {
+                        events: Vec::new(),
+                        shutdown: true,
+                    });
+                }
+
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return serialize_ok(&TrayWaitResp {
+                        events: Vec::new(),
+                        shutdown: false,
+                    });
+                }
+
+                match signal.wait_until_changed(seq_before, remaining) {
+                    WaitOutcome::Notified => continue,
+                    WaitOutcome::Shutdown => {
+                        return serialize_ok(&TrayWaitResp {
+                            events: Vec::new(),
+                            shutdown: true,
+                        });
+                    }
+                    WaitOutcome::TimedOut => {
+                        let events = {
+                            let reg = tray_registry()
+                                .lock()
+                                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+                            reg.get(&key)
+                                .map_or_else(Vec::new, TrayBridgeState::drain_events)
+                        };
+                        return serialize_ok(&TrayWaitResp {
+                            events,
+                            shutdown: false,
+                        });
                     }
                 }
             }
-            Ok(json!({ "events": events }))
         }
 
         BridgeOp::TrayShutdown => {
             let key = normalize_dir_key(data_dir);
-            let mut reg = tray_registry()
-                .lock()
-                .map_err(|_| "tray registry mutex poisoned".to_string())?;
-            if let Some(mut entry) = reg.remove(&key) {
+            let removed = {
+                let mut reg = tray_registry()
+                    .lock()
+                    .map_err(|_| "tray registry mutex poisoned".to_string())?;
+                reg.remove(&key)
+            };
+            if let Some(mut entry) = removed {
+                entry.signal.mark_shutdown();
                 if let Some(mut tray) = entry.tray.take() {
                     tray.shutdown();
                 }
                 drop(entry.single_instance.take());
             }
-            Ok(json!({ "stopped": true }))
+            serialize_ok(&StoppedResp { stopped: true })
         }
 
         BridgeOp::WriteBrandIco { path } => {
@@ -811,7 +1260,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
             let bytes = icon::encode_ico(ICO_SIZES);
             let len = bytes.len();
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-            Ok(json!({ "bytes": len }))
+            serialize_ok(&BytesUsizeResp { bytes: len })
         }
     }
 }
@@ -820,6 +1269,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     fn call_c_abi(req: &Value) -> Value {
         let input = serde_json::to_vec(req).expect("serialize req");
@@ -1093,5 +1543,119 @@ mod tests {
         let parsed_cfg: BridgeOp =
             serde_json::from_value(save_cfg).expect("SaveConfigRequest matches");
         assert!(matches!(parsed_cfg, BridgeOp::SaveConfig { .. }));
+    }
+
+    #[test]
+    fn c_abi_gui_snapshot_if_changed_stopped_schema_matches_contract() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+
+        let resp = call_c_abi(&json!({
+            "op": "gui_snapshot_if_changed",
+            "data_dir": data_dir,
+            "since_revision": 42,
+        }));
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["daemon_state"], "stopped");
+        assert!(resp["data"]["error"].is_null());
+        assert_eq!(resp["data"]["revision"], 0);
+        assert_eq!(resp["data"]["uptime_secs"], 0);
+        assert_eq!(resp["data"]["changed"], false);
+        assert!(resp["data"]["snapshot"].is_null());
+        assert_eq!(resp["data"]["legacy_fallback"], false);
+
+        // Omitting `since_revision` also deserializes cleanly.
+        let resp_default = call_c_abi(&json!({
+            "op": "gui_snapshot_if_changed",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(resp_default["ok"], true);
+        assert_eq!(resp_default["data"]["daemon_state"], "stopped");
+    }
+
+    #[test]
+    fn c_abi_tray_wait_events_wakes_on_event_shutdown_and_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+
+        // 1. Before tray/single-instance exists, returns shutdown=true immediately.
+        let before = call_c_abi(&json!({
+            "op": "tray_wait_events",
+            "data_dir": data_dir,
+            "timeout_ms": 5000,
+        }));
+        assert_eq!(before["ok"], true);
+        assert_eq!(before["data"]["events"], json!([]));
+        assert_eq!(before["data"]["shutdown"], true);
+
+        // 2. Acquire single-instance so registry entry exists; short timeout returns cleanly.
+        let acq = call_c_abi(&json!({
+            "op": "single_instance_acquire",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(acq["ok"], true);
+        assert_eq!(acq["data"]["is_primary"], true);
+
+        let timed_out = call_c_abi(&json!({
+            "op": "tray_wait_events",
+            "data_dir": data_dir,
+            "timeout_ms": 20,
+        }));
+        assert_eq!(timed_out["ok"], true);
+        assert_eq!(timed_out["data"]["events"], json!([]));
+        assert_eq!(timed_out["data"]["shutdown"], false);
+
+        // 3. Blocking wait wakes immediately when a second instance signals ShowWindow.
+        let wait_dir = data_dir.clone();
+        let waiter = std::thread::spawn(move || {
+            call_c_abi(&json!({
+                "op": "tray_wait_events",
+                "data_dir": wait_dir,
+                "timeout_ms": 5000,
+            }))
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let second = call_c_abi(&json!({
+            "op": "single_instance_acquire",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(second["ok"], true);
+        // Note: same process already holds `single_instance` in `tray_registry()`, so
+        // signal directly via `GuiSingleInstance::acquire_or_signal` to trigger wake.
+        let sig = GuiSingleInstance::acquire_or_signal(dir.path()).expect("signal primary");
+        assert!(matches!(sig, SingleInstanceStatus::SignaledExisting));
+
+        let woke = waiter.join().expect("waiter thread joins");
+        assert_eq!(woke["ok"], true);
+        assert_eq!(woke["data"]["shutdown"], false);
+        assert_eq!(woke["data"]["events"][0]["kind"], "show_window");
+
+        // 4. Blocking wait wakes immediately with shutdown=true on tray_shutdown.
+        let shut_dir = data_dir.clone();
+        let shut_waiter = std::thread::spawn(move || {
+            call_c_abi(&json!({
+                "op": "tray_wait_events",
+                "data_dir": shut_dir,
+                "timeout_ms": 5000,
+            }))
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let shut = call_c_abi(&json!({
+            "op": "tray_shutdown",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(shut["ok"], true);
+
+        let woke_shut = shut_waiter.join().expect("shutdown waiter joins");
+        assert_eq!(woke_shut["ok"], true);
+        assert_eq!(woke_shut["data"]["shutdown"], true);
+    }
+
+    #[test]
+    fn normalize_dir_key_caches_existing_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = normalize_dir_key(dir.path());
+        let second = normalize_dir_key(dir.path());
+        assert_eq!(first, second);
     }
 }

@@ -142,6 +142,14 @@ impl Plugin for BatteryPlugin {
         }
     }
 
+    fn has_tick_work(&self) -> bool {
+        true
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
             return Ok(PluginOutput::new());

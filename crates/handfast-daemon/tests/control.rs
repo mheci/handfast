@@ -377,6 +377,23 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
                         snapshot: Box::new(snap_for_server.clone()),
                     });
                 }
+                DaemonCommand::GuiSnapshotIfChanged {
+                    since_revision,
+                    reply,
+                } => {
+                    let resp = if since_revision == 7 {
+                        ControlResponse::GuiSnapshotUnchanged {
+                            revision: 7,
+                            uptime_secs: status_for_server.uptime_secs,
+                        }
+                    } else {
+                        ControlResponse::GuiSnapshotRevision {
+                            revision: 7,
+                            snapshot: Box::new(snap_for_server.clone()),
+                        }
+                    };
+                    let _ = reply.send(resp);
+                }
                 DaemonCommand::Share { reply, .. } => {
                     let _ = reply.send(ControlResponse::Ok { bytes: 512 });
                 }
@@ -439,6 +456,22 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
             .expect("gui snapshot direct");
         assert!(!snap.legacy_fallback);
         assert_eq!(snap.snapshot, expected_snapshot_check);
+        let initial_rev = client
+            .gui_snapshot_if_changed(None)
+            .expect("gui snapshot if changed initial");
+        assert!(initial_rev.changed);
+        assert_eq!(initial_rev.revision, 7);
+        assert_eq!(
+            initial_rev.snapshot.as_ref(),
+            Some(&expected_snapshot_check)
+        );
+        let unchanged = client
+            .gui_snapshot_if_changed(Some(7))
+            .expect("gui snapshot if changed unchanged");
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.revision, 7);
+        assert_eq!(unchanged.uptime_secs, expected_status_check.uptime_secs);
+        assert!(unchanged.snapshot.is_none());
         assert_eq!(
             client
                 .share_file(&dev, dir_path.join("sample.bin"))
@@ -555,6 +588,62 @@ async fn control_client_gui_snapshot_falls_back_to_legacy_status_and_reports_not
     assert_eq!(
         result.snapshot.config.log_file,
         data_dir.path().join("handfast.log")
+    );
+
+    server.shutdown().await;
+    join_script(script).await;
+}
+
+#[tokio::test]
+async fn control_client_gui_snapshot_if_changed_falls_back_on_legacy_daemon() {
+    let _env = TestEnv::new().await;
+    let data_dir = tempfile::TempDir::new().expect("a temp data dir");
+    let expected_status = sample_daemon_status(data_dir.path());
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let server = ControlServer::start(data_dir.path(), commands)
+        .await
+        .expect("start the control server");
+
+    let status_for_server = expected_status.clone();
+    let script = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while let Some(command) = command_rx.recv().await {
+            handled += 1;
+            match command {
+                DaemonCommand::GuiSnapshotIfChanged { reply, .. }
+                | DaemonCommand::GuiSnapshot { reply } => {
+                    let _ = reply.send(ControlResponse::Err {
+                        message: "unsupported legacy request".to_string(),
+                    });
+                }
+                DaemonCommand::Status { reply } => {
+                    let _ = reply.send(ControlResponse::Status {
+                        status: Box::new(status_for_server.clone()),
+                    });
+                }
+                _ => {}
+            }
+            if handled >= 3 {
+                break;
+            }
+        }
+    });
+
+    let dir_path = data_dir.path().to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let client = ControlClient::new(dir_path).expect("build client");
+        client.gui_snapshot_if_changed(Some(5))
+    })
+    .await
+    .expect("task joins")
+    .expect("legacy fallback succeeds");
+
+    assert!(result.changed);
+    assert!(result.legacy_fallback);
+    assert_eq!(result.revision, 0);
+    assert_eq!(
+        result.snapshot.as_ref().map(|s| &s.status),
+        Some(&expected_status)
     );
 
     server.shutdown().await;

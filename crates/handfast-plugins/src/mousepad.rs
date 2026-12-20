@@ -118,6 +118,23 @@ fn button_action(body: &Map<String, Value>) -> Result<Option<PointerEvent>, &'st
 
 fn parse(packet: &Packet) -> Result<Action, &'static str> {
     let body = &packet.body;
+    // Fast path for 60-240 Hz relative pointer movement (`{"dx": ..., "dy": ...}`):
+    // when the body has exactly 2 fields and both are `dx` and `dy`, no click,
+    // scroll, key, or modifier fields can exist.
+    if body.len() == 2 {
+        if let (Some(dx_val), Some(dy_val)) = (body.get("dx"), body.get("dy")) {
+            let dx = dx_val
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or("mousepad delta is not a number")?;
+            let dy = dy_val
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or("mousepad delta is not a number")?;
+            return Ok(Action::Pointer(PointerEvent::movement(dx, dy)));
+        }
+    }
+
     let scroll = bool_field(body, "scroll")?.unwrap_or(false);
     let modifiers = parse_modifiers(body)?;
 
@@ -192,6 +209,14 @@ fn echo_packet(event: &KeyEvent) -> Result<Packet, PluginError> {
 impl Plugin for MousepadPlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::MOUSEPAD
+    }
+
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
     }
 
     async fn on_connect(
@@ -557,5 +582,30 @@ mod tests {
     fn meta_matches_the_roster() {
         assert_eq!(MousepadPlugin::new().meta(), &roster::MOUSEPAD);
         assert_eq!(MousepadFactory.meta(), &roster::MOUSEPAD);
+        let plugin = MousepadPlugin::new();
+        assert!(!plugin.has_tick_work());
+        assert!(!plugin.has_telemetry());
+    }
+
+    #[tokio::test]
+    async fn two_field_dx_dy_fast_path_and_non_move_fallback_both_work() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+
+        let move_out = run(&desktop, request(json!({"dx": -12.5, "dy": 7.25}))).await;
+        assert!(move_out.events.is_empty());
+
+        let scroll_out = run(&desktop, request(json!({"scroll": true, "dy": -120.0}))).await;
+        assert!(scroll_out.events.is_empty());
+
+        let bad_out = run(&desktop, request(json!({"dx": "not-a-number", "dy": 1.0}))).await;
+        assert!(matches!(
+            bad_out.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
+        assert_eq!(mock.input_events().len(), 2);
     }
 }

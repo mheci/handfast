@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use handfast_daemon::control::{ControlClient, ControlError, DaemonStatus, PairingSummary};
@@ -392,6 +393,9 @@ fn print_help() -> ExitCode {
 
 fn run_daemon(args: DaemonArgs) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(15))
         .enable_all()
         .build()
     {

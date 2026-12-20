@@ -7,6 +7,7 @@
 
 use std::io;
 use std::ptr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -213,14 +214,22 @@ fn write_clipboard_text(text: &str) -> io::Result<()> {
 }
 
 /// Native Windows clipboard adapter.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowsClipboard;
+///
+/// Caches the most recently observed text keyed by Win32's lock-free
+/// `GetClipboardSequenceNumber()`, avoiding `spawn_blocking`, `OpenClipboard`,
+/// `GlobalLock`, and UTF-16 decoding on unchanged ticks.
+#[derive(Debug, Default)]
+pub struct WindowsClipboard {
+    cache: Mutex<Option<(u32, Option<String>)>>,
+}
 
 impl WindowsClipboard {
     /// Build a native Windows clipboard adapter.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            cache: Mutex::new(None),
+        }
     }
 
     /// Return the current Windows clipboard sequence number.
@@ -236,18 +245,44 @@ impl WindowsClipboard {
 #[async_trait]
 impl Clipboard for WindowsClipboard {
     async fn read_text(&self) -> Result<Option<String>> {
-        tokio::task::spawn_blocking(read_clipboard_text)
+        let seq_before = self.sequence_number();
+        if seq_before != 0 {
+            if let Ok(guard) = self.cache.lock() {
+                if let Some((cached_seq, cached_text)) = guard.as_ref() {
+                    if *cached_seq == seq_before {
+                        return Ok(cached_text.clone());
+                    }
+                }
+            }
+        }
+
+        let text = tokio::task::spawn_blocking(read_clipboard_text)
             .await
             .map_err(|error| DesktopError::Backend(format!("clipboard read join: {error}")))?
-            .map_err(|error| DesktopError::Backend(format!("Win32 clipboard read: {error}")))
+            .map_err(|error| DesktopError::Backend(format!("Win32 clipboard read: {error}")))?;
+
+        let seq_after = self.sequence_number();
+        if seq_after != 0 && seq_before == seq_after {
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = Some((seq_after, text.clone()));
+            }
+        }
+        Ok(text)
     }
 
     async fn write_text(&self, text: &str) -> Result<()> {
-        let text = text.to_string();
-        tokio::task::spawn_blocking(move || write_clipboard_text(&text))
+        let owned = text.to_string();
+        let cached = owned.clone();
+        tokio::task::spawn_blocking(move || write_clipboard_text(&owned))
             .await
             .map_err(|error| DesktopError::Backend(format!("clipboard write join: {error}")))?
-            .map_err(|error| DesktopError::Backend(format!("Win32 clipboard write: {error}")))
+            .map_err(|error| DesktopError::Backend(format!("Win32 clipboard write: {error}")))?;
+
+        let seq_after = self.sequence_number();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = (seq_after != 0).then_some((seq_after, Some(cached)));
+        }
+        Ok(())
     }
 }
 

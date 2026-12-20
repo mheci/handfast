@@ -320,6 +320,14 @@ impl Plugin for RunCommandPlugin {
         Ok(PluginOutput::new())
     }
 
+    fn has_tick_work(&self) -> bool {
+        !self.running.is_empty() || !self.queued.is_empty() || !self.output.is_empty()
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         // Reap finished children and emit their exit codes.
         let mut finished = Vec::new();

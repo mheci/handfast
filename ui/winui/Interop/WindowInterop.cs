@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 
@@ -32,6 +33,7 @@ public static partial class WindowInterop
     private sealed record MinSizeEntry(int MinWidthDip, int MinHeightDip, SubclassProc Callback);
 
     private static readonly ConcurrentDictionary<nint, MinSizeEntry> Subclasses = new();
+    private static long s_lastWorkingSetTrimTickMs;
 
     /// <summary>Return the Win32 <c>HWND</c> backing a WinUI 3 <see cref="Window"/>.</summary>
     public static nint GetHwnd(Window window) =>
@@ -129,9 +131,61 @@ public static partial class WindowInterop
         window.Activate();
     }
 
-    /// <summary>Hide <paramref name="window"/> cleanly to the system tray.</summary>
-    public static void HideWindow(Window window) =>
+    /// <summary>
+    /// Hide <paramref name="window"/> cleanly to the system tray and schedule an off-UI-thread
+    /// compacting Gen2 GC + Win32 working-set trim once DWM releases hidden window surfaces.
+    /// </summary>
+    public static void HideWindow(Window window)
+    {
         GetAppWindow(window).Hide();
+        ScheduleHideWorkingSetTrim();
+    }
+
+    /// <summary>
+    /// Schedule a background working-set trim 150ms after hiding to tray so UI hide latency
+    /// remains instant while DWM/XAML composition buffers are reclaimed into minimal background RAM.
+    /// </summary>
+    public static void ScheduleHideWorkingSetTrim()
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(150).ConfigureAwait(false);
+            TrimWorkingSet(force: false);
+        });
+    }
+
+    /// <summary>
+    /// Compact the managed heap (including LOH) and instruct the Windows memory manager to trim
+    /// cold pages from the process working set while parked in the system tray.
+    /// </summary>
+    public static void TrimWorkingSet(bool force = false)
+    {
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref s_lastWorkingSetTrimTickMs);
+        if (!force && prev != 0 && (now - prev) < 2_000)
+        {
+            return;
+        }
+        Volatile.Write(ref s_lastWorkingSetTrimTickMs, now);
+
+        try
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+            nint currentProcess = GetCurrentProcess();
+            if (!K32EmptyWorkingSet(currentProcess))
+            {
+                _ = SetProcessWorkingSetSizeEx(currentProcess, -1, -1, 0);
+            }
+        }
+        catch
+        {
+            // Best-effort memory trim; never fault background tray residence.
+        }
+    }
 
     /// <summary>Open an existing local folder in Windows Explorer.</summary>
     public static bool OpenFolderInExplorer(string? path)
@@ -244,4 +298,19 @@ public static partial class WindowInterop
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool K32EmptyWorkingSet(nint hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessWorkingSetSizeEx(
+        nint hProcess,
+        nint dwMinimumWorkingSetSize,
+        nint dwMaximumWorkingSetSize,
+        uint flags);
 }

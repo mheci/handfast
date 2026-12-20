@@ -25,15 +25,8 @@ public sealed class AppController
     private const int MaxToasts = 5;
     private const int MaxTransferHistory = 50;
 
-    private enum RealtimeKind
-    {
-        Move,
-        Scroll,
-        Presenter,
-    }
-
     private readonly record struct RealtimeInputEvent(
-        RealtimeKind Kind,
+        RealtimePointerKind Kind,
         string DeviceId,
         int Dx,
         int Dy);
@@ -41,14 +34,21 @@ public sealed class AppController
     private readonly IDaemonBackend _backend;
     private readonly IUiDispatcher _dispatcher;
     private readonly IUiTimer _pollTimer;
-    private readonly IUiTimer _fastTimer;
+    private readonly IUiTimer _toastTimer;
     private readonly Channel<RealtimeInputEvent> _realtimeChannel;
     private readonly CancellationTokenSource _shutdownCts = new();
-    private readonly HashSet<string> _seenPairingPrompts = [];
+    private readonly HashSet<string> _seenPairingPrompts = new(StringComparer.Ordinal);
+    private readonly Action _dispatchStateChanged;
+    private readonly Action _dispatchUptimeChanged;
+    private readonly Action _dispatchToastsChanged;
+    private readonly Action _dispatchLogsChanged;
 
     private bool _pollInFlight;
     private bool _logRefreshInFlight;
+    private bool _hasLoadedLogs;
     private bool _hasShutDown;
+    private bool _trayPumpStarted;
+    private ulong? _lastDaemonRevision;
     private ulong _nextToastId;
     private ulong _nextTransferHistoryId;
     private TraySnapshotDto? _lastTraySnapshot;
@@ -59,11 +59,17 @@ public sealed class AppController
         _dispatcher = dispatcher ?? new WinUiDispatcher();
         DataDir = _backend.DataDir;
 
+        _dispatchStateChanged = () => StateChanged?.Invoke();
+        _dispatchUptimeChanged = () => UptimeChanged?.Invoke();
+        _dispatchToastsChanged = () => ToastsChanged?.Invoke();
+        _dispatchLogsChanged = () => LogsChanged?.Invoke();
+
         _pollTimer = _dispatcher.CreateRepeatingTimer(TimeSpan.FromMilliseconds(1000));
         _pollTimer.Tick += OnPollTimerTick;
 
-        _fastTimer = _dispatcher.CreateRepeatingTimer(TimeSpan.FromMilliseconds(150));
-        _fastTimer.Tick += OnFastTimerTick;
+        // On-demand toast expiry timer: stays STOPPED (0 ticks/hr) whenever _toasts.Count == 0.
+        _toastTimer = _dispatcher.CreateRepeatingTimer(TimeSpan.FromMilliseconds(250));
+        _toastTimer.Tick += OnToastTimerTick;
 
         _realtimeChannel = Channel.CreateUnbounded<RealtimeInputEvent>(new UnboundedChannelOptions
         {
@@ -78,6 +84,8 @@ public sealed class AppController
     // -----------------------------------------------------------------------
 
     public event Action? StateChanged;
+    /// <summary>Lightweight 1-second uptime-only notification when daemon revision is unchanged.</summary>
+    public event Action? UptimeChanged;
     public event Action? ToastsChanged;
     public event Action? LogsChanged;
     public event Action<NavWorkspace>? WorkspaceRequested;
@@ -182,21 +190,35 @@ public sealed class AppController
 
     public PairedDevice? ResolveActiveDevice()
     {
-        if (Snapshot is null)
+        GuiSnapshot? snap = Snapshot;
+        if (snap is null)
         {
             return null;
         }
-        List<PairedDevice> paired = Snapshot.Status.Paired;
+        List<PairedDevice> paired = snap.Status.Paired;
+        if (paired.Count == 0)
+        {
+            return null;
+        }
         if (!string.IsNullOrEmpty(SelectedDeviceId))
         {
-            PairedDevice? match = paired.FirstOrDefault(
-                d => string.Equals(d.DeviceId, SelectedDeviceId, StringComparison.Ordinal));
-            if (match is not null)
+            for (int i = 0; i < paired.Count; i++)
             {
-                return match;
+                PairedDevice candidate = paired[i];
+                if (string.Equals(candidate.DeviceId, SelectedDeviceId, StringComparison.Ordinal))
+                {
+                    return candidate;
+                }
             }
         }
-        return paired.FirstOrDefault(d => d.Connected) ?? paired.FirstOrDefault();
+        for (int i = 0; i < paired.Count; i++)
+        {
+            if (paired[i].Connected)
+            {
+                return paired[i];
+            }
+        }
+        return paired[0];
     }
 
     public PairedDevice? ConnectedActiveDevice
@@ -224,7 +246,7 @@ public sealed class AppController
         ResolvePluginRows(Snapshot, scopeDeviceId ?? PluginScopeDeviceId);
 
     /// <summary>
-    /// Pure 31-plugin override precedence resolver across Global Defaults, Per-Device overrides,
+    /// Memoized 31-plugin override precedence resolver across Global Defaults, Per-Device overrides,
     /// live session telemetry, and host OS desktop adapter support.
     /// </summary>
     public static IReadOnlyList<ResolvedPluginRow> ResolvePluginRows(GuiSnapshot? snap, string? scopeDeviceId)
@@ -236,32 +258,96 @@ public sealed class AppController
 
         if (string.IsNullOrEmpty(scopeDeviceId))
         {
-            return snap.RosterPlugins
-                .Select(slot =>
-                {
-                    bool? globalOv = snap.GlobalOverrideFor(slot.Name);
-                    bool effective = (globalOv ?? slot.Enabled) && slot.DesktopSupported;
-                    return new ResolvedPluginRow(slot, effective, globalOv, globalOv);
-                })
-                .ToList();
+            IReadOnlyList<ResolvedPluginRow>? cachedGlobal = Volatile.Read(ref snap.CachedGlobalPluginRows);
+            if (cachedGlobal is not null)
+            {
+                return cachedGlobal;
+            }
+
+            IReadOnlyList<ResolvedPluginRow> computedGlobal = ComputePluginRowsUncached(snap, null);
+            Volatile.Write(ref snap.CachedGlobalPluginRows, computedGlobal);
+            return computedGlobal;
+        }
+
+        CachedDevicePluginRowsEntry? cachedDev = Volatile.Read(ref snap.CachedDevicePluginRows);
+        if (cachedDev is not null
+            && string.Equals(cachedDev.ScopeDeviceId, scopeDeviceId, StringComparison.Ordinal))
+        {
+            return cachedDev.Rows;
+        }
+
+        IReadOnlyList<ResolvedPluginRow> computedDevice = ComputePluginRowsUncached(snap, scopeDeviceId);
+        Volatile.Write(ref snap.CachedDevicePluginRows, new CachedDevicePluginRowsEntry(scopeDeviceId, computedDevice));
+        return computedDevice;
+    }
+
+    /// <summary>
+    /// Zero-LINQ direct 31-plugin resolution loop (also callable directly for cold-path benchmarking).
+    /// </summary>
+    public static ResolvedPluginRow[] ComputePluginRowsUncached(
+        GuiSnapshot snap,
+        string? scopeDeviceId)
+    {
+        if (string.IsNullOrEmpty(scopeDeviceId))
+        {
+            List<PluginSlotStatus> roster = snap.RosterPlugins;
+            int count = roster.Count;
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var rows = new ResolvedPluginRow[count];
+            for (int i = 0; i < count; i++)
+            {
+                PluginSlotStatus slot = roster[i];
+                bool? globalOv = snap.GlobalOverrideFor(slot.Name);
+                bool effective = (globalOv ?? slot.Enabled) && slot.DesktopSupported;
+                rows[i] = new ResolvedPluginRow(slot, effective, globalOv, globalOv);
+            }
+            return rows;
         }
 
         DeviceTelemetry? liveTel = snap.TelemetryFor(scopeDeviceId);
         List<PluginSlotStatus> baseSlots = liveTel is { Plugins.Count: > 0 }
             ? liveTel.Plugins
             : snap.RosterPlugins;
+        int slotCount = baseSlots.Count;
+        if (slotCount == 0)
+        {
+            return [];
+        }
 
-        return baseSlots
-            .Select(slot =>
+        List<Pair<string, bool>>? deviceOverrides = snap.DeviceOverridesListFor(scopeDeviceId);
+        var resolved = new ResolvedPluginRow[slotCount];
+        for (int i = 0; i < slotCount; i++)
+        {
+            PluginSlotStatus slot = baseSlots[i];
+            bool? devOv = FindOverride(deviceOverrides, slot.Name);
+            bool? globalOv = snap.GlobalOverrideFor(slot.Name);
+            bool effective = liveTel is not null
+                ? slot.Enabled
+                : ((devOv ?? globalOv ?? slot.Enabled) && slot.DesktopSupported);
+            resolved[i] = new ResolvedPluginRow(slot, effective, devOv, globalOv);
+        }
+        return resolved;
+    }
+
+    private static bool? FindOverride(List<Pair<string, bool>>? overrides, string pluginName)
+    {
+        if (overrides is null)
+        {
+            return null;
+        }
+        for (int i = 0; i < overrides.Count; i++)
+        {
+            Pair<string, bool> ov = overrides[i];
+            if (string.Equals(ov.First, pluginName, StringComparison.Ordinal))
             {
-                bool? devOv = snap.DeviceOverrideFor(scopeDeviceId, slot.Name);
-                bool? globalOv = snap.GlobalOverrideFor(slot.Name);
-                bool effective = liveTel is not null
-                    ? slot.Enabled
-                    : ((devOv ?? globalOv ?? slot.Enabled) && slot.DesktopSupported);
-                return new ResolvedPluginRow(slot, effective, devOv, globalOv);
-            })
-            .ToList();
+                return ov.Second;
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -361,11 +447,21 @@ public sealed class AppController
         SyncTray();
 
         _pollTimer.Start();
-        _fastTimer.Start();
+        if (TraySupported && !_trayPumpStarted)
+        {
+            _trayPumpStarted = true;
+            _ = PumpTrayEventsAsync(_shutdownCts.Token);
+        }
 
         await RefreshSnapshotAsync();
-        _ = RefreshLogsAsync();
-        _ = RefreshServiceStatusAsync();
+        if (ShouldPollLogsNow())
+        {
+            _ = RefreshLogsAsync();
+        }
+        if (WindowVisible && ActiveWorkspace == NavWorkspace.Settings)
+        {
+            _ = RefreshServiceStatusAsync();
+        }
 
         if (Prefs.AutoStartDaemon && ConnectionKind == DaemonConnectionKind.Stopped)
         {
@@ -385,25 +481,50 @@ public sealed class AppController
         UpdatePollTimerCadence();
         RaiseOnUi(WindowVisibilityRequested, visible);
         SyncTray();
-        RaiseOnUi(StateChanged);
-
         if (visible)
         {
+            RaiseStateChanged();
             _ = RefreshSnapshotAsync();
-            if (ActiveWorkspace == NavWorkspace.Settings)
+            if (ShouldPollLogsNow())
             {
                 _ = RefreshLogsAsync();
             }
         }
     }
 
-    private void RaiseOnUi(Action? handler)
+    private bool ShouldPollLogsNow() =>
+        WindowVisible && ActiveWorkspace == NavWorkspace.Settings && AdvancedMode;
+
+    private void RaiseStateChanged()
     {
-        if (handler is null)
+        if (StateChanged is not null)
         {
-            return;
+            _dispatcher.Enqueue(_dispatchStateChanged);
         }
-        _dispatcher.Enqueue(handler);
+    }
+
+    private void RaiseUptimeChanged()
+    {
+        if (UptimeChanged is not null)
+        {
+            _dispatcher.Enqueue(_dispatchUptimeChanged);
+        }
+    }
+
+    private void RaiseToastsChanged()
+    {
+        if (ToastsChanged is not null)
+        {
+            _dispatcher.Enqueue(_dispatchToastsChanged);
+        }
+    }
+
+    private void RaiseLogsChanged()
+    {
+        if (LogsChanged is not null)
+        {
+            _dispatcher.Enqueue(_dispatchLogsChanged);
+        }
     }
 
     private void RaiseOnUi<T>(Action<T>? handler, T arg)
@@ -423,7 +544,10 @@ public sealed class AppController
         }
         IsQuitting = true;
         ShutdownOnWindowClosed();
-        RaiseOnUi(QuitRequested);
+        if (QuitRequested is not null)
+        {
+            _dispatcher.Enqueue(QuitRequested);
+        }
     }
 
     public void ShutdownOnWindowClosed()
@@ -434,7 +558,7 @@ public sealed class AppController
         }
         _hasShutDown = true;
         _pollTimer.Stop();
-        _fastTimer.Stop();
+        _toastTimer.Stop();
         _realtimeChannel.Writer.TryComplete();
         _shutdownCts.Cancel();
         ClearCachedSftpSecret(notify: false);
@@ -460,11 +584,14 @@ public sealed class AppController
         RaiseOnUi(WorkspaceRequested, workspace);
         if (changed)
         {
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
         if (workspace == NavWorkspace.Settings)
         {
-            _ = RefreshLogsAsync();
+            if (ShouldPollLogsNow())
+            {
+                _ = RefreshLogsAsync();
+            }
             if (ServiceInfo is null)
             {
                 _ = RefreshServiceStatusAsync();
@@ -480,7 +607,7 @@ public sealed class AppController
         }
         SelectedDeviceId = deviceId;
         PruneStaleSftpCredentials();
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
     public void JumpToShareFiles(string deviceId)
@@ -495,7 +622,7 @@ public sealed class AppController
         SelectDevice(deviceId);
         PluginScopeDeviceId = deviceId;
         NavigateTo(NavWorkspace.Plugins);
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
     public void JumpToComposeSms(string deviceId, string address)
@@ -504,7 +631,7 @@ public sealed class AppController
         ActiveMessagingTab = MessagingTab.Sms;
         SmsComposeAddresses = address;
         NavigateTo(NavWorkspace.Messaging);
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
     public void SetHoveredDropFiles(IEnumerable<string>? fileNames)
@@ -520,10 +647,10 @@ public sealed class AppController
                 }
             }
         }
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
-    public void NotifyViewMutated() => RaiseOnUi(StateChanged);
+    public void NotifyViewMutated() => RaiseStateChanged();
 
     // -----------------------------------------------------------------------
     // Clipboard Helper
@@ -569,38 +696,62 @@ public sealed class AppController
     }
 
     // -----------------------------------------------------------------------
-    // Periodic Snapshot Polling & Tray Event Pump
+    // Periodic Snapshot Polling, On-Demand Toast Timer & Event-Driven Tray Pump
     // -----------------------------------------------------------------------
 
     private void OnPollTimerTick()
     {
         _ = RefreshSnapshotAsync();
-        if (WindowVisible && ActiveWorkspace == NavWorkspace.Settings)
+        if (ShouldPollLogsNow())
         {
             _ = RefreshLogsAsync();
         }
     }
 
-    private void OnFastTimerTick()
+    private void OnToastTimerTick() => PruneExpiredToasts();
+
+    private async Task PumpTrayEventsAsync(CancellationToken ct)
     {
-        PruneExpiredToasts();
-
-        if (!TraySupported)
+        while (!ct.IsCancellationRequested && !IsQuitting && !_hasShutDown)
         {
-            return;
-        }
-
-        try
-        {
-            List<TrayEventDto> events = _backend.TrayDrainEvents();
-            foreach (TrayEventDto ev in events)
+            TrayWaitResult waitResult;
+            try
             {
-                HandleTrayEvent(ev);
+                waitResult = await _backend.TrayWaitEventsAsync(30_000, ct);
             }
-        }
-        catch
-        {
-            // Keep UI responsive if tray drain transiently fails during shutdown.
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(500, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                continue;
+            }
+
+            if (waitResult.Events.Count > 0)
+            {
+                List<TrayEventDto> batch = waitResult.Events;
+                _dispatcher.Enqueue(() =>
+                {
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        HandleTrayEvent(batch[i]);
+                    }
+                });
+            }
+
+            if (waitResult.Shutdown)
+            {
+                break;
+            }
         }
     }
 
@@ -662,15 +813,20 @@ public sealed class AppController
 
     public async Task RefreshAllAsync()
     {
-        await RefreshSnapshotAsync();
-        await RefreshLogsAsync();
+        await RefreshSnapshotAsync(forceFull: true);
+        if (ShouldPollLogsNow())
+        {
+            await RefreshLogsAsync();
+        }
         if (ActiveWorkspace == NavWorkspace.Settings)
         {
             await RefreshServiceStatusAsync();
         }
     }
 
-    public async Task RefreshSnapshotAsync()
+    public Task RefreshSnapshotAsync() => RefreshSnapshotAsync(forceFull: false);
+
+    public async Task RefreshSnapshotAsync(bool forceFull)
     {
         if (_pollInFlight || IsQuitting)
         {
@@ -679,8 +835,25 @@ public sealed class AppController
         _pollInFlight = true;
         try
         {
-            GuiSnapshotResult res = await _backend.GetGuiSnapshotAsync(_shutdownCts.Token);
-            ApplySnapshotResult(res);
+            ulong? sinceRev = (!forceFull
+                && ConnectionKind == DaemonConnectionKind.Running
+                && Snapshot is not null)
+                ? _lastDaemonRevision
+                : null;
+
+            GuiSnapshotIfChangedResult res = await _backend.GetGuiSnapshotIfChangedAsync(sinceRev, _shutdownCts.Token);
+
+            // Detect external daemon restart where a new PID reset its revision counter to the same number.
+            if (!res.Changed
+                && string.Equals(res.DaemonState, "running", StringComparison.OrdinalIgnoreCase)
+                && Snapshot is not null
+                && res.UptimeSecs < Snapshot.Status.UptimeSecs)
+            {
+                _lastDaemonRevision = null;
+                res = await _backend.GetGuiSnapshotIfChangedAsync(null, _shutdownCts.Token);
+            }
+
+            ApplySnapshotIfChangedResult(res);
         }
         catch (OperationCanceledException)
         {
@@ -691,10 +864,14 @@ public sealed class AppController
             ConnectionKind = DaemonConnectionKind.Unreachable;
             ConnectionError = ex.Message;
             Snapshot = null;
+            _lastDaemonRevision = null;
             _seenPairingPrompts.Clear();
             PruneStaleSftpCredentials();
             SyncTray();
-            RaiseOnUi(StateChanged);
+            if (WindowVisible)
+            {
+                RaiseStateChanged();
+            }
         }
         finally
         {
@@ -702,72 +879,145 @@ public sealed class AppController
         }
     }
 
-    private void ApplySnapshotResult(GuiSnapshotResult res)
+    private void ApplySnapshotIfChangedResult(GuiSnapshotIfChangedResult res)
     {
-        switch ((res.DaemonState ?? "stopped").ToLowerInvariant())
+        string daemonState = res.DaemonState ?? "stopped";
+        if (string.Equals(daemonState, "running", StringComparison.OrdinalIgnoreCase))
         {
-            case "running" when res.Snapshot is not null:
+            if (!res.Changed && Snapshot is not null && ConnectionKind == DaemonConnectionKind.Running)
+            {
+                // Zero-deserialization idle fast path: nothing in daemon state changed except uptime!
+                _lastDaemonRevision = res.Revision > 0 ? res.Revision : _lastDaemonRevision;
+                if (Snapshot.Status.UptimeSecs != res.UptimeSecs)
+                {
+                    Snapshot.Status.UptimeSecs = res.UptimeSecs;
+                    if (WindowVisible && ActiveWorkspace == NavWorkspace.Overview)
+                    {
+                        RaiseUptimeChanged();
+                    }
+                }
+                return;
+            }
+
+            if (res.Snapshot is not null)
+            {
                 ConnectionKind = DaemonConnectionKind.Running;
                 ConnectionError = null;
                 Snapshot = res.Snapshot;
+                ulong effectiveRev = res.Revision > 0 ? res.Revision : res.Snapshot.Revision;
+                _lastDaemonRevision = effectiveRev > 0 ? effectiveRev : null;
+
+                List<PairedDevice> pairedList = Snapshot.Status.Paired;
 
                 // Keep SelectedDeviceId valid or auto-select a connected paired peer.
-                bool selectedValid = !string.IsNullOrEmpty(SelectedDeviceId)
-                    && Snapshot.Status.Paired.Any(
-                        p => string.Equals(p.DeviceId, SelectedDeviceId, StringComparison.Ordinal));
+                bool selectedValid = false;
+                if (!string.IsNullOrEmpty(SelectedDeviceId))
+                {
+                    for (int i = 0; i < pairedList.Count; i++)
+                    {
+                        if (string.Equals(pairedList[i].DeviceId, SelectedDeviceId, StringComparison.Ordinal))
+                        {
+                            selectedValid = true;
+                            break;
+                        }
+                    }
+                }
                 if (!selectedValid)
                 {
                     SelectedDeviceId = ResolveActiveDevice()?.DeviceId;
                 }
 
                 // Clear outbound SAS banners once a peer finishes pairing.
-                foreach (PairedDevice paired in Snapshot.Status.Paired)
+                if (OutboundSasKeys.Count > 0)
                 {
-                    OutboundSasKeys.Remove(paired.DeviceId);
+                    for (int i = 0; i < pairedList.Count; i++)
+                    {
+                        OutboundSasKeys.Remove(pairedList[i].DeviceId);
+                    }
                 }
 
                 // Reset stale per-device plugin scope if that peer was unpaired.
-                if (!string.IsNullOrEmpty(PluginScopeDeviceId)
-                    && !Snapshot.Status.Paired.Any(
-                        p => string.Equals(p.DeviceId, PluginScopeDeviceId, StringComparison.Ordinal)))
+                if (!string.IsNullOrEmpty(PluginScopeDeviceId))
                 {
-                    PluginScopeDeviceId = null;
+                    bool scopeExists = false;
+                    for (int i = 0; i < pairedList.Count; i++)
+                    {
+                        if (string.Equals(pairedList[i].DeviceId, PluginScopeDeviceId, StringComparison.Ordinal))
+                        {
+                            scopeExists = true;
+                            break;
+                        }
+                    }
+                    if (!scopeExists)
+                    {
+                        PluginScopeDeviceId = null;
+                    }
                 }
 
-                // Sync settings draft ONLY when clean (!Dirty) so 1s polls never clobber edits.
+                // Sync settings draft ONLY when clean (!Dirty) and config structurally changed.
                 Draft.SyncIfClean(Snapshot.Config);
 
                 // Desktop toast alerts for newly arrived pending pairing requests.
                 DetectNewPairingAlerts(Snapshot.Status.PendingPairings);
-                break;
 
-            case "unreachable":
-                ConnectionKind = DaemonConnectionKind.Unreachable;
-                ConnectionError = string.IsNullOrWhiteSpace(res.Error)
-                    ? "Local daemon control pipe did not respond."
-                    : res.Error;
-                Snapshot = null;
-                _seenPairingPrompts.Clear();
-                break;
-
-            default:
-                ConnectionKind = DaemonConnectionKind.Stopped;
-                ConnectionError = res.Error;
-                Snapshot = null;
-                _seenPairingPrompts.Clear();
-                break;
+                PruneStaleSftpCredentials();
+                SyncTray();
+                if (WindowVisible)
+                {
+                    RaiseStateChanged();
+                }
+                return;
+            }
         }
 
+        if (string.Equals(daemonState, "unreachable", StringComparison.OrdinalIgnoreCase))
+        {
+            bool wasUnreachable = ConnectionKind == DaemonConnectionKind.Unreachable && Snapshot is null;
+            ConnectionKind = DaemonConnectionKind.Unreachable;
+            ConnectionError = string.IsNullOrWhiteSpace(res.Error)
+                ? "Local daemon control pipe did not respond."
+                : res.Error;
+            Snapshot = null;
+            _lastDaemonRevision = null;
+            _seenPairingPrompts.Clear();
+            PruneStaleSftpCredentials();
+            SyncTray();
+            if (WindowVisible || !wasUnreachable)
+            {
+                RaiseStateChanged();
+            }
+            return;
+        }
+
+        bool wasStopped = ConnectionKind == DaemonConnectionKind.Stopped && Snapshot is null;
+        ConnectionKind = DaemonConnectionKind.Stopped;
+        ConnectionError = res.Error;
+        Snapshot = null;
+        _lastDaemonRevision = null;
+        _seenPairingPrompts.Clear();
         PruneStaleSftpCredentials();
         SyncTray();
-        RaiseOnUi(StateChanged);
+        if (WindowVisible || !wasStopped)
+        {
+            RaiseStateChanged();
+        }
     }
 
     private void DetectNewPairingAlerts(List<PairingSummary> pending)
     {
-        var activeKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (PairingSummary item in pending)
+        if (pending.Count == 0)
         {
+            if (_seenPairingPrompts.Count > 0)
+            {
+                _seenPairingPrompts.Clear();
+            }
+            return;
+        }
+
+        var activeKeys = new HashSet<string>(pending.Count, StringComparer.Ordinal);
+        for (int i = 0; i < pending.Count; i++)
+        {
+            PairingSummary item = pending[i];
             string key = $"{item.DeviceId}|{item.Fingerprint}";
             activeKeys.Add(key);
             if (_seenPairingPrompts.Add(key) && Prefs.DesktopAlerts)
@@ -821,12 +1071,12 @@ public sealed class AppController
         RevealSftpPassword = false;
         if (notify)
         {
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
     // -----------------------------------------------------------------------
-    // System Tray Snapshot Sync
+    // System Tray Snapshot Sync (Zero-JSON-Serialization Structural Diff)
     // -----------------------------------------------------------------------
 
     private TraySnapshotDto BuildTraySnapshot()
@@ -846,14 +1096,23 @@ public sealed class AppController
         }
 
         DaemonStatus status = Snapshot.Status;
-        int connectedCount = status.Paired.Count(p => p.Connected);
+        int connectedCount = 0;
+        for (int i = 0; i < status.Paired.Count; i++)
+        {
+            if (status.Paired[i].Connected)
+            {
+                connectedCount++;
+            }
+        }
+
         string iconState = status.PendingPairings.Count > 0
             ? "attention"
             : (connectedCount > 0 ? "connected" : "idle");
 
         var devices = new List<TrayDeviceDto>(status.Paired.Count);
-        foreach (PairedDevice dev in status.Paired)
+        for (int i = 0; i < status.Paired.Count; i++)
         {
+            PairedDevice dev = status.Paired[i];
             BatteryTelemetry? bat = Snapshot.TelemetryFor(dev.DeviceId)?.Battery;
             byte? pct = bat?.Charge is int c and >= 0 and <= 100 ? (byte)c : null;
             devices.Add(new TrayDeviceDto
@@ -868,8 +1127,9 @@ public sealed class AppController
         }
 
         var pending = new List<TrayPendingPairingDto>(status.PendingPairings.Count);
-        foreach (PairingSummary p in status.PendingPairings)
+        for (int i = 0; i < status.PendingPairings.Count; i++)
         {
+            PairingSummary p = status.PendingPairings[i];
             pending.Add(new TrayPendingPairingDto
             {
                 DeviceId = p.DeviceId,
@@ -900,12 +1160,7 @@ public sealed class AppController
         try
         {
             TraySnapshotDto next = BuildTraySnapshot();
-            string nextJson = System.Text.Json.JsonSerializer.Serialize(next, BridgeJson.Options);
-            string? prevJson = _lastTraySnapshot is null
-                ? null
-                : System.Text.Json.JsonSerializer.Serialize(_lastTraySnapshot, BridgeJson.Options);
-
-            if (!string.Equals(nextJson, prevJson, StringComparison.Ordinal))
+            if (!next.ContentEquals(_lastTraySnapshot))
             {
                 _backend.TrayUpdate(next);
                 _lastTraySnapshot = next;
@@ -974,7 +1229,7 @@ public sealed class AppController
                 OutboundSasKeys[deviceId] = sasKey;
             }
             PushInfoToast("Pairing Requested", $"Compare SAS key {sasKey} on {deviceName}.");
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
@@ -1041,13 +1296,13 @@ public sealed class AppController
     }
 
     public void EnqueuePointerMove(string deviceId, int dx, int dy) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimeKind.Move, deviceId, dx, dy));
+        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Move, deviceId, dx, dy));
 
     public void EnqueueScrollMove(string deviceId, int dx, int dy) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimeKind.Scroll, deviceId, dx, dy));
+        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Scroll, deviceId, dx, dy));
 
     public void EnqueuePresenterMove(string deviceId, int dxMilli, int dyMilli) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimeKind.Presenter, deviceId, dxMilli, dyMilli));
+        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Presenter, deviceId, dxMilli, dyMilli));
 
     private async Task PumpRealtimeInputAsync(CancellationToken ct)
     {
@@ -1065,7 +1320,7 @@ public sealed class AppController
                         && next.Kind == item.Kind
                         && string.Equals(next.DeviceId, item.DeviceId, StringComparison.Ordinal))
                     {
-                        if (item.Kind == RealtimeKind.Presenter
+                        if (item.Kind == RealtimePointerKind.Presenter
                             && (Math.Abs(totalDx + next.Dx) > 1000 || Math.Abs(totalDy + next.Dy) > 1000))
                         {
                             break;
@@ -1080,19 +1335,18 @@ public sealed class AppController
                         continue;
                     }
 
-                    JsonNode payload = item.Kind switch
-                    {
-                        RealtimeKind.Move => PluginActions.RemoteMove(totalDx, totalDy),
-                        RealtimeKind.Scroll => PluginActions.RemoteScroll(totalDx, totalDy),
-                        RealtimeKind.Presenter => PluginActions.PresenterPointer(
-                            Math.Clamp(totalDx, -1000, 1000),
-                            Math.Clamp(totalDy, -1000, 1000)),
-                        _ => PluginActions.RemoteMove(totalDx, totalDy),
-                    };
+                    int outDx = item.Kind == RealtimePointerKind.Presenter
+                        ? Math.Clamp(totalDx, -1000, 1000)
+                        : totalDx;
+                    int outDy = item.Kind == RealtimePointerKind.Presenter
+                        ? Math.Clamp(totalDy, -1000, 1000)
+                        : totalDy;
 
                     try
                     {
-                        await _backend.PluginActionAsync(item.DeviceId, payload, ct);
+                        // Direct synchronous UTF-8 fast path on this dedicated pump thread:
+                        // zero Task.Run dispatches and zero JsonNode heap allocations!
+                        _backend.SendRealtimePointer(item.DeviceId, item.Kind, outDx, outDy);
                     }
                     catch
                     {
@@ -1116,7 +1370,7 @@ public sealed class AppController
 
         PushInfoToast("Streaming Files", $"Sending {filePaths.Count} file(s) to peer over TLS 1.3...");
         ActiveOutboundShares += filePaths.Count;
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
 
         foreach (string path in filePaths)
         {
@@ -1140,7 +1394,7 @@ public sealed class AppController
             finally
             {
                 ActiveOutboundShares = Math.Max(0, ActiveOutboundShares - 1);
-                RaiseOnUi(StateChanged);
+                RaiseStateChanged();
             }
         }
 
@@ -1166,7 +1420,7 @@ public sealed class AppController
     public void ClearTransferHistory()
     {
         _transferHistory.Clear();
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
     public async Task SetPluginEnabledAsync(string? scopeDeviceId, string pluginName, bool? enabled)
@@ -1268,7 +1522,7 @@ public sealed class AppController
         // Keep Draft.Dirty = true until SaveConfigAsync succeeds so a validation error
         // never lets the next 1s snapshot poll overwrite unsaved user edits!
         Draft.Dirty = true;
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
 
         try
         {
@@ -1288,7 +1542,7 @@ public sealed class AppController
         catch (Exception ex)
         {
             PushErrorToast("Configuration Validation Failed", ex.Message);
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
@@ -1311,7 +1565,7 @@ public sealed class AppController
             {
                 PushSuccessToast("SFTP Credentials Loaded", "On-demand ephemeral SFTP credentials retrieved.");
             }
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
         catch (Exception ex)
         {
@@ -1321,6 +1575,7 @@ public sealed class AppController
 
     public async Task UpdatePrefsAsync(GuiPrefs updated)
     {
+        bool prevAdvanced = Prefs.AdvancedMode;
         string prevTheme = FormattingHelpers.NormalizeThemeKey(Prefs.Theme);
         string nextTheme = FormattingHelpers.NormalizeThemeKey(updated.Theme);
         Prefs = updated with { Theme = nextTheme };
@@ -1331,7 +1586,12 @@ public sealed class AppController
         }
 
         UpdatePollTimerCadence();
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
+
+        if (!prevAdvanced && Prefs.AdvancedMode && ShouldPollLogsNow())
+        {
+            _ = RefreshLogsAsync();
+        }
 
         try
         {
@@ -1366,7 +1626,7 @@ public sealed class AppController
         {
             ServiceError = ex.Message;
         }
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
     }
 
     public async Task InstallAutostartServiceAsync()
@@ -1384,7 +1644,7 @@ public sealed class AppController
         {
             ServiceError = ex.Message;
             PushErrorToast("Autostart Install Failed", ex.Message);
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
@@ -1400,7 +1660,7 @@ public sealed class AppController
         {
             ServiceError = ex.Message;
             PushErrorToast("Autostart Removal Failed", ex.Message);
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
@@ -1412,7 +1672,7 @@ public sealed class AppController
         }
         CheckingUpdates = true;
         UpdateCheckError = null;
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
 
         try
         {
@@ -1436,7 +1696,7 @@ public sealed class AppController
         finally
         {
             CheckingUpdates = false;
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
@@ -1448,7 +1708,7 @@ public sealed class AppController
         }
         ApplyingUpdate = true;
         UpdateApplyError = null;
-        RaiseOnUi(StateChanged);
+        RaiseStateChanged();
 
         try
         {
@@ -1463,7 +1723,7 @@ public sealed class AppController
         finally
         {
             ApplyingUpdate = false;
-            RaiseOnUi(StateChanged);
+            RaiseStateChanged();
         }
     }
 
@@ -1476,8 +1736,21 @@ public sealed class AppController
         _logRefreshInFlight = true;
         try
         {
-            LogSnapshot = await _backend.ReadLogTailAsync(65536, 400, _shutdownCts.Token);
-            RaiseOnUi(LogsChanged);
+            LogTailSnapshot next = await _backend.ReadLogTailAsync(65536, 400, _shutdownCts.Token);
+            string nextLastRaw = next.Entries.Count > 0 ? next.Entries[^1].Raw : string.Empty;
+            string prevLastRaw = LogSnapshot.Entries.Count > 0 ? LogSnapshot.Entries[^1].Raw : string.Empty;
+
+            bool changed = !_hasLoadedLogs
+                || next.FileSize != LogSnapshot.FileSize
+                || next.Entries.Count != LogSnapshot.Entries.Count
+                || !string.Equals(nextLastRaw, prevLastRaw, StringComparison.Ordinal);
+
+            _hasLoadedLogs = true;
+            if (changed)
+            {
+                LogSnapshot = next;
+                RaiseLogsChanged();
+            }
         }
         catch
         {
@@ -1490,7 +1763,7 @@ public sealed class AppController
     }
 
     // -----------------------------------------------------------------------
-    // Toast Notification Stack
+    // Toast Notification Stack (On-Demand Expiry Timer)
     // -----------------------------------------------------------------------
 
     public void PushInfoToast(string title, string message) =>
@@ -1520,16 +1793,24 @@ public sealed class AppController
                 title ?? string.Empty,
                 message ?? string.Empty,
                 DateTimeOffset.UtcNow + ttl));
-            RaiseOnUi(ToastsChanged);
+            if (!_hasShutDown && !_toastTimer.IsRunning)
+            {
+                _toastTimer.Start();
+            }
+            RaiseToastsChanged();
         });
     }
 
     public void DismissToast(ulong id)
     {
         int removed = _toasts.RemoveAll(t => t.Id == id);
+        if (_toasts.Count == 0 && _toastTimer.IsRunning)
+        {
+            _toastTimer.Stop();
+        }
         if (removed > 0)
         {
-            RaiseOnUi(ToastsChanged);
+            RaiseToastsChanged();
         }
     }
 
@@ -1537,13 +1818,21 @@ public sealed class AppController
     {
         if (_toasts.Count == 0)
         {
+            if (_toastTimer.IsRunning)
+            {
+                _toastTimer.Stop();
+            }
             return;
         }
         DateTimeOffset now = DateTimeOffset.UtcNow;
         int removed = _toasts.RemoveAll(t => now >= t.ExpiresAt);
+        if (_toasts.Count == 0 && _toastTimer.IsRunning)
+        {
+            _toastTimer.Stop();
+        }
         if (removed > 0)
         {
-            RaiseOnUi(ToastsChanged);
+            RaiseToastsChanged();
         }
     }
 }

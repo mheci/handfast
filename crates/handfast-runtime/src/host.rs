@@ -1,11 +1,11 @@
 //! Per-device plugin host with panic isolation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use handfast_desktop::Desktop;
 use handfast_proto::{Capabilities, Packet};
@@ -15,10 +15,10 @@ use crate::device::Device;
 use crate::error::{PluginError, RuntimeError};
 use crate::event::PluginEvent;
 use crate::plugin::{
-    desktop_available, slot_status_from_meta, Plugin, PluginAction, PluginContext, PluginOutput,
-    PluginStatus, Registry,
+    desktop_available, slot_status_from_meta, DesktopRequirement, Plugin, PluginAction,
+    PluginContext, PluginMeta, PluginOutput, PluginStatus, Registry,
 };
-use crate::telemetry::{DeviceTelemetry, SftpCredentials};
+use crate::telemetry::{DeviceTelemetry, PluginSlotStatus, SftpCredentials};
 use crate::transfer::Transfer;
 
 /// Maximum time one plugin call may run.
@@ -40,9 +40,22 @@ pub struct Dispatch {
 
 impl Dispatch {
     fn absorb(&mut self, output: PluginOutput) {
-        self.packets.extend(output.packets);
-        self.events.extend(output.events);
-        self.transfers.extend(output.transfers);
+        if !output.packets.is_empty() {
+            self.packets.extend(output.packets);
+        }
+        if !output.events.is_empty() {
+            self.events.extend(output.events);
+        }
+        if !output.transfers.is_empty() {
+            self.transfers.extend(output.transfers);
+        }
+    }
+
+    fn has_effects(&self) -> bool {
+        !self.packets.is_empty()
+            || !self.events.is_empty()
+            || !self.transfers.is_empty()
+            || !self.errors.is_empty()
     }
 }
 
@@ -73,32 +86,75 @@ const fn is_fatal_plugin_error(error: &RuntimeError) -> bool {
 
 async fn invoke(
     plugin: &mut dyn Plugin,
+    plugin_name: &'static str,
     device: &Device,
     desktop: &Desktop,
     config: &PluginConfig,
     call: Call<'_>,
 ) -> Result<PluginOutput, RuntimeError> {
-    let meta = plugin.meta();
     let mut ctx = PluginContext {
         device,
         desktop,
         config,
     };
-    let future: BoxFuture<'_, Result<PluginOutput, PluginError>> = match call {
-        Call::Connect => Box::pin(plugin.on_connect(&mut ctx)),
-        Call::Packet(packet) => Box::pin(plugin.on_packet(&mut ctx, packet)),
-        Call::Disconnect => Box::pin(plugin.on_disconnect(&mut ctx)),
-        Call::Tick => Box::pin(plugin.on_tick(&mut ctx)),
-        Call::Action(action) => Box::pin(plugin.on_action(&mut ctx, action)),
+    let ctx_ref = &mut ctx;
+    let mut future = match std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let p = plugin;
+        let c = ctx_ref;
+        match call {
+            Call::Connect => p.on_connect(c),
+            Call::Packet(packet) => p.on_packet(c, packet),
+            Call::Disconnect => p.on_disconnect(c),
+            Call::Tick => p.on_tick(c),
+            Call::Action(action) => p.on_action(c, action),
+        }
+    })) {
+        Ok(fut) => fut,
+        Err(_) => {
+            return Err(RuntimeError::PluginPanicked {
+                plugin: plugin_name,
+            })
+        }
     };
-    match tokio::time::timeout(PLUGIN_TIMEOUT, AssertUnwindSafe(future).catch_unwind()).await {
+
+    // Fast path: poll once inline under `catch_unwind` without allocating or
+    // registering a 5-second Tokio timer-wheel entry when the plugin completes
+    // synchronously (99%+ of hot-path calls).
+    let first_poll = std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Ready(res)) => Poll::Ready(Some(Ok(res))),
+            Ok(Poll::Pending) => Poll::Ready(None),
+            Err(payload) => Poll::Ready(Some(Err(payload))),
+        }
+    })
+    .await;
+
+    let outcome = match first_poll {
+        Some(res) => Ok(res),
+        None => tokio::time::timeout(PLUGIN_TIMEOUT, AssertUnwindSafe(future).catch_unwind()).await,
+    };
+
+    match outcome {
         Ok(Ok(Ok(output))) => Ok(output),
         Ok(Ok(Err(source))) => Err(RuntimeError::PluginFailed {
-            plugin: meta.name,
+            plugin: plugin_name,
             source,
         }),
-        Ok(Err(_)) => Err(RuntimeError::PluginPanicked { plugin: meta.name }),
-        Err(_) => Err(RuntimeError::PluginTimedOut { plugin: meta.name }),
+        Ok(Err(_)) => Err(RuntimeError::PluginPanicked {
+            plugin: plugin_name,
+        }),
+        Err(_) => Err(RuntimeError::PluginTimedOut {
+            plugin: plugin_name,
+        }),
+    }
+}
+
+#[inline]
+const fn bit(idx: usize) -> u64 {
+    if idx < 64 {
+        1u64 << idx
+    } else {
+        0
     }
 }
 
@@ -108,10 +164,19 @@ pub struct DeviceHost {
     desktop: Desktop,
     config: Arc<PluginConfig>,
     plugins: Vec<Box<dyn Plugin>>,
-    enabled: HashSet<&'static str>,
-    user_disabled: HashSet<&'static str>,
-    failed: HashSet<&'static str>,
-    failure_reasons: HashMap<&'static str, String>,
+    metas: Vec<&'static PluginMeta>,
+    name_index: HashMap<&'static str, usize>,
+    incoming_index: HashMap<&'static str, Vec<usize>>,
+    telemetry_indices: Vec<usize>,
+    implemented_mask: u64,
+    desktop_supported_mask: u64,
+    enabled_mask: u64,
+    user_disabled_mask: u64,
+    failed_mask: u64,
+    failure_reasons: Vec<Option<String>>,
+    slot_templates: Vec<PluginSlotStatus>,
+    telemetry_revision: u64,
+    cached_telemetry: Mutex<Option<(u64, DeviceTelemetry)>>,
 }
 
 impl DeviceHost {
@@ -130,24 +195,94 @@ impl DeviceHost {
         config: Arc<PluginConfig>,
     ) -> Self {
         let plugins = registry.create_all();
-        let enabled = plugins
-            .iter()
-            .filter(|plugin| {
-                plugin.meta().status == PluginStatus::Implemented
-                    && desktop_available(&desktop, plugin.meta().desktop)
-            })
-            .map(|plugin| plugin.meta().name)
-            .collect();
+        let len = plugins.len();
+        let mut metas = Vec::with_capacity(len);
+        let mut name_index = HashMap::with_capacity(len);
+        let mut incoming_index: HashMap<&'static str, Vec<usize>> = HashMap::with_capacity(len * 2);
+        let mut telemetry_indices = Vec::new();
+        let mut implemented_mask = 0u64;
+        let mut desktop_supported_mask = 0u64;
+        let mut enabled_mask = 0u64;
+        let mut slot_templates = Vec::with_capacity(len);
+
+        for (idx, plugin) in plugins.iter().enumerate() {
+            let meta = plugin.meta();
+            metas.push(meta);
+            name_index.insert(meta.name, idx);
+            let mask = bit(idx);
+            let implemented = meta.status == PluginStatus::Implemented;
+            let supported = desktop_available(&desktop, meta.desktop);
+            if implemented {
+                implemented_mask |= mask;
+                for &ptype in meta.incoming {
+                    incoming_index.entry(ptype).or_default().push(idx);
+                }
+            }
+            if supported {
+                desktop_supported_mask |= mask;
+            }
+            let is_enabled = implemented && supported;
+            if is_enabled {
+                enabled_mask |= mask;
+            }
+            if plugin.has_telemetry() {
+                telemetry_indices.push(idx);
+            }
+            slot_templates.push(slot_status_from_meta(
+                meta,
+                &desktop,
+                Some(is_enabled),
+                None,
+            ));
+        }
+
         Self {
             device,
             desktop,
             config,
             plugins,
-            enabled,
-            user_disabled: HashSet::new(),
-            failed: HashSet::new(),
-            failure_reasons: HashMap::new(),
+            metas,
+            name_index,
+            incoming_index,
+            telemetry_indices,
+            implemented_mask,
+            desktop_supported_mask,
+            enabled_mask,
+            user_disabled_mask: 0,
+            failed_mask: 0,
+            failure_reasons: vec![None; len],
+            slot_templates,
+            telemetry_revision: 1,
+            cached_telemetry: Mutex::new(None),
         }
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.telemetry_revision = self.telemetry_revision.wrapping_add(1);
+    }
+
+    fn sync_slot_template(&mut self, idx: usize) {
+        let mask = bit(idx);
+        let meta = self.metas[idx];
+        let is_enabled = (self.enabled_mask & mask) != 0;
+        let fault = self.failure_reasons[idx].as_deref();
+        self.slot_templates[idx] =
+            slot_status_from_meta(meta, &self.desktop, Some(is_enabled), fault);
+    }
+
+    fn record_fault(&mut self, idx: usize, reason: String) {
+        self.failed_mask |= bit(idx);
+        self.failure_reasons[idx] = Some(reason);
+        self.sync_slot_template(idx);
+    }
+
+    /// Monotonic counter incremented whenever plugin enablement, fault state,
+    /// or session plugin state changes.
+    #[inline]
+    #[must_use]
+    pub const fn telemetry_revision(&self) -> u64 {
+        self.telemetry_revision
     }
 
     /// Enable or disable a plugin synchronously (e.g. before [`Self::on_connect`]).
@@ -156,29 +291,27 @@ impl DeviceHost {
     /// enabling. Use [`Self::set_plugin_enabled_live`] to hot-toggle a plugin on
     /// an already connected session so `on_disconnect` / `on_connect` hooks run.
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
-        let Some(plugin) = self
-            .plugins
-            .iter()
-            .find(|plugin| plugin.meta().name == name)
-        else {
+        let Some(&idx) = self.name_index.get(name) else {
             return false;
         };
-        let meta = plugin.meta();
-        if meta.status != PluginStatus::Implemented {
+        let mask = bit(idx);
+        if (self.implemented_mask & mask) == 0 {
             return false;
         }
         if enabled {
-            if !desktop_available(&self.desktop, meta.desktop) {
+            if (self.desktop_supported_mask & mask) == 0 {
                 return false;
             }
-            self.user_disabled.remove(meta.name);
-            self.enabled.insert(meta.name);
-            self.failed.remove(meta.name);
-            self.failure_reasons.remove(meta.name);
+            self.user_disabled_mask &= !mask;
+            self.enabled_mask |= mask;
+            self.failed_mask &= !mask;
+            self.failure_reasons[idx] = None;
         } else {
-            self.user_disabled.insert(meta.name);
-            self.enabled.remove(meta.name);
+            self.user_disabled_mask |= mask;
+            self.enabled_mask &= !mask;
         }
+        self.sync_slot_template(idx);
+        self.bump_revision();
         true
     }
 
@@ -194,26 +327,16 @@ impl DeviceHost {
     ///   [`Dispatch::packets`].
     pub async fn set_plugin_enabled_live(&mut self, name: &str, enabled: bool) -> Dispatch {
         let mut result = Dispatch::default();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled: enabled_set,
-            user_disabled,
-            failed,
-            failure_reasons,
-        } = self;
-
-        let Some(plugin) = plugins.iter_mut().find(|plugin| plugin.meta().name == name) else {
+        let Some(&idx) = self.name_index.get(name) else {
             result.errors.push(RuntimeError::PluginFailed {
                 plugin: "unknown",
                 source: PluginError::InvalidAction(format!("unknown plugin {name}")),
             });
             return result;
         };
-        let meta = plugin.meta();
-        if meta.status != PluginStatus::Implemented {
+        let meta = self.metas[idx];
+        let mask = bit(idx);
+        if (self.implemented_mask & mask) == 0 {
             result.errors.push(RuntimeError::PluginFailed {
                 plugin: meta.name,
                 source: PluginError::UnsupportedAction(meta.name),
@@ -222,12 +345,24 @@ impl DeviceHost {
         }
 
         if !enabled {
-            user_disabled.insert(meta.name);
-            let was_enabled = enabled_set.remove(meta.name);
-            failed.remove(meta.name);
-            failure_reasons.remove(meta.name);
+            let was_enabled = (self.enabled_mask & mask) != 0;
+            self.user_disabled_mask |= mask;
+            self.enabled_mask &= !mask;
+            self.failed_mask &= !mask;
+            self.failure_reasons[idx] = None;
+            self.sync_slot_template(idx);
+            self.bump_revision();
             if was_enabled {
-                match invoke(plugin.as_mut(), device, desktop, config, Call::Disconnect).await {
+                let outcome = invoke(
+                    self.plugins[idx].as_mut(),
+                    meta.name,
+                    &self.device,
+                    &self.desktop,
+                    &self.config,
+                    Call::Disconnect,
+                )
+                .await;
+                match outcome {
                     Ok(output) => result.absorb(output),
                     Err(error) => result.errors.push(error),
                 }
@@ -235,7 +370,7 @@ impl DeviceHost {
             return result;
         }
 
-        if !desktop_available(desktop, meta.desktop) {
+        if (self.desktop_supported_mask & mask) == 0 {
             result.errors.push(RuntimeError::PluginFailed {
                 plugin: meta.name,
                 source: PluginError::UnsupportedDesktop(meta.desktop.as_str()),
@@ -243,18 +378,29 @@ impl DeviceHost {
             return result;
         }
 
-        user_disabled.remove(meta.name);
-        let already_healthy = enabled_set.contains(meta.name) && !failed.contains(meta.name);
-        enabled_set.insert(meta.name);
-        failed.remove(meta.name);
-        failure_reasons.remove(meta.name);
+        let already_healthy = (self.enabled_mask & mask) != 0 && (self.failed_mask & mask) == 0;
+        self.user_disabled_mask &= !mask;
+        self.enabled_mask |= mask;
+        self.failed_mask &= !mask;
+        self.failure_reasons[idx] = None;
+        self.sync_slot_template(idx);
+        self.bump_revision();
+
         if !already_healthy {
-            match invoke(plugin.as_mut(), device, desktop, config, Call::Connect).await {
+            let outcome = invoke(
+                self.plugins[idx].as_mut(),
+                meta.name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Connect,
+            )
+            .await;
+            match outcome {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        failed.insert(meta.name);
-                        failure_reasons.insert(meta.name, error.to_string());
+                        self.record_fault(idx, error.to_string());
                     }
                     result.errors.push(error);
                 }
@@ -264,15 +410,21 @@ impl DeviceHost {
     }
 
     /// Whether a plugin is enabled.
+    #[inline]
     #[must_use]
     pub fn is_enabled(&self, name: &str) -> bool {
-        self.enabled.contains(name)
+        self.name_index
+            .get(name)
+            .is_some_and(|&idx| (self.enabled_mask & bit(idx)) != 0)
     }
 
     /// Whether a plugin has faulted during this session.
+    #[inline]
     #[must_use]
     pub fn is_healthy(&self, name: &str) -> bool {
-        !self.failed.contains(name)
+        self.name_index
+            .get(name)
+            .is_none_or(|&idx| (self.failed_mask & bit(idx)) == 0)
     }
 
     /// Borrow the host's configured desktop adapters.
@@ -288,14 +440,11 @@ impl DeviceHost {
     ///
     /// Fails only if a plugin metadata table contains a malformed packet type.
     pub fn active_capabilities(&self) -> Result<Capabilities, RuntimeError> {
+        let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
         let mut incoming = Vec::new();
         let mut outgoing = Vec::new();
-        for plugin in &self.plugins {
-            let meta = plugin.meta();
-            if meta.status != PluginStatus::Implemented
-                || !self.enabled.contains(meta.name)
-                || self.failed.contains(meta.name)
-            {
+        for (idx, &meta) in self.metas.iter().enumerate() {
+            if (active & bit(idx)) == 0 {
                 continue;
             }
             incoming.extend(meta.incoming.iter().copied());
@@ -308,22 +457,50 @@ impl DeviceHost {
     /// using this host's installed desktop adapters.
     #[must_use]
     pub fn telemetry(&self) -> DeviceTelemetry {
-        self.telemetry_for(&self.desktop)
+        if let Ok(guard) = self.cached_telemetry.lock() {
+            if let Some((rev, ref cached)) = *guard {
+                if rev == self.telemetry_revision {
+                    return cached.clone();
+                }
+            }
+        }
+        let snapshot = self.build_own_telemetry();
+        if let Ok(mut guard) = self.cached_telemetry.lock() {
+            *guard = Some((self.telemetry_revision, snapshot.clone()));
+        }
+        snapshot
+    }
+
+    fn build_own_telemetry(&self) -> DeviceTelemetry {
+        let mut snapshot = DeviceTelemetry::default();
+        let active = self.enabled_mask & !self.failed_mask;
+        for &idx in &self.telemetry_indices {
+            if (active & bit(idx)) != 0 {
+                self.plugins[idx].telemetry(&mut snapshot);
+            }
+        }
+        snapshot.plugins.clone_from(&self.slot_templates);
+        snapshot
     }
 
     /// Assemble a structured [`DeviceTelemetry`] and 31-plugin health snapshot
     /// evaluated against `desktop`.
     #[must_use]
     pub fn telemetry_for(&self, desktop: &Desktop) -> DeviceTelemetry {
+        if std::ptr::eq(desktop, &self.desktop) {
+            return self.telemetry();
+        }
         let mut snapshot = DeviceTelemetry::default();
-        let mut slots = Vec::with_capacity(self.plugins.len());
-        for plugin in &self.plugins {
-            let meta = plugin.meta();
-            let is_enabled = self.enabled.contains(meta.name);
-            let fault = self.failure_reasons.get(meta.name).map(String::as_str);
-            if is_enabled && !self.failed.contains(meta.name) {
-                plugin.telemetry(&mut snapshot);
+        let active = self.enabled_mask & !self.failed_mask;
+        for &idx in &self.telemetry_indices {
+            if (active & bit(idx)) != 0 {
+                self.plugins[idx].telemetry(&mut snapshot);
             }
+        }
+        let mut slots = Vec::with_capacity(self.plugins.len());
+        for (idx, &meta) in self.metas.iter().enumerate() {
+            let is_enabled = (self.enabled_mask & bit(idx)) != 0;
+            let fault = self.failure_reasons[idx].as_deref();
             slots.push(slot_status_from_meta(
                 meta,
                 desktop,
@@ -339,9 +516,16 @@ impl DeviceHost {
     /// currently enabled, healthy, and holds an active peer SFTP session.
     #[must_use]
     pub fn sftp_credentials(&self) -> Option<SftpCredentials> {
-        for plugin in &self.plugins {
-            let meta = plugin.meta();
-            if self.enabled.contains(meta.name) && !self.failed.contains(meta.name) {
+        if let Some(&idx) = self.name_index.get("sftp") {
+            let active = self.enabled_mask & !self.failed_mask;
+            if (active & bit(idx)) != 0 {
+                return self.plugins[idx].sftp_credentials();
+            }
+            return None;
+        }
+        let active = self.enabled_mask & !self.failed_mask;
+        for (idx, plugin) in self.plugins.iter().enumerate() {
+            if (active & bit(idx)) != 0 {
                 if let Some(creds) = plugin.sftp_credentials() {
                     return Some(creds);
                 }
@@ -353,72 +537,59 @@ impl DeviceHost {
     /// Call `on_connect` on every enabled plugin.
     pub async fn on_connect(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
-        let mut newly_failed = Vec::new();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled,
-            failed,
-            failure_reasons,
-            ..
-        } = self;
-        for plugin in plugins.iter_mut() {
-            let meta = plugin.meta();
-            if meta.status != PluginStatus::Implemented
-                || !enabled.contains(meta.name)
-                || failed.contains(meta.name)
-            {
+        let mut newly_failed: Vec<(usize, String)> = Vec::new();
+        let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        for idx in 0..self.plugins.len() {
+            if (active & bit(idx)) == 0 {
                 continue;
             }
-            match invoke(plugin.as_mut(), device, desktop, config, Call::Connect).await {
+            let name = self.metas[idx].name;
+            let outcome = invoke(
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Connect,
+            )
+            .await;
+            match outcome {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((meta.name, error.to_string()));
+                        newly_failed.push((idx, error.to_string()));
                     }
                     result.errors.push(error);
                 }
             }
         }
-        for (name, reason) in newly_failed {
-            failed.insert(name);
-            failure_reasons.insert(name, reason);
+        for (idx, reason) in newly_failed {
+            self.record_fault(idx, reason);
         }
+        self.bump_revision();
         result
     }
 
     /// Dispatch one packet to every matching plugin.
     pub async fn dispatch(&mut self, packet: &Packet) -> Dispatch {
         let mut result = Dispatch::default();
-        let mut newly_failed = Vec::new();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled,
-            failed,
-            failure_reasons,
-            ..
-        } = self;
-        for plugin in plugins.iter_mut() {
-            let meta = plugin.meta();
-            if meta.status != PluginStatus::Implemented
-                || !enabled.contains(meta.name)
-                || failed.contains(meta.name)
-            {
-                continue;
+        let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let Some(targets) = self.incoming_index.get(packet.ptype.as_str()) else {
+            return result;
+        };
+
+        // Fast path for the common single-target case (no index Vec clone needed).
+        if let &[idx] = targets.as_slice() {
+            if (active & bit(idx)) == 0 {
+                return result;
             }
-            if !meta.incoming.contains(&packet.ptype.as_str()) {
-                continue;
-            }
+            let name = self.metas[idx].name;
             match invoke(
-                plugin.as_mut(),
-                device,
-                desktop,
-                config,
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
                 Call::Packet(packet),
             )
             .await
@@ -426,57 +597,93 @@ impl DeviceHost {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((meta.name, error.to_string()));
+                        self.record_fault(idx, error.to_string());
+                    }
+                    result.errors.push(error);
+                }
+            }
+            self.bump_revision();
+            return result;
+        }
+
+        let indices: Vec<usize> = targets
+            .iter()
+            .copied()
+            .filter(|&idx| (active & bit(idx)) != 0)
+            .collect();
+        if indices.is_empty() {
+            return result;
+        }
+        let mut newly_failed: Vec<(usize, String)> = Vec::new();
+        for idx in indices {
+            let name = self.metas[idx].name;
+            match invoke(
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Packet(packet),
+            )
+            .await
+            {
+                Ok(output) => result.absorb(output),
+                Err(error) => {
+                    if is_fatal_plugin_error(&error) {
+                        newly_failed.push((idx, error.to_string()));
                     }
                     result.errors.push(error);
                 }
             }
         }
-        for (name, reason) in newly_failed {
-            failed.insert(name);
-            failure_reasons.insert(name, reason);
+        for (idx, reason) in newly_failed {
+            self.record_fault(idx, reason);
         }
+        self.bump_revision();
         result
     }
 
-    /// Give every enabled plugin a chance to originate packets.
+    /// Give every enabled plugin with active tick work a chance to originate
+    /// packets.
     ///
     /// Called once per session tick. A failing plugin is marked failed exactly
     /// as a failed packet call would be, so a broken timer path cannot spin.
     pub async fn on_tick(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
-        let mut newly_failed = Vec::new();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled,
-            failed,
-            failure_reasons,
-            ..
-        } = self;
-        for plugin in plugins.iter_mut() {
-            let meta = plugin.meta();
-            if meta.status != PluginStatus::Implemented
-                || !enabled.contains(meta.name)
-                || failed.contains(meta.name)
-            {
+        let mut newly_failed: Vec<(usize, String)> = Vec::new();
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
                 continue;
             }
-            match invoke(plugin.as_mut(), device, desktop, config, Call::Tick).await {
+            let name = self.metas[idx].name;
+            match invoke(
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Tick,
+            )
+            .await
+            {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((meta.name, error.to_string()));
+                        newly_failed.push((idx, error.to_string()));
                     }
                     result.errors.push(error);
                 }
             }
         }
-        for (name, reason) in newly_failed {
-            failed.insert(name);
-            failure_reasons.insert(name, reason);
+        let had_fault = !newly_failed.is_empty();
+        for (idx, reason) in newly_failed {
+            self.record_fault(idx, reason);
+        }
+        if had_fault || result.has_effects() {
+            self.bump_revision();
         }
         result
     }
@@ -486,24 +693,29 @@ impl DeviceHost {
     /// players it paused.
     pub async fn on_disconnect(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled,
-            ..
-        } = self;
-        for plugin in plugins.iter_mut() {
-            let meta = plugin.meta();
-            if meta.status != PluginStatus::Implemented || !enabled.contains(meta.name) {
+        let mut active = self.implemented_mask & self.enabled_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() {
                 continue;
             }
-            match invoke(plugin.as_mut(), device, desktop, config, Call::Disconnect).await {
+            let name = self.metas[idx].name;
+            match invoke(
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Disconnect,
+            )
+            .await
+            {
                 Ok(output) => result.absorb(output),
                 Err(error) => result.errors.push(error),
             }
         }
+        self.bump_revision();
         result
     }
 
@@ -519,39 +731,29 @@ impl DeviceHost {
     /// Execute an outbound action on a named plugin.
     pub async fn act_on(&mut self, plugin_name: &str, action: &PluginAction) -> Dispatch {
         let mut result = Dispatch::default();
-        let Self {
-            device,
-            desktop,
-            config,
-            plugins,
-            enabled,
-            user_disabled,
-            failed,
-            failure_reasons,
-        } = self;
-        let Some(plugin) = plugins
-            .iter_mut()
-            .find(|plugin| plugin.meta().name == plugin_name)
-        else {
+        let Some(&idx) = self.name_index.get(plugin_name) else {
             result.errors.push(RuntimeError::PluginFailed {
                 plugin: "unknown",
                 source: PluginError::InvalidAction(format!("unknown plugin {plugin_name}")),
             });
             return result;
         };
-        let meta = plugin.meta();
+        let meta = self.metas[idx];
+        let mask = bit(idx);
         // Outbound actions require an implemented, non-faulted plugin that the
         // user has not explicitly disabled. Purely outbound sender actions on
         // asymmetric plugins (such as sending presenter pointer packets from a
         // host without a local presentation overlay) are permitted unless the
         // plugin was explicitly disabled.
-        let allowed_outbound_sender = !enabled.contains(meta.name)
-            && !user_disabled.contains(meta.name)
-            && meta.desktop == crate::plugin::DesktopRequirement::Presenter;
-        if meta.status != PluginStatus::Implemented
-            || failed.contains(meta.name)
-            || user_disabled.contains(meta.name)
-            || (!enabled.contains(meta.name) && !allowed_outbound_sender)
+        let is_enabled = (self.enabled_mask & mask) != 0;
+        let is_user_disabled = (self.user_disabled_mask & mask) != 0;
+        let is_failed = (self.failed_mask & mask) != 0;
+        let allowed_outbound_sender =
+            !is_enabled && !is_user_disabled && meta.desktop == DesktopRequirement::Presenter;
+        if (self.implemented_mask & mask) == 0
+            || is_failed
+            || is_user_disabled
+            || (!is_enabled && !allowed_outbound_sender)
         {
             result.errors.push(RuntimeError::PluginFailed {
                 plugin: meta.name,
@@ -560,10 +762,11 @@ impl DeviceHost {
             return result;
         }
         match invoke(
-            plugin.as_mut(),
-            device,
-            desktop,
-            config,
+            self.plugins[idx].as_mut(),
+            meta.name,
+            &self.device,
+            &self.desktop,
+            &self.config,
             Call::Action(action),
         )
         .await
@@ -571,12 +774,12 @@ impl DeviceHost {
             Ok(output) => result.absorb(output),
             Err(error) => {
                 if is_fatal_plugin_error(&error) {
-                    failed.insert(meta.name);
-                    failure_reasons.insert(meta.name, error.to_string());
+                    self.record_fault(idx, error.to_string());
                 }
                 result.errors.push(error);
             }
         }
+        self.bump_revision();
         result
     }
 }
@@ -1151,5 +1354,160 @@ mod tests {
         let debug_str = format!("{creds:?}");
         assert!(!debug_str.contains("TOP_SECRET_PASSWORD"));
         assert!(debug_str.contains("<redacted>"));
+    }
+
+    struct TelemetryAndTickProbe {
+        meta: &'static PluginMeta,
+        has_tick: bool,
+        has_telem: bool,
+        emit_on_next_tick: bool,
+        tick_calls: Arc<Mutex<u32>>,
+        telem_calls: Arc<Mutex<u32>>,
+        charge: i32,
+    }
+
+    #[async_trait]
+    impl Plugin for TelemetryAndTickProbe {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        fn has_tick_work(&self) -> bool {
+            self.has_tick
+        }
+
+        fn has_telemetry(&self) -> bool {
+            self.has_telem
+        }
+
+        async fn on_packet(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+            _packet: &Packet,
+        ) -> Result<PluginOutput, PluginError> {
+            self.charge += 1;
+            Ok(PluginOutput::new())
+        }
+
+        async fn on_tick(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+        ) -> Result<PluginOutput, PluginError> {
+            *self.tick_calls.lock().unwrap() += 1;
+            if self.emit_on_next_tick {
+                self.charge += 10;
+                Ok(PluginOutput::new().with_packet(ping()))
+            } else {
+                self.emit_on_next_tick = true;
+                Ok(PluginOutput::new())
+            }
+        }
+
+        fn telemetry(&self, out: &mut DeviceTelemetry) {
+            *self.telem_calls.lock().unwrap() += 1;
+            out.battery = Some(crate::telemetry::BatteryTelemetry {
+                charge: Some(self.charge),
+                charging: true,
+                threshold_event: 0,
+            });
+        }
+    }
+
+    struct ProbeFactory {
+        meta: &'static PluginMeta,
+        has_tick: bool,
+        has_telem: bool,
+        tick_calls: Arc<Mutex<u32>>,
+        telem_calls: Arc<Mutex<u32>>,
+    }
+
+    impl PluginFactory for ProbeFactory {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        fn create(&self) -> Box<dyn Plugin> {
+            Box::new(TelemetryAndTickProbe {
+                meta: self.meta,
+                has_tick: self.has_tick,
+                has_telem: self.has_telem,
+                emit_on_next_tick: false,
+                tick_calls: Arc::clone(&self.tick_calls),
+                telem_calls: Arc::clone(&self.telem_calls),
+                charge: 50,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_revision_caches_until_state_mutates_and_skips_inert_plugins() {
+        let active_ticks = Arc::new(Mutex::new(0));
+        let active_telem = Arc::new(Mutex::new(0));
+        let inert_ticks = Arc::new(Mutex::new(0));
+        let inert_telem = Arc::new(Mutex::new(0));
+
+        let mut host = host(vec![
+            Box::new(ProbeFactory {
+                meta: meta("battery", PluginStatus::Implemented, &[types::PING]),
+                has_tick: true,
+                has_telem: true,
+                tick_calls: Arc::clone(&active_ticks),
+                telem_calls: Arc::clone(&active_telem),
+            }),
+            Box::new(ProbeFactory {
+                meta: meta("inert", PluginStatus::Implemented, &[]),
+                has_tick: false,
+                has_telem: false,
+                tick_calls: Arc::clone(&inert_ticks),
+                telem_calls: Arc::clone(&inert_telem),
+            }),
+        ]);
+
+        let rev0 = host.telemetry_revision();
+        let snap1 = host.telemetry();
+        let snap2 = host.telemetry();
+        assert_eq!(snap1, snap2);
+        assert_eq!(
+            snap1.battery.as_ref().and_then(|b| b.charge),
+            Some(50),
+            "active telemetry plugin populates snapshot"
+        );
+        assert_eq!(
+            *active_telem.lock().unwrap(),
+            1,
+            "second telemetry() call hits cached snapshot"
+        );
+        assert_eq!(
+            *inert_telem.lock().unwrap(),
+            0,
+            "has_telemetry() == false is excluded from telemetry_indices"
+        );
+
+        // Idle tick with no effects keeps telemetry_revision stable and skips inert plugins.
+        host.on_tick().await;
+        assert_eq!(host.telemetry_revision(), rev0);
+        assert_eq!(*active_ticks.lock().unwrap(), 1);
+        assert_eq!(
+            *inert_ticks.lock().unwrap(),
+            0,
+            "has_tick_work() == false is skipped during on_tick"
+        );
+        let _ = host.telemetry();
+        assert_eq!(*active_telem.lock().unwrap(), 1);
+
+        // Tick that emits an effect bumps telemetry_revision and invalidates cache.
+        host.on_tick().await;
+        assert!(host.telemetry_revision() > rev0);
+        assert_eq!(*active_ticks.lock().unwrap(), 2);
+
+        let snap3 = host.telemetry();
+        assert_eq!(snap3.battery.as_ref().and_then(|b| b.charge), Some(60));
+        assert_eq!(*active_telem.lock().unwrap(), 2);
+
+        let rev1 = host.telemetry_revision();
+        host.dispatch(&ping()).await;
+        assert!(host.telemetry_revision() > rev1);
+        let snap4 = host.telemetry();
+        assert_eq!(snap4.battery.as_ref().and_then(|b| b.charge), Some(61));
     }
 }

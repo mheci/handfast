@@ -331,14 +331,15 @@ impl WindowsInput {
         Self { injector }
     }
 
-    async fn dispatch(&self, inputs: Vec<INPUT>) -> Result<()> {
+    fn send_inline(&self, inputs: &[INPUT]) -> Result<()> {
         if inputs.is_empty() {
             return Ok(());
         }
-        let injector = Arc::clone(&self.injector);
-        tokio::task::spawn_blocking(move || injector.send(&inputs))
-            .await
-            .map_err(|error| DesktopError::Backend(format!("input task join: {error}")))?
+        // `SendInput` is a non-blocking Win32 input-queue append (~2 us);
+        // invoking inline avoids per-delta `spawn_blocking` thread wakeups at
+        // 60-120 Hz touchpad motion.
+        self.injector
+            .send(inputs)
             .map_err(|error| DesktopError::Backend(format!("SendInput: {error}")))
     }
 }
@@ -349,16 +350,86 @@ impl Default for WindowsInput {
     }
 }
 
+/// Encode a [`PointerEvent`] directly into a stack buffer of up to 4 `INPUT`
+/// structs (zero heap allocation on the 120 Hz mouse-move hot path).
+fn encode_pointer_stack(event: PointerEvent) -> ([INPUT; 4], usize) {
+    let dummy = mouse_input(0, 0, 0, 0);
+    let mut buf = [dummy; 4];
+    let mut len = 0usize;
+    match event.action {
+        PointerAction::Move => {
+            let dx = event.dx.round().clamp(-32768.0, 32767.0) as i32;
+            let dy = event.dy.round().clamp(-32768.0, 32767.0) as i32;
+            if dx != 0 || dy != 0 {
+                buf[0] = mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
+                len = 1;
+            }
+        }
+        PointerAction::Scroll => {
+            if event.dy != 0.0 {
+                let notches = event.dy.round().clamp(-100.0, 100.0) as i32;
+                let notches = if notches == 0 {
+                    if event.dy < 0.0 {
+                        -1
+                    } else {
+                        1
+                    }
+                } else {
+                    notches
+                };
+                let delta = notches.saturating_mul(WHEEL_DELTA) as u32;
+                buf[len] = mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL);
+                len += 1;
+            }
+            if event.dx != 0.0 {
+                let notches = event.dx.round().clamp(-100.0, 100.0) as i32;
+                let notches = if notches == 0 {
+                    if event.dx < 0.0 {
+                        -1
+                    } else {
+                        1
+                    }
+                } else {
+                    notches
+                };
+                let delta = notches.saturating_mul(WHEEL_DELTA) as u32;
+                buf[len] = mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL);
+                len += 1;
+            }
+        }
+        PointerAction::Click { button, count } => {
+            let (down, up) = button_flags(button);
+            let repeats = usize::from(count.clamp(1, 2));
+            for _ in 0..repeats {
+                buf[len] = mouse_input(0, 0, 0, down);
+                buf[len + 1] = mouse_input(0, 0, 0, up);
+                len += 2;
+            }
+        }
+        PointerAction::Press(button) => {
+            let (down, _) = button_flags(button);
+            buf[0] = mouse_input(0, 0, 0, down);
+            len = 1;
+        }
+        PointerAction::Release(button) => {
+            let (_, up) = button_flags(button);
+            buf[0] = mouse_input(0, 0, 0, up);
+            len = 1;
+        }
+    }
+    (buf, len)
+}
+
 #[async_trait]
 impl Input for WindowsInput {
     async fn pointer(&self, event: PointerEvent) -> Result<()> {
-        let inputs = build_pointer_inputs(event);
-        self.dispatch(inputs).await
+        let (buf, len) = encode_pointer_stack(event);
+        self.send_inline(&buf[..len])
     }
 
     async fn key(&self, event: KeyEvent) -> Result<()> {
         let inputs = build_key_inputs(&event)?;
-        self.dispatch(inputs).await
+        self.send_inline(&inputs)
     }
 
     async fn pointer_absolute(&self, x: f64, y: f64, pressed: bool) -> Result<()> {
@@ -367,8 +438,16 @@ impl Input for WindowsInput {
                 "non-finite absolute pointer coordinates".to_string(),
             ));
         }
-        let inputs = build_absolute_pointer_inputs(x, y, pressed);
-        self.dispatch(inputs).await
+        let nx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let ny = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let mut flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        flags |= if pressed {
+            MOUSEEVENTF_LEFTDOWN
+        } else {
+            MOUSEEVENTF_LEFTUP
+        };
+        let input = [mouse_input(nx, ny, 0, flags)];
+        self.send_inline(&input)
     }
 }
 

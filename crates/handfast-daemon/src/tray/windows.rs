@@ -44,6 +44,7 @@ static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(super) struct WindowsTray {
     hwnd: Arc<AtomicUsize>,
     pending_snapshot: Arc<Mutex<Option<TraySnapshot>>>,
+    last_sent: Mutex<TraySnapshot>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -91,6 +92,8 @@ struct WindowState {
     on_wake: Arc<dyn Fn() + Send + Sync>,
     taskbar_created_msg: u32,
     icon_added: bool,
+    last_icon_state: TrayIconState,
+    last_tooltip: String,
 }
 
 impl WindowState {
@@ -99,7 +102,7 @@ impl WindowState {
         (self.on_wake)();
     }
 
-    fn build_nid(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+    fn build_nid(&self, hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -109,29 +112,41 @@ impl WindowState {
             hIcon: self.icons.for_state(self.snapshot.icon_state),
             ..NOTIFYICONDATAW::default()
         };
-        let tip = format_tooltip(&self.snapshot);
-        write_utf16_fixed(&tip, &mut nid.szTip);
+        write_utf16_fixed(tip, &mut nid.szTip);
         nid
     }
 
     #[allow(unsafe_code)]
     fn add_icon(&mut self, hwnd: HWND) {
-        let nid = self.build_nid(hwnd);
+        let tip = format_tooltip(&self.snapshot);
+        let nid = self.build_nid(hwnd, &tip);
         // SAFETY: `nid` has `cbSize` set and references a live `HWND` and valid
         // `HICON` owned by `self.icons`.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
             self.icon_added = true;
+            self.last_icon_state = self.snapshot.icon_state;
+            self.last_tooltip = tip;
         }
     }
 
     #[allow(unsafe_code)]
-    fn modify_icon(&mut self, hwnd: HWND) {
-        let nid = self.build_nid(hwnd);
+    fn modify_icon_if_visual_changed(&mut self, hwnd: HWND) {
+        let tip = format_tooltip(&self.snapshot);
+        if self.icon_added
+            && self.snapshot.icon_state == self.last_icon_state
+            && tip == self.last_tooltip
+        {
+            return;
+        }
+        let nid = self.build_nid(hwnd, &tip);
         if self.icon_added {
             // SAFETY: `nid` is initialized with valid `HWND` and `HICON`.
             if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
                 // Explorer may have restarted; attempt to re-add.
                 self.add_icon(hwnd);
+            } else {
+                self.last_icon_state = self.snapshot.icon_state;
+                self.last_tooltip = tip;
             }
         } else {
             self.add_icon(hwnd);
@@ -202,6 +217,7 @@ impl WindowsTray {
         let icons = TrayIcons::build()?;
         let hwnd_slot = Arc::new(AtomicUsize::new(0));
         let pending_snapshot = Arc::new(Mutex::new(None));
+        let last_sent = Mutex::new(initial.clone());
 
         let (ready_tx, ready_rx) = mpsc::channel::<io::Result<usize>>();
         let thread_hwnd = Arc::clone(&hwnd_slot);
@@ -225,6 +241,7 @@ impl WindowsTray {
             Ok(Ok(_raw_hwnd)) => Ok(Self {
                 hwnd: hwnd_slot,
                 pending_snapshot,
+                last_sent,
                 thread: Some(handle),
             }),
             Ok(Err(err)) => {
@@ -240,6 +257,12 @@ impl WindowsTray {
 
     #[allow(unsafe_code)]
     pub(super) fn update(&self, snapshot: TraySnapshot) {
+        if let Ok(mut last) = self.last_sent.lock() {
+            if *last == snapshot {
+                return;
+            }
+            *last = snapshot.clone();
+        }
         if let Ok(mut guard) = self.pending_snapshot.lock() {
             *guard = Some(snapshot);
         }
@@ -309,6 +332,7 @@ fn run_tray_thread(
         return;
     }
 
+    let initial_icon_state = initial.icon_state;
     let mut state = Box::new(WindowState {
         snapshot: initial,
         pending_snapshot,
@@ -317,6 +341,8 @@ fn run_tray_thread(
         on_wake,
         taskbar_created_msg,
         icon_added: false,
+        last_icon_state: initial_icon_state,
+        last_tooltip: String::new(),
     });
     let state_ptr: *mut WindowState = &mut *state;
 
@@ -428,7 +454,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 .and_then(|mut guard| guard.take());
             if let Some(snapshot) = latest {
                 state.snapshot = snapshot;
-                state.modify_icon(hwnd);
+                state.modify_icon_if_visual_changed(hwnd);
             }
             0
         }

@@ -20,7 +20,7 @@ use handfast_proto::DeviceId;
 use handfast_runtime::{DeviceTelemetry, PluginAction, PluginSlotStatus, SftpCredentials};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -45,6 +45,9 @@ pub const SHARE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum idle [`ControlClient`] instances retained per `data_dir` in [`ControlPool`].
 const MAX_POOLED_CLIENTS_PER_DIR: usize = 4;
+
+/// Idle keep-alive timeout on an established local control connection.
+const CONTROL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 
 /// The message the server writes when the daemon has stopped.
 const DAEMON_SHUT_DOWN: &str = "daemon shut down";
@@ -100,6 +103,13 @@ pub enum ControlRequest {
     /// Read one enriched GUI snapshot (status, live telemetry, 31-plugin roster,
     /// overrides, and editable host configuration).
     GuiSnapshot,
+    /// Read one enriched GUI snapshot only when the daemon's monotonic state
+    /// revision differs from `since_revision` (returns a tiny unchanged marker
+    /// when idle, skipping `redb`, telemetry cloning, and 30 KB JSON).
+    GuiSnapshotIfChanged {
+        /// Last revision observed by the caller (`0` forces a full snapshot).
+        since_revision: u64,
+    },
     /// Set or clear a global default plugin enable/disable override (`None` clears).
     SetGlobalPluginEnabled {
         /// Roster plugin name.
@@ -161,6 +171,21 @@ pub enum ControlResponse {
     GuiSnapshot {
         /// Boxed so the enum stays compact.
         snapshot: Box<GuiSnapshot>,
+    },
+    /// Enriched GUI snapshot paired with the daemon's monotonic state revision.
+    GuiSnapshotRevision {
+        /// Current daemon state revision.
+        revision: u64,
+        /// Boxed so the enum stays compact.
+        snapshot: Box<GuiSnapshot>,
+    },
+    /// Compact reply to [`ControlRequest::GuiSnapshotIfChanged`] when no daemon
+    /// state has mutated since `since_revision`.
+    GuiSnapshotUnchanged {
+        /// Current daemon state revision (equals `since_revision`).
+        revision: u64,
+        /// Whole seconds since the daemon started.
+        uptime_secs: u64,
     },
     /// Global or per-device plugin override was persisted and hot-applied.
     PluginUpdated,
@@ -403,6 +428,15 @@ pub enum DaemonCommand {
         /// Reply sender.
         reply: oneshot::Sender<ControlResponse>,
     },
+    /// Reply with [`ControlResponse::GuiSnapshotUnchanged`] when the daemon's
+    /// state revision equals `since_revision`, or [`ControlResponse::GuiSnapshotRevision`]
+    /// with a fresh snapshot otherwise.
+    GuiSnapshotIfChanged {
+        /// Last revision observed by the caller (`0` forces a full snapshot).
+        since_revision: u64,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
     /// Persist and hot-apply a global default plugin override.
     SetGlobalPluginEnabled {
         /// Roster plugin name.
@@ -484,6 +518,21 @@ pub struct GuiSnapshotResult {
     pub legacy_fallback: bool,
 }
 
+/// Result of [`ControlClient::gui_snapshot_if_changed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSnapshotPollResult {
+    /// Monotonic daemon state revision (`0` for legacy daemons without revision support).
+    pub revision: u64,
+    /// Whole seconds since the daemon started.
+    pub uptime_secs: u64,
+    /// `true` when `snapshot` carries a freshly decoded [`GuiSnapshot`].
+    pub changed: bool,
+    /// Present when `changed == true`, `None` on fast unchanged polls.
+    pub snapshot: Option<GuiSnapshot>,
+    /// `true` when the daemon rejected `GuiSnapshot` and `Status` fallback was used.
+    pub legacy_fallback: bool,
+}
+
 /// Synthesize a backward-compatible [`GuiSnapshot`] from a bare [`DaemonStatus`].
 #[must_use]
 pub fn synthesize_legacy_snapshot(status: DaemonStatus, data_dir: &Path) -> GuiSnapshot {
@@ -507,12 +556,36 @@ pub fn synthesize_legacy_snapshot(status: DaemonStatus, data_dir: &Path) -> GuiS
     }
 }
 
+#[cfg(windows)]
+type ControlStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type ControlStream = UnixStream;
+#[cfg(not(any(unix, windows)))]
+type ControlStream = ();
+
+#[cfg(windows)]
+struct CachedEndpoint {
+    pipe_name: OnceLock<String>,
+}
+
+#[cfg(unix)]
+struct CachedEndpoint {
+    socket_path: PathBuf,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct CachedEndpoint;
+
 /// Synchronous local control-channel client backed by a dedicated current-thread
-/// Tokio runtime.
+/// Tokio runtime and a persistent keep-alive control stream.
 ///
 /// Call from outside an active Tokio runtime (or from a blocking thread).
 pub struct ControlClient {
     data_dir: PathBuf,
+    endpoint: CachedEndpoint,
+    // Declared BEFORE `runtime` so any live keep-alive stream drops while its
+    // owning Tokio reactor is still alive.
+    stream: Mutex<Option<ControlStream>>,
     runtime: tokio::runtime::Runtime,
     request_timeout: Duration,
 }
@@ -527,8 +600,20 @@ impl ControlClient {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        #[cfg(windows)]
+        let endpoint = CachedEndpoint {
+            pipe_name: OnceLock::new(),
+        };
+        #[cfg(unix)]
+        let endpoint = CachedEndpoint {
+            socket_path: control_path(&data_dir),
+        };
+        #[cfg(not(any(unix, windows)))]
+        let endpoint = CachedEndpoint;
         Ok(Self {
             data_dir,
+            endpoint,
+            stream: Mutex::new(None),
             runtime,
             request_timeout: CONTROL_RPC_TIMEOUT,
         })
@@ -538,6 +623,41 @@ impl ControlClient {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    async fn connect_endpoint(&self) -> Result<ControlStream, ControlError> {
+        #[cfg(windows)]
+        {
+            let name = match self.endpoint.pipe_name.get() {
+                Some(name) => name.as_str(),
+                None => {
+                    let resolved = windows::resolve_pipe_name(&self.data_dir)?;
+                    self.endpoint.pipe_name.get_or_init(|| resolved).as_str()
+                }
+            };
+            windows::connect_named(name).await
+        }
+        #[cfg(unix)]
+        {
+            match UnixStream::connect(&self.endpoint.socket_path).await {
+                Ok(stream) => Ok(stream),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    Err(ControlError::NotRunning)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(ControlError::Endpoint(
+                "the local control channel is not supported on this platform".to_string(),
+            ))
+        }
     }
 
     fn request(&self, request: &ControlRequest) -> Result<ControlResponse, ControlError> {
@@ -550,12 +670,50 @@ impl ControlClient {
         timeout: Duration,
         label: &'static str,
     ) -> Result<ControlResponse, ControlError> {
-        self.runtime.block_on(async {
-            match tokio::time::timeout(timeout, send_request(&self.data_dir, request)).await {
-                Ok(result) => result,
-                Err(_) => Err(ControlError::Timeout(label)),
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (request, timeout, label);
+            Err(ControlError::Endpoint(
+                "the local control channel is not supported on this platform".to_string(),
+            ))
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let keep_alive = !matches!(request, ControlRequest::Shutdown);
+            let mut slot = self
+                .stream
+                .lock()
+                .map_err(|_| ControlError::Io(io::Error::other("control stream lock poisoned")))?;
+            let cached = slot.take();
+            let result = self.runtime.block_on(async {
+                tokio::time::timeout(timeout, async {
+                    if let Some(mut existing) = cached {
+                        match send_on(&mut existing, request).await {
+                            Ok(response) => return Ok((Some(existing), response)),
+                            Err(ControlError::Io(_)) => {
+                                // Server closed idle keep-alive connection or restarted;
+                                // reconnect once transparently below.
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let mut fresh = self.connect_endpoint().await?;
+                    let response = send_on(&mut fresh, request).await?;
+                    Ok((Some(fresh), response))
+                })
+                .await
+                .map_err(|_| ControlError::Timeout(label))?
+            });
+            match result {
+                Ok((stream, response)) => {
+                    if keep_alive {
+                        *slot = stream;
+                    }
+                    Ok(response)
+                }
+                Err(error) => Err(error),
             }
-        })
+        }
     }
 
     /// Read one daemon status snapshot.
@@ -622,6 +780,91 @@ impl ControlClient {
                     legacy_fallback: true,
                 })
             }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Conditionally poll the daemon's enriched [`GuiSnapshot`] when its
+    /// monotonic state revision differs from `since_revision`.
+    ///
+    /// Falls back transparently to [`Self::gui_snapshot_with_fallback`] when
+    /// connected to an older daemon that does not understand
+    /// [`ControlRequest::GuiSnapshotIfChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the control channel encounters an I/O or
+    /// framing error.
+    pub fn gui_snapshot_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Result<GuiSnapshotPollResult, ControlError> {
+        let req = ControlRequest::GuiSnapshotIfChanged {
+            since_revision: since_revision.unwrap_or(0),
+        };
+        match self.request(&req) {
+            Ok(ControlResponse::GuiSnapshotUnchanged {
+                revision,
+                uptime_secs,
+            }) => Ok(GuiSnapshotPollResult {
+                revision,
+                uptime_secs,
+                changed: false,
+                snapshot: None,
+                legacy_fallback: false,
+            }),
+            Ok(ControlResponse::GuiSnapshotRevision { revision, snapshot }) => {
+                let uptime_secs = snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(*snapshot),
+                    legacy_fallback: false,
+                })
+            }
+            Ok(ControlResponse::GuiSnapshot { snapshot }) => {
+                let uptime_secs = snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(*snapshot),
+                    legacy_fallback: false,
+                })
+            }
+            Ok(ControlResponse::Err { .. }) | Err(ControlError::Remote(_)) => {
+                let fallback = self.gui_snapshot_with_fallback()?;
+                let uptime_secs = fallback.snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(fallback.snapshot),
+                    legacy_fallback: fallback.legacy_fallback,
+                })
+            }
+            Err(ControlError::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                // Older daemons close the connection without replying when they
+                // fail to deserialize an unknown `ControlRequest` variant.
+                let fallback = self.gui_snapshot_with_fallback()?;
+                let uptime_secs = fallback.snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(fallback.snapshot),
+                    legacy_fallback: fallback.legacy_fallback,
+                })
+            }
+            Ok(_) => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
             Err(error) => Err(error),
         }
     }
@@ -1041,6 +1284,7 @@ where
         | ControlRequest::PairRequest { .. }
         | ControlRequest::Unpair { .. }
         | ControlRequest::GuiSnapshot
+        | ControlRequest::GuiSnapshotIfChanged { .. }
         | ControlRequest::SetGlobalPluginEnabled { .. }
         | ControlRequest::SetDevicePluginEnabled { .. }
         | ControlRequest::SaveConfig { .. }
@@ -1050,28 +1294,57 @@ where
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// Serve one connection: read one request, forward it, write one response.
-async fn serve<S>(mut stream: S, commands: mpsc::Sender<DaemonCommand>)
-where
+/// Serve one connection in a keep-alive loop until the client disconnects,
+/// sends malformed JSON, exceeds idle timeout, or the server shuts down.
+///
+/// Fully backward-compatible with one-shot clients that close the stream after
+/// a single request/response pair.
+async fn serve<S>(
+    mut stream: S,
+    commands: mpsc::Sender<DaemonCommand>,
+    mut stop: watch::Receiver<bool>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let body = match read_frame(&mut stream, Some(CONTROL_IO_TIMEOUT)).await {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::debug!(%error, "control request closed without a response");
+    let mut handled_any = false;
+    loop {
+        if *stop.borrow() {
             return;
         }
-    };
-    let request = match serde_json::from_slice::<ControlRequest>(&body) {
-        Ok(request) => request,
-        Err(error) => {
-            tracing::debug!(%error, "control request is not valid json");
+        let read_limit = if handled_any {
+            CONTROL_KEEPALIVE_IDLE
+        } else {
+            CONTROL_IO_TIMEOUT
+        };
+        let body = tokio::select! {
+            _ = stop.changed() => return,
+            res = read_frame(&mut stream, Some(read_limit)) => match res {
+                Ok(body) => body,
+                Err(error) => {
+                    if !handled_any {
+                        tracing::debug!(%error, "control request closed without a response");
+                    }
+                    return;
+                }
+            }
+        };
+        let request = match serde_json::from_slice::<ControlRequest>(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::debug!(%error, "control request is not valid json");
+                return;
+            }
+        };
+        let is_shutdown = matches!(request, ControlRequest::Shutdown);
+        let response = dispatch(request, commands.clone()).await;
+        if let Err(error) = write_frame(&mut stream, &response).await {
+            tracing::debug!(%error, "failed to write the control response");
             return;
         }
-    };
-    let response = dispatch(request, commands).await;
-    if let Err(error) = write_frame(&mut stream, &response).await {
-        tracing::debug!(%error, "failed to write the control response");
+        handled_any = true;
+        if is_shutdown {
+            return;
+        }
     }
 }
 
@@ -1127,6 +1400,12 @@ async fn dispatch(
             reply,
         },
         ControlRequest::GuiSnapshot => DaemonCommand::GuiSnapshot { reply },
+        ControlRequest::GuiSnapshotIfChanged { since_revision } => {
+            DaemonCommand::GuiSnapshotIfChanged {
+                since_revision,
+                reply,
+            }
+        }
         ControlRequest::SetGlobalPluginEnabled { plugin, enabled } => {
             DaemonCommand::SetGlobalPluginEnabled {
                 plugin,
@@ -1183,27 +1462,26 @@ where
     }
 }
 
-/// Write one framed body. The whole frame write shares one deadline.
+/// Write one framed body in a single coalesced write syscall. The whole frame
+/// write shares one deadline.
 async fn write_frame<S, T>(stream: &mut S, value: &T) -> Result<(), ControlError>
 where
     S: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let body = serde_json::to_vec(value)?;
-    if body.is_empty() || body.len() > MAX_FRAME {
+    let mut frame = Vec::with_capacity(4 + 256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let body_len = frame.len() - 4;
+    if body_len == 0 || body_len > MAX_FRAME {
         return Err(ControlError::Frame(format!(
-            "body length {} is outside 1-{MAX_FRAME}",
-            body.len()
+            "body length {body_len} is outside 1-{MAX_FRAME}"
         )));
     }
-    let header = (body.len() as u32).to_be_bytes();
-    tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
-        stream.write_all(&header).await?;
-        stream.write_all(&body).await?;
-        Ok::<(), io::Error>(())
-    })
-    .await
-    .map_err(|_| ControlError::Timeout("write"))??;
+    frame[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.write_all(&frame))
+        .await
+        .map_err(|_| ControlError::Timeout("write"))??;
     Ok(())
 }
 
@@ -1375,6 +1653,7 @@ async fn run_unix(
     commands: mpsc::Sender<DaemonCommand>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
+    let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -1382,11 +1661,12 @@ async fn run_unix(
                 match accepted {
                     Ok((stream, _)) => {
                         let commands = commands.clone();
+                        let stop = conn_stop_rx.clone();
                         tokio::spawn(async move {
                             if !authorize_stream(&stream, owner) {
                                 return;
                             }
-                            serve(stream, commands).await;
+                            serve(stream, commands, stop).await;
                         });
                     }
                     Err(error) => tracing::warn!(%error, "control accept failed"),
@@ -1394,6 +1674,7 @@ async fn run_unix(
             }
         }
     }
+    let _ = conn_stop_tx.send(true);
     drop(listener);
     if identity.matches(&path) {
         if let Err(error) = std::fs::remove_file(&path) {

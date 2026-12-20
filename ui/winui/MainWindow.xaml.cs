@@ -46,6 +46,7 @@ public sealed partial class MainWindow : Window
         Closed += OnWindowClosed;
 
         _controller.StateChanged += RefreshShellChrome;
+        _controller.UptimeChanged += RefreshUptimeOnly;
         _controller.ToastsChanged += RebuildToastStack;
         _controller.WorkspaceRequested += NavigateFrameToWorkspace;
         _controller.ThemeRequested += ApplyElementTheme;
@@ -112,6 +113,7 @@ public sealed partial class MainWindow : Window
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _controller.StateChanged -= RefreshShellChrome;
+        _controller.UptimeChanged -= RefreshUptimeOnly;
         _controller.ToastsChanged -= RebuildToastStack;
         _controller.WorkspaceRequested -= NavigateFrameToWorkspace;
         _controller.ThemeRequested -= ApplyElementTheme;
@@ -298,6 +300,27 @@ public sealed partial class MainWindow : Window
         {
             TopBarBatteryGauge.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private void RefreshUptimeOnly()
+    {
+        if (PaneFooterPanel.Visibility != Visibility.Visible
+            || _controller.ConnectionKind != DaemonConnectionKind.Running
+            || _controller.Snapshot is not { } snap)
+        {
+            return;
+        }
+
+        int onlineCount = 0;
+        List<PairedDevice> paired = snap.Status.Paired;
+        for (int i = 0; i < paired.Count; i++)
+        {
+            if (paired[i].Connected)
+            {
+                onlineCount++;
+            }
+        }
+        FooterStatusLine.Text = $"{onlineCount}/{paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
     }
 
     private void UpdateTargetDeviceCombo(GuiSnapshot? snap)

@@ -214,11 +214,20 @@ pub async fn run(
         dir = %incoming_dir.display(),
         "incoming directory ready"
     );
-    let desktop = Desktop::detect(DesktopOptions {
-        files: Some(Arc::clone(&files) as Arc<dyn Files>),
-        contacts_dir: plugin_config.contacts_directory(),
-        telephony_enabled: plugin_config.mmtelephony_enabled(),
-    });
+    let headless_desktop = std::env::var_os("HANDFAST_HEADLESS_DESKTOP")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let desktop = if headless_desktop {
+        Desktop {
+            files: Some(Arc::clone(&files) as Arc<dyn Files>),
+            ..Desktop::default()
+        }
+    } else {
+        Desktop::detect(DesktopOptions {
+            files: Some(Arc::clone(&files) as Arc<dyn Files>),
+            contacts_dir: plugin_config.contacts_directory(),
+            telephony_enabled: plugin_config.mmtelephony_enabled(),
+        })
+    };
     let capabilities = registry.capabilities(&desktop)?;
     tracing::info!(
         capabilities = ?desktop.capabilities(),
@@ -359,6 +368,7 @@ pub async fn run(
         log_file,
         connected: HashMap::new(),
         transfers: HashMap::new(),
+        gui_cache: DaemonGuiCache::default(),
         shutdown: Some(shutdown_tx),
     };
 
@@ -450,6 +460,81 @@ fn load_plugin_config(path: &Path) -> Result<PluginConfig, Box<dyn Error + Send 
     }
 }
 
+struct CachedPluginConfigFields {
+    run_commands: Vec<RunCommandEntry>,
+    send_notifications_apps: Vec<String>,
+    contacts_directory: Option<PathBuf>,
+    mmtelephony_enabled: bool,
+}
+
+impl CachedPluginConfigFields {
+    fn from_config(config: &PluginConfig) -> Self {
+        Self {
+            run_commands: config
+                .run_commands()
+                .into_iter()
+                .map(|spec| RunCommandEntry {
+                    key: spec.key,
+                    name: spec.name,
+                    command: spec.command,
+                })
+                .collect(),
+            send_notifications_apps: config.send_notifications_apps(),
+            contacts_directory: config.contacts_directory(),
+            mmtelephony_enabled: config.mmtelephony_enabled(),
+        }
+    }
+}
+
+/// Monotonic revision + lazily populated in-memory cache for `GuiSnapshot` and
+/// `GuiSnapshotIfChanged`, eliminating steady-state `redb` read transactions,
+/// roster rebuilding, and 30 KB JSON serialization when idle.
+struct DaemonGuiCache {
+    state_revision: u64,
+    last_session_rev_sum: u64,
+    store_snapshot: Option<handfast_store::GuiStateSnapshot>,
+    roster_plugins: Option<Vec<handfast_runtime::PluginSlotStatus>>,
+    plugin_config_fields: Option<CachedPluginConfigFields>,
+}
+
+impl Default for DaemonGuiCache {
+    fn default() -> Self {
+        Self {
+            state_revision: 1,
+            last_session_rev_sum: 0,
+            store_snapshot: None,
+            roster_plugins: None,
+            plugin_config_fields: None,
+        }
+    }
+}
+
+impl DaemonGuiCache {
+    fn bump(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1).max(1);
+    }
+
+    fn invalidate_store(&mut self) {
+        self.store_snapshot = None;
+        self.bump();
+    }
+
+    fn invalidate_config(&mut self) {
+        self.store_snapshot = None;
+        self.roster_plugins = None;
+        self.plugin_config_fields = None;
+        self.bump();
+    }
+
+    fn effective_revision(&mut self, session_rev_sum: u64) -> u64 {
+        if session_rev_sum != self.last_session_rev_sum {
+            self.last_session_rev_sum = session_rev_sum;
+            self.bump();
+        }
+        self.state_revision
+    }
+}
+
 struct Daemon {
     store: Arc<Store>,
     tls: Arc<TlsIdentity>,
@@ -471,6 +556,7 @@ struct Daemon {
     log_file: PathBuf,
     connected: HashMap<DeviceId, DeviceSummary>,
     transfers: HashMap<(DeviceId, u64), TransferSummary>,
+    gui_cache: DaemonGuiCache,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -614,6 +700,18 @@ impl PeerRegistry {
             .collect();
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         ids
+    }
+
+    fn session_telemetry_revision_sum(&self) -> u64 {
+        self.slots
+            .values()
+            .filter_map(|slot| match slot.link_state.as_ref() {
+                Some(PeerLinkState::Paired { session, .. }) => {
+                    Some(session.handle().telemetry_revision())
+                }
+                _ => None,
+            })
+            .fold(0u64, u64::wrapping_add)
     }
 
     fn active_link(&self, device_id: &DeviceId) -> Option<LinkHandle> {
@@ -971,6 +1069,7 @@ impl Daemon {
                         "unpaired link authenticated; waiting for a pairing request"
                     );
                 }
+                self.gui_cache.invalidate_store();
             }
             LinkEvent::Packet { device_id, packet } => {
                 if !self.peers.deliver_or_queue(&device_id, packet) {
@@ -993,6 +1092,7 @@ impl Daemon {
                 // ShareFailed, so the row would otherwise stay forever.
                 self.transfers.retain(|(id, _), _| id != &device_id);
                 self.peers.remove_peer(&device_id, &reason);
+                self.gui_cache.bump();
                 tracing::info!(%device_id, %reason, "device link closed");
             }
         }
@@ -1052,6 +1152,7 @@ impl Daemon {
                     tracing::warn!(%error, %device_id, "rejecting invalid pairing packet");
                     let _ = pairing_session.reject();
                     self.peers.cancel_prompt(&device_id);
+                    self.gui_cache.bump();
                     if let Ok(packet) = PairingRequest::reject().to_packet() {
                         let _ = pending_link.send(packet).await;
                     }
@@ -1065,6 +1166,7 @@ impl Daemon {
             Some(PairingAction::Rejected) => {
                 // Incoming `pair: false` must never open a pairing prompt.
                 self.peers.cancel_prompt(&device_id);
+                self.gui_cache.bump();
                 tracing::info!(%device_id, "peer rejected or cancelled pairing");
             }
             Some(PairingAction::Accepted) => {
@@ -1083,6 +1185,7 @@ impl Daemon {
                 };
                 let (token, cancel_rx, decision_rx) =
                     self.peers.open_prompt(device_id.clone(), summary);
+                self.gui_cache.bump();
                 if let Err(error) = self.prompt_tx.try_send(pairing::PromptRequest {
                     peer: pending_peer,
                     certificate: peer_cert,
@@ -1093,6 +1196,7 @@ impl Daemon {
                     decision: decision_rx,
                 }) {
                     self.peers.cancel_prompt(&device_id);
+                    self.gui_cache.bump();
                     tracing::warn!(?error, %device_id, "pairing prompt queue is full");
                 }
             }
@@ -1116,6 +1220,7 @@ impl Daemon {
                 let _ = pending.link.send(packet).await;
             }
             self.peers.reset_unpaired(device_id);
+            self.gui_cache.bump();
             return;
         }
         self.peers.stop_session(&device_id, "replaced");
@@ -1131,12 +1236,14 @@ impl Daemon {
             .await;
         self.peers
             .install_paired(device_id.clone(), session, session_link, queued);
+        self.gui_cache.invalidate_store();
         tracing::info!(%device_id, "outbound pairing accepted");
     }
 
     async fn unpair(&mut self, device_id: DeviceId) {
         pairing::unpin_peer(&self.store, &self.links, &device_id).await;
         self.peers.remove_peer(&device_id, "unpaired");
+        self.gui_cache.invalidate_store();
     }
 
     async fn handle_daemon_event(&mut self, event: DaemonEvent) {
@@ -1166,11 +1273,13 @@ impl Daemon {
                     .await;
                 self.peers
                     .install_paired(device_id.clone(), session, session_link, queued);
+                self.gui_cache.invalidate_store();
                 tracing::info!(%device_id, "pairing accepted");
             }
             DaemonEvent::PairingRejected { device_id, token } => {
                 if self.peers.take_prompt(&device_id, token) {
                     self.peers.reject_pairing_if_present(&device_id);
+                    self.gui_cache.bump();
                     tracing::info!(%device_id, "pairing rejected");
                 }
             }
@@ -1221,6 +1330,7 @@ impl Daemon {
     }
 
     fn record_transfers(&mut self, device_id: &DeviceId, events: &[PluginEvent]) {
+        let mut changed = false;
         for event in events {
             match event {
                 PluginEvent::ShareProgress {
@@ -1237,29 +1347,27 @@ impl Daemon {
                             total: *total,
                         },
                     );
+                    changed = true;
                 }
                 PluginEvent::ShareCompleted { transfer_id, .. }
                 | PluginEvent::ShareFailed { transfer_id, .. } => {
-                    self.transfers.remove(&(device_id.clone(), *transfer_id));
+                    changed |= self
+                        .transfers
+                        .remove(&(device_id.clone(), *transfer_id))
+                        .is_some();
                 }
                 _ => {}
             }
         }
+        if changed {
+            self.gui_cache.bump();
+        }
     }
 
-    async fn status(&self) -> Result<DaemonStatus, StoreError> {
-        let records = Arc::clone(&self.store)
-            .run_blocking(|store| {
-                let mut records = Vec::new();
-                for (id, _pin) in store.trust_table()? {
-                    if let Some(record) = store.device(&id)? {
-                        records.push(record);
-                    }
-                }
-                Ok(records)
-            })
-            .await?;
-
+    fn build_status_from_records(
+        &self,
+        records: &[handfast_store::DeviceRecord],
+    ) -> Result<DaemonStatus, StoreError> {
         let mut paired = Vec::with_capacity(records.len());
         for record in records {
             let device_id =
@@ -1267,8 +1375,8 @@ impl Daemon {
             paired.push(PairedDevice {
                 connected: self.connected.contains_key(&device_id),
                 device_id,
-                device_name: record.name,
-                device_type: record.device_type,
+                device_name: record.name.clone(),
+                device_type: record.device_type.clone(),
             });
         }
         paired.sort_by(|left, right| left.device_id.as_str().cmp(right.device_id.as_str()));
@@ -1305,6 +1413,13 @@ impl Daemon {
             transfers,
             truncated,
         })
+    }
+
+    async fn status(&self) -> Result<DaemonStatus, StoreError> {
+        let records = Arc::clone(&self.store)
+            .run_blocking(|store| store.paired_devices())
+            .await?;
+        self.build_status_from_records(&records)
     }
 
     async fn handle_command(&mut self, command: DaemonCommand) {
@@ -1356,7 +1471,11 @@ impl Daemon {
                 fingerprint,
                 reply,
             } => {
-                let _ = reply.send(self.peers.decide_prompt(&device_id, accept, &fingerprint));
+                let response = self.peers.decide_prompt(&device_id, accept, &fingerprint);
+                if matches!(response, ControlResponse::Decided) {
+                    self.gui_cache.bump();
+                }
+                let _ = reply.send(response);
             }
             DaemonCommand::PairRequest { device_id, reply } => {
                 let response = self.initiate_pairing(&device_id).await;
@@ -1388,11 +1507,18 @@ impl Daemon {
             }
             DaemonCommand::GuiSnapshot { reply } => {
                 let response = match self.gui_snapshot().await {
-                    Ok(snapshot) => ControlResponse::GuiSnapshot {
+                    Ok((_revision, snapshot)) => ControlResponse::GuiSnapshot {
                         snapshot: Box::new(snapshot),
                     },
                     Err(message) => ControlResponse::Err { message },
                 };
+                let _ = reply.send(response);
+            }
+            DaemonCommand::GuiSnapshotIfChanged {
+                since_revision,
+                reply,
+            } => {
+                let response = self.gui_snapshot_if_changed(since_revision).await;
                 let _ = reply.send(response);
             }
             DaemonCommand::SetGlobalPluginEnabled {
@@ -1434,9 +1560,81 @@ impl Daemon {
         }
     }
 
-    async fn gui_snapshot(&self) -> Result<GuiSnapshot, String> {
-        let status = self.status().await.map_err(|e| e.to_string())?;
-        let roster_plugins = self.registry.plugin_slots(&self.desktop);
+    async fn gui_snapshot_if_changed(&mut self, since_revision: u64) -> ControlResponse {
+        let rev = self
+            .gui_cache
+            .effective_revision(self.peers.session_telemetry_revision_sum());
+        if since_revision != 0 && since_revision == rev {
+            return ControlResponse::GuiSnapshotUnchanged {
+                revision: rev,
+                uptime_secs: self.started_at.elapsed().as_secs(),
+            };
+        }
+        match self.gui_snapshot().await {
+            Ok((revision, snapshot)) => ControlResponse::GuiSnapshotRevision {
+                revision,
+                snapshot: Box::new(snapshot),
+            },
+            Err(message) => ControlResponse::Err { message },
+        }
+    }
+
+    async fn gui_snapshot(&mut self) -> Result<(u64, GuiSnapshot), String> {
+        let revision = self
+            .gui_cache
+            .effective_revision(self.peers.session_telemetry_revision_sum());
+
+        if self.gui_cache.store_snapshot.is_none() {
+            let fresh = Arc::clone(&self.store)
+                .run_blocking(|store| store.gui_state_snapshot())
+                .await
+                .map_err(|e| e.to_string())?;
+            self.gui_cache.store_snapshot = Some(fresh);
+        }
+
+        let store_snap = self
+            .gui_cache
+            .store_snapshot
+            .as_ref()
+            .ok_or_else(|| "store cache missing".to_string())?;
+        let status = self
+            .build_status_from_records(&store_snap.paired_devices)
+            .map_err(|e| e.to_string())?;
+
+        let global_plugin_overrides = store_snap.global_plugin_overrides.clone();
+        let mut device_plugin_overrides =
+            Vec::with_capacity(store_snap.device_plugin_overrides.len());
+        for (raw_id, overrides) in &store_snap.device_plugin_overrides {
+            if let Ok(dev_id) = DeviceId::new(raw_id) {
+                device_plugin_overrides.push((dev_id, overrides.clone()));
+            }
+        }
+        let configured_device_name = store_snap.configured_device_name.clone();
+        let configured_incoming_dir = store_snap
+            .configured_incoming_dir
+            .as_ref()
+            .map(PathBuf::from);
+
+        let roster_plugins = self
+            .gui_cache
+            .roster_plugins
+            .get_or_insert_with(|| self.registry.plugin_slots(&self.desktop))
+            .clone();
+
+        let cached_cfg = self
+            .gui_cache
+            .plugin_config_fields
+            .get_or_insert_with(|| CachedPluginConfigFields::from_config(&self.plugin_config));
+        let config = DaemonConfigSnapshot {
+            configured_device_name,
+            configured_incoming_dir,
+            run_commands: cached_cfg.run_commands.clone(),
+            send_notifications_apps: cached_cfg.send_notifications_apps.clone(),
+            contacts_directory: cached_cfg.contacts_directory.clone(),
+            mmtelephony_enabled: cached_cfg.mmtelephony_enabled,
+            config_file: self.config_file.clone(),
+            log_file: self.log_file.clone(),
+        };
 
         let session_ids = self.peers.sorted_session_ids();
         let mut telemetry = Vec::with_capacity(session_ids.len());
@@ -1448,64 +1646,17 @@ impl Daemon {
             }
         }
 
-        let paired_ids: Vec<DeviceId> = status.paired.iter().map(|p| p.device_id.clone()).collect();
-        let (
-            global_plugin_overrides,
-            device_plugin_overrides,
-            configured_device_name,
-            configured_incoming_dir,
-        ) = Arc::clone(&self.store)
-            .run_blocking(move |store| {
-                let global = store.global_plugin_overrides()?;
-                let mut per_device = Vec::with_capacity(paired_ids.len());
-                for dev_id in paired_ids {
-                    let overrides = store.device_plugin_overrides(dev_id.as_str())?;
-                    if !overrides.is_empty() {
-                        per_device.push((dev_id, overrides));
-                    }
-                }
-                let configured_name = store
-                    .setting("device_name")?
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let configured_incoming = store
-                    .setting("incoming_dir")?
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
-                Ok((global, per_device, configured_name, configured_incoming))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let config = DaemonConfigSnapshot {
-            configured_device_name,
-            configured_incoming_dir,
-            run_commands: self
-                .plugin_config
-                .run_commands()
-                .into_iter()
-                .map(|spec| RunCommandEntry {
-                    key: spec.key,
-                    name: spec.name,
-                    command: spec.command,
-                })
-                .collect(),
-            send_notifications_apps: self.plugin_config.send_notifications_apps(),
-            contacts_directory: self.plugin_config.contacts_directory(),
-            mmtelephony_enabled: self.plugin_config.mmtelephony_enabled(),
-            config_file: self.config_file.clone(),
-            log_file: self.log_file.clone(),
-        };
-
-        Ok(GuiSnapshot {
-            status,
-            telemetry,
-            roster_plugins,
-            global_plugin_overrides,
-            device_plugin_overrides,
-            config,
-        })
+        Ok((
+            revision,
+            GuiSnapshot {
+                status,
+                telemetry,
+                roster_plugins,
+                global_plugin_overrides,
+                device_plugin_overrides,
+                config,
+            },
+        ))
     }
 
     /// Whether `plugin` is known and enabled by default on this host's installed
@@ -1572,6 +1723,7 @@ impl Daemon {
                 }
             }
         }
+        self.gui_cache.invalidate_store();
         ControlResponse::PluginUpdated
     }
 
@@ -1622,6 +1774,7 @@ impl Daemon {
                 return ControlResponse::Err { message: error };
             }
         }
+        self.gui_cache.invalidate_store();
         ControlResponse::PluginUpdated
     }
 
@@ -1722,6 +1875,7 @@ impl Daemon {
             parsed.mmtelephony_enabled(),
         );
         self.plugin_config = Arc::new(parsed);
+        self.gui_cache.invalidate_config();
 
         ControlResponse::ConfigSaved { restart_required }
     }
@@ -2416,6 +2570,7 @@ mod tests {
             log_file: directory.path().join("handfast.log"),
             connected: HashMap::new(),
             transfers: HashMap::new(),
+            gui_cache: DaemonGuiCache::default(),
             shutdown: Some(shutdown),
         };
 
@@ -2635,6 +2790,7 @@ mod tests {
             log_file: directory.join("handfast.log"),
             connected: HashMap::new(),
             transfers: HashMap::new(),
+            gui_cache: DaemonGuiCache::default(),
             shutdown: Some(shutdown),
         };
         (daemon, links, manager_task)
@@ -3189,6 +3345,7 @@ mod tests {
             log_file: directory.path().join("handfast.log"),
             connected: HashMap::new(),
             transfers: HashMap::new(),
+            gui_cache: DaemonGuiCache::default(),
             shutdown: Some(shutdown),
         };
 
@@ -3382,6 +3539,7 @@ mod tests {
             log_file: directory.path().join("handfast.log"),
             connected: HashMap::new(),
             transfers: HashMap::new(),
+            gui_cache: DaemonGuiCache::default(),
             shutdown: Some(shutdown),
         };
 
@@ -3473,7 +3631,44 @@ mod tests {
         assert_eq!(snapshot.config.run_commands.len(), 1);
         assert_eq!(snapshot.config.send_notifications_apps, vec!["firefox"]);
 
-        // Clearing per-device override falls back to global override.
+        // GuiSnapshotIfChanged returns a full revision when `since_revision == 0`
+        // and short-circuits to `GuiSnapshotUnchanged` when polled with that revision.
+        let (reply, rx) = oneshot::channel();
+        daemon
+            .handle_command(DaemonCommand::GuiSnapshotIfChanged {
+                since_revision: 0,
+                reply,
+            })
+            .await;
+        let ControlResponse::GuiSnapshotRevision {
+            revision: rev1,
+            snapshot: snap1,
+        } = rx.await.expect("reply")
+        else {
+            panic!("expected GuiSnapshotRevision response");
+        };
+        assert!(rev1 >= 1);
+        assert_eq!(
+            snap1.global_plugin_overrides,
+            snapshot.global_plugin_overrides
+        );
+
+        let (reply, rx) = oneshot::channel();
+        daemon
+            .handle_command(DaemonCommand::GuiSnapshotIfChanged {
+                since_revision: rev1,
+                reply,
+            })
+            .await;
+        let ControlResponse::GuiSnapshotUnchanged {
+            revision: rev_same, ..
+        } = rx.await.expect("reply")
+        else {
+            panic!("expected GuiSnapshotUnchanged response");
+        };
+        assert_eq!(rev_same, rev1);
+
+        // Clearing per-device override falls back to global override and bumps revision.
         let (reply, rx) = oneshot::channel();
         daemon
             .handle_command(DaemonCommand::SetDevicePluginEnabled {
@@ -3484,6 +3679,23 @@ mod tests {
             })
             .await;
         assert_eq!(rx.await.expect("reply"), ControlResponse::PluginUpdated);
+
+        let (reply, rx) = oneshot::channel();
+        daemon
+            .handle_command(DaemonCommand::GuiSnapshotIfChanged {
+                since_revision: rev1,
+                reply,
+            })
+            .await;
+        let ControlResponse::GuiSnapshotRevision {
+            revision: rev2,
+            snapshot: snap2,
+        } = rx.await.expect("reply")
+        else {
+            panic!("expected GuiSnapshotRevision after mutation");
+        };
+        assert!(rev2 > rev1);
+        assert!(snap2.device_plugin_overrides.is_empty());
         assert_eq!(
             store
                 .effective_plugin_enabled(peer_id.as_str(), "ping")

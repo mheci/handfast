@@ -13,9 +13,11 @@ public interface IDaemonBackend
     bool TrayStart(TraySnapshotDto snapshot);
     void TrayUpdate(TraySnapshotDto snapshot);
     List<TrayEventDto> TrayDrainEvents();
+    Task<TrayWaitResult> TrayWaitEventsAsync(ulong timeoutMs = 30_000, CancellationToken ct = default);
     void TrayShutdown();
 
     Task<GuiSnapshotResult> GetGuiSnapshotAsync(CancellationToken ct = default);
+    ValueTask<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(ulong? sinceRevision, CancellationToken ct = default);
     Task StartDaemonAsync(CancellationToken ct = default);
     Task StopDaemonAsync(CancellationToken ct = default);
     Task RestartDaemonAsync(CancellationToken ct = default);
@@ -25,6 +27,7 @@ public interface IDaemonBackend
     Task UnpairAsync(string deviceId, CancellationToken ct = default);
 
     Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default);
+    void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy);
     Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default);
 
     Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default);
@@ -49,6 +52,13 @@ public interface IDaemonBackend
 /// </summary>
 public sealed class HandfastBridgeBackend : IDaemonBackend
 {
+    private readonly object _trayWaitGate = new();
+    private readonly AutoResetEvent _trayWaitSignal = new(false);
+    private Thread? _trayWaitThread;
+    private TaskCompletionSource<TrayWaitResult>? _pendingTrayWaitTcs;
+    private ulong _pendingTrayTimeoutMs = 30_000;
+    private volatile bool _trayShutDown;
+
     public HandfastBridgeBackend(string? overrideDataDir = null)
     {
         DataDir = HandfastBridge.EffectiveDataDir(overrideDataDir);
@@ -59,10 +69,109 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
     public bool TrayStart(TraySnapshotDto snapshot) => HandfastBridge.TrayStart(snapshot, DataDir);
     public void TrayUpdate(TraySnapshotDto snapshot) => HandfastBridge.TrayUpdate(snapshot, DataDir);
     public List<TrayEventDto> TrayDrainEvents() => HandfastBridge.TrayDrainEvents(DataDir);
-    public void TrayShutdown() => HandfastBridge.TrayShutdown(DataDir);
+
+    public Task<TrayWaitResult> TrayWaitEventsAsync(ulong timeoutMs = 30_000, CancellationToken ct = default)
+    {
+        TaskCompletionSource<TrayWaitResult> tcs;
+        lock (_trayWaitGate)
+        {
+            if (_trayShutDown)
+            {
+                return Task.FromResult(new TrayWaitResult { Shutdown = true });
+            }
+
+            tcs = new TaskCompletionSource<TrayWaitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingTrayWaitTcs = tcs;
+            _pendingTrayTimeoutMs = timeoutMs;
+
+            if (_trayWaitThread is null)
+            {
+                _trayWaitThread = new Thread(TrayWaitThreadMain)
+                {
+                    IsBackground = true,
+                    Name = "Handfast.TrayWait",
+                };
+                _trayWaitThread.Start();
+            }
+
+            _trayWaitSignal.Set();
+        }
+
+        return ct.CanBeCanceled ? AttachCancellationAsync(tcs.Task, ct) : tcs.Task;
+    }
+
+    public void TrayShutdown()
+    {
+        TaskCompletionSource<TrayWaitResult>? pending;
+        lock (_trayWaitGate)
+        {
+            _trayShutDown = true;
+            pending = _pendingTrayWaitTcs;
+            _pendingTrayWaitTcs = null;
+        }
+
+        HandfastBridge.TrayShutdown(DataDir);
+        _trayWaitSignal.Set();
+        pending?.TrySetResult(new TrayWaitResult { Shutdown = true });
+    }
+
+    private void TrayWaitThreadMain()
+    {
+        while (!_trayShutDown)
+        {
+            _trayWaitSignal.WaitOne();
+            if (_trayShutDown)
+            {
+                break;
+            }
+
+            TaskCompletionSource<TrayWaitResult>? tcs;
+            ulong timeoutMs;
+            lock (_trayWaitGate)
+            {
+                tcs = _pendingTrayWaitTcs;
+                _pendingTrayWaitTcs = null;
+                timeoutMs = _pendingTrayTimeoutMs;
+            }
+
+            if (tcs is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                TrayWaitResult res = HandfastBridge.TrayWaitEvents(timeoutMs, DataDir);
+                if (res.Shutdown)
+                {
+                    _trayShutDown = true;
+                }
+                tcs.TrySetResult(res);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+    }
+
+    private static async Task<TrayWaitResult> AttachCancellationAsync(Task<TrayWaitResult> task, CancellationToken ct)
+    {
+        var cancelTcs = new TaskCompletionSource<TrayWaitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration reg = ct.Register(
+            static s => ((TaskCompletionSource<TrayWaitResult>)s!).TrySetCanceled(),
+            cancelTcs);
+        Task<TrayWaitResult> completed = await Task.WhenAny(task, cancelTcs.Task).ConfigureAwait(false);
+        return await completed.ConfigureAwait(false);
+    }
 
     public Task<GuiSnapshotResult> GetGuiSnapshotAsync(CancellationToken ct = default) =>
         HandfastBridge.GetGuiSnapshotAsync(DataDir, ct);
+
+    public ValueTask<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
+        ulong? sinceRevision,
+        CancellationToken ct = default) =>
+        new(HandfastBridge.GetGuiSnapshotIfChangedAsync(sinceRevision, DataDir, ct));
 
     public Task StartDaemonAsync(CancellationToken ct = default) =>
         HandfastBridge.StartDaemonAsync(DataDir, ct);
@@ -84,6 +193,9 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
 
     public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) =>
         HandfastBridge.PluginActionAsync(deviceId, action, DataDir, ct);
+
+    public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) =>
+        HandfastBridge.SendRealtimePointer(deviceId, kind, dx, dy, DataDir);
 
     public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) =>
         HandfastBridge.ShareFileAsync(deviceId, path, DataDir, ct);
@@ -131,6 +243,12 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
 /// </summary>
 public sealed class InMemoryDaemonBackend : IDaemonBackend
 {
+    private readonly object _trayLock = new();
+    private TaskCompletionSource? _trayWaiter;
+    private bool _trayShutDown;
+    private GuiSnapshotResult _snapshotResult = new() { DaemonState = "stopped" };
+    private ulong _snapshotRevision = 1;
+
     public InMemoryDaemonBackend(string dataDir = @"C:\HandfastTest")
     {
         DataDir = dataDir;
@@ -140,7 +258,18 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
 
     // Programmable responses & error injection
     public bool TraySupported { get; set; } = true;
-    public GuiSnapshotResult SnapshotResult { get; set; } = new() { DaemonState = "stopped" };
+
+    public GuiSnapshotResult SnapshotResult
+    {
+        get => _snapshotResult;
+        set
+        {
+            _snapshotResult = value;
+            _snapshotRevision++;
+        }
+    }
+
+    public ulong CurrentRevision => _snapshotRevision;
     public Exception? SnapshotException { get; set; }
     public GuiPrefs StoredPrefs { get; set; } = new();
     public LogTailSnapshot LogTail { get; set; } = new();
@@ -169,8 +298,25 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
     public List<(string DeviceId, string Plugin, bool? Enabled)> DevicePluginUpdates { get; } = [];
     public List<SaveConfigRequest> SavedConfigs { get; } = [];
 
+    /// <summary>Enqueue a tray event and wake any parked <see cref="TrayWaitEventsAsync"/> listener immediately.</summary>
+    public void EnqueueTrayEvent(TrayEventDto ev)
+    {
+        TaskCompletionSource? waiter;
+        lock (_trayLock)
+        {
+            PendingTrayEvents.Enqueue(ev);
+            waiter = _trayWaiter;
+            _trayWaiter = null;
+        }
+        waiter?.TrySetResult();
+    }
+
     public bool TrayStart(TraySnapshotDto snapshot)
     {
+        lock (_trayLock)
+        {
+            _trayShutDown = false;
+        }
         if (TraySupported)
         {
             TraySnapshots.Add(snapshot);
@@ -182,6 +328,63 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
 
     public List<TrayEventDto> TrayDrainEvents()
     {
+        lock (_trayLock)
+        {
+            return DrainPendingTrayEventsLocked();
+        }
+    }
+
+    public async Task<TrayWaitResult> TrayWaitEventsAsync(ulong timeoutMs = 30_000, CancellationToken ct = default)
+    {
+        TaskCompletionSource waiter;
+        lock (_trayLock)
+        {
+            if (PendingTrayEvents.Count > 0)
+            {
+                return new TrayWaitResult
+                {
+                    Events = DrainPendingTrayEventsLocked(),
+                    Shutdown = _trayShutDown,
+                };
+            }
+            if (_trayShutDown)
+            {
+                return new TrayWaitResult { Shutdown = true };
+            }
+            waiter = _trayWaiter ??= new TaskCompletionSource();
+        }
+
+        using CancellationTokenRegistration reg = ct.CanBeCanceled
+            ? ct.Register(static s => ((TaskCompletionSource)s!).TrySetCanceled(), waiter)
+            : default;
+
+        await waiter.Task;
+
+        lock (_trayLock)
+        {
+            return new TrayWaitResult
+            {
+                Events = DrainPendingTrayEventsLocked(),
+                Shutdown = _trayShutDown,
+            };
+        }
+    }
+
+    public void TrayShutdown()
+    {
+        TrayShutdownCount++;
+        TaskCompletionSource? waiter;
+        lock (_trayLock)
+        {
+            _trayShutDown = true;
+            waiter = _trayWaiter;
+            _trayWaiter = null;
+        }
+        waiter?.TrySetResult();
+    }
+
+    private List<TrayEventDto> DrainPendingTrayEventsLocked()
+    {
         var drained = new List<TrayEventDto>(PendingTrayEvents.Count);
         while (PendingTrayEvents.Count > 0)
         {
@@ -190,15 +393,53 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
         return drained;
     }
 
-    public void TrayShutdown() => TrayShutdownCount++;
-
     public Task<GuiSnapshotResult> GetGuiSnapshotAsync(CancellationToken ct = default)
     {
         if (SnapshotException is not null)
         {
             return Task.FromException<GuiSnapshotResult>(SnapshotException);
         }
-        return Task.FromResult(SnapshotResult);
+        return Task.FromResult(_snapshotResult);
+    }
+
+    public ValueTask<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
+        ulong? sinceRevision,
+        CancellationToken ct = default)
+    {
+        if (SnapshotException is not null)
+        {
+            return ValueTask.FromException<GuiSnapshotIfChangedResult>(SnapshotException);
+        }
+
+        ulong rev = _snapshotRevision;
+        ulong uptime = _snapshotResult.Snapshot?.Status.UptimeSecs ?? 0;
+
+        if (sinceRevision.HasValue
+            && sinceRevision.Value == rev
+            && string.Equals(_snapshotResult.DaemonState, "running", StringComparison.OrdinalIgnoreCase)
+            && _snapshotResult.Snapshot is not null)
+        {
+            return ValueTask.FromResult(new GuiSnapshotIfChangedResult
+            {
+                DaemonState = "running",
+                Revision = rev,
+                UptimeSecs = uptime,
+                Changed = false,
+                Snapshot = null,
+                LegacyFallback = _snapshotResult.LegacyFallback,
+            });
+        }
+
+        return ValueTask.FromResult(new GuiSnapshotIfChangedResult
+        {
+            DaemonState = _snapshotResult.DaemonState,
+            Error = _snapshotResult.Error,
+            Revision = rev,
+            UptimeSecs = uptime,
+            Changed = true,
+            Snapshot = _snapshotResult.Snapshot,
+            LegacyFallback = _snapshotResult.LegacyFallback,
+        });
     }
 
     public Task StartDaemonAsync(CancellationToken ct = default)
@@ -239,6 +480,17 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
     {
         DispatchedActions.Add((deviceId, action.ToJsonString()));
         return Task.CompletedTask;
+    }
+
+    public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy)
+    {
+        string json = kind switch
+        {
+            RealtimePointerKind.Scroll => $"{{\"RemoteScroll\":{{\"dx\":{dx},\"dy\":{dy}}}}}",
+            RealtimePointerKind.Presenter => $"{{\"PresenterPointer\":{{\"dx_milli\":{dx},\"dy_milli\":{dy}}}}}",
+            _ => $"{{\"RemoteMove\":{{\"dx\":{dx},\"dy\":{dy}}}}}",
+        };
+        DispatchedActions.Add((deviceId, json));
     }
 
     public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default)
