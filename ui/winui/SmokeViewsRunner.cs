@@ -325,6 +325,7 @@ internal static class SmokeViewsRunner
                 "Verifying long unbroken token Microsoft.UI.Xaml.Controls.Primitives.RangeBase.Minimum wraps cleanly across multiple lines inside InfoBar without horizontal clipping.");
             await YieldLayoutAsync(window, "Populated snapshot loaded");
             VerifyToastWrapping(window);
+            VerifyStatusPillDescenderBounds(window);
 
             // Exercise both AdvancedMode=false & true, Dark & Light themes, Wide & Narrow (640x500)
             foreach (bool advanced in new[] { false, true })
@@ -487,6 +488,57 @@ internal static class SmokeViewsRunner
             App.RecordSmokeError(
                 "VerifyToastWrapping",
                 new InvalidOperationException($"Toast TextBlock overflowed InfoBar ({body.ActualWidth:0.0} > {bar.ActualWidth:0.0})."));
+        }
+    }
+
+    private static void VerifyStatusPillDescenderBounds(MainWindow window)
+    {
+        if (window.Content is not FrameworkElement root
+            || root.FindName("TitleDaemonPill") is not Controls.StatusPill titlePill)
+        {
+            App.RecordSmokeError(
+                "VerifyStatusPillDescenderBounds",
+                new InvalidOperationException("Expected TitleDaemonPill in MainWindow."));
+            return;
+        }
+
+        if (titlePill.DesiredSize.Height < 16.0 || titlePill.ActualHeight < 16.0)
+        {
+            App.RecordSmokeError(
+                "VerifyStatusPillDescenderBounds",
+                new InvalidOperationException(
+                    $"TitleDaemonPill ('{titlePill.Text}') clipped descenders: DesiredHeight={titlePill.DesiredSize.Height:0.00}, ActualHeight={titlePill.ActualHeight:0.00} (< 16.0)."));
+            return;
+        }
+
+        if (titlePill.FindName("LabelBlock") is Microsoft.UI.Xaml.Controls.TextBlock titleLabel
+            && titleLabel.TextLineBounds != TextLineBounds.Full)
+        {
+            App.RecordSmokeError(
+                "VerifyStatusPillDescenderBounds",
+                new InvalidOperationException(
+                    $"StatusPill LabelBlock must use TextLineBounds.Full, found {titleLabel.TextLineBounds}."));
+            return;
+        }
+
+        (string Text, Controls.StatusTone Tone)[] samples =
+        [
+            ("Running", Controls.StatusTone.Success),
+            ("Stopping", Controls.StatusTone.Neutral),
+            ("Pending pairing", Controls.StatusTone.Warning),
+        ];
+
+        foreach ((string sampleText, Controls.StatusTone tone) in samples)
+        {
+            var sample = new Controls.StatusPill { Text = sampleText, Tone = tone };
+            sample.Measure(new Windows.Foundation.Size(400, 100));
+            if (sample.DesiredSize.Height < 16.0)
+            {
+                App.RecordSmokeError(
+                    "VerifyStatusPillDescenderBounds",
+                    new InvalidOperationException(
+                        $"StatusPill ('{sampleText}', {tone}) DesiredSize.Height={sample.DesiredSize.Height:0.00} (< 16.0)."));
+            }
         }
     }
 

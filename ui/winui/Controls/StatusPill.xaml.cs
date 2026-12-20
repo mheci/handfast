@@ -233,7 +233,7 @@ public sealed partial class StatusPill : UserControl
             PillBorder.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
             PillBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
             PillBorder.BorderThickness = new Thickness(0);
-            PillBorder.Padding = new Thickness(0);
+            PillBorder.Padding = new Thickness(1, 1, 2, 1);
             LabelBlock.Foreground = SemanticPalette.SecondaryTextBrush(ActualTheme);
             LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
         }

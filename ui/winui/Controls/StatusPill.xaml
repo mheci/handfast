@@ -18,8 +18,8 @@
             <TextBlock
                 x:Name="LabelBlock"
                 FontSize="12"
-                VerticalAlignment="Center"
-                TextLineBounds="Tight" />
+                Padding="0,0,2,0"
+                VerticalAlignment="Center" />
         </StackPanel>
     </Border>
 </UserControl>
