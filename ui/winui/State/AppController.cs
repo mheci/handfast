@@ -43,7 +43,11 @@ public sealed class AppController
     private readonly Action _dispatchLogsChanged;
 
     private int _pollInFlightFlag;
+    private int _autoStartInFlightFlag;
+    private int _consecutiveAutoStartFailures;
+    private long _nextAutoStartAllowedTickMs;
     private int _consecutiveUnchangedPolls;
+    private bool _daemonSupervisionActive;
     private bool _logRefreshInFlight;
     private bool _hasLoadedLogs;
     private bool _hasShutDown;
@@ -105,6 +109,20 @@ public sealed class AppController
     public GuiSnapshot? Snapshot { get; private set; }
     public GuiPrefs Prefs { get; private set; } = new();
     public bool AdvancedMode => Prefs.AdvancedMode;
+
+    /// <summary>
+    /// <see langword="true"/> only after the user explicitly stops the daemon from the UI or system tray;
+    /// while <see langword="false"/>, the app keeps the background daemon running automatically.
+    /// </summary>
+    public bool DaemonExplicitlyStopped { get; private set; }
+
+    public static TimeSpan ComputeAutoStartRetryDelay(int consecutiveFailures) =>
+        consecutiveFailures switch
+        {
+            <= 0 => TimeSpan.FromSeconds(3),
+            1 => TimeSpan.FromSeconds(10),
+            _ => TimeSpan.FromSeconds(30),
+        };
 
     public bool TraySupported { get; private set; }
     public bool WindowVisible { get; private set; } = true;
@@ -466,9 +484,10 @@ public sealed class AppController
             _ = RefreshServiceStatusAsync();
         }
 
-        if (Prefs.AutoStartDaemon && ConnectionKind == DaemonConnectionKind.Stopped)
+        _daemonSupervisionActive = true;
+        if (!DaemonExplicitlyStopped && ConnectionKind == DaemonConnectionKind.Stopped)
         {
-            await StartDaemonAsync();
+            await EnsureDaemonRunningAsync();
         }
     }
 
@@ -1000,6 +1019,8 @@ public sealed class AppController
                 ConnectionKind = DaemonConnectionKind.Running;
                 ConnectionError = null;
                 Snapshot = res.Snapshot;
+                Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+                Volatile.Write(ref _nextAutoStartAllowedTickMs, 0);
                 ulong effectiveRev = res.Revision > 0 ? res.Revision : res.Snapshot.Revision;
                 _lastDaemonRevision = effectiveRev > 0 ? effectiveRev : null;
 
@@ -1096,6 +1117,10 @@ public sealed class AppController
         if (WindowVisible || !wasStopped)
         {
             RaiseStateChanged();
+        }
+        if (_daemonSupervisionActive && !DaemonExplicitlyStopped && !IsQuitting && !_hasShutDown)
+        {
+            _ = EnsureDaemonRunningAsync();
         }
     }
 
@@ -1272,8 +1297,68 @@ public sealed class AppController
     // Daemon Lifecycle, Pairing, Actions, Transfers, Plugins & Settings Mutations
     // -----------------------------------------------------------------------
 
+    private async Task EnsureDaemonRunningAsync()
+    {
+        if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        long allowedAt = Volatile.Read(ref _nextAutoStartAllowedTickMs);
+        if (allowedAt != 0 && now < allowedAt)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _autoStartInFlightFlag, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+            {
+                return;
+            }
+
+            Volatile.Write(
+                ref _nextAutoStartAllowedTickMs,
+                Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
+            await _backend.StartDaemonAsync(_shutdownCts.Token).ConfigureAwait(false);
+            Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+            await RefreshSnapshotAsync(forceFull: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down.
+        }
+        catch (Exception ex)
+        {
+            int failures = Interlocked.Increment(ref _consecutiveAutoStartFailures);
+            TimeSpan delay = ComputeAutoStartRetryDelay(failures);
+            Volatile.Write(
+                ref _nextAutoStartAllowedTickMs,
+                Environment.TickCount64 + (long)delay.TotalMilliseconds);
+            if (failures == 1)
+            {
+                PushErrorToast("Cannot Start Daemon", ex.Message);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _autoStartInFlightFlag, 0);
+        }
+    }
+
     public async Task StartDaemonAsync()
     {
+        DaemonExplicitlyStopped = false;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(
+            ref _nextAutoStartAllowedTickMs,
+            Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
         try
         {
             await _backend.StartDaemonAsync();
@@ -1288,6 +1373,9 @@ public sealed class AppController
 
     public async Task StopDaemonAsync()
     {
+        DaemonExplicitlyStopped = true;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(ref _nextAutoStartAllowedTickMs, 0);
         try
         {
             await _backend.StopDaemonAsync();
@@ -1302,6 +1390,11 @@ public sealed class AppController
 
     public async Task RestartDaemonAsync()
     {
+        DaemonExplicitlyStopped = false;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(
+            ref _nextAutoStartAllowedTickMs,
+            Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
         try
         {
             await _backend.RestartDaemonAsync();

@@ -58,6 +58,8 @@ public static class Program
             await RunAsync("Tray quit event during --minimized tray-only session shuts down cleanly without window", TestMinimizedTrayOnlyQuitLifecycleAsync);
             Run("Dropped/pasted text payload classification routes http/https/mailto URLs vs plain text", TestDroppedTextPayloadClassification);
             Run("Zero-allocation regression assertion on 1,000 PluginActionPayload UTF-8 FFI request formats", TestZeroAllocationPluginActionFormatting);
+            Run("TitleBarPalette Light/Dark/System/High-Contrast caption button contrast", TestTitleBarPaletteLightDarkAndHighContrast);
+            await RunAsync("Default daemon supervision keeps daemon running unless explicitly stopped", TestDefaultDaemonSupervisionAndExplicitStopAsync);
 
             Console.WriteLine($"PASS: {_passed} WinUI 3 headless interface test suites succeeded.");
 
@@ -796,7 +798,117 @@ public static class Program
 
         await ctrl.StopDaemonAsync();
         AssertEqual(1, backend.StopDaemonCalls, "StopDaemonAsync invoked backend");
+        Assert(ctrl.DaemonExplicitlyStopped, "StopDaemonAsync latches DaemonExplicitlyStopped");
         AssertEqual(DaemonConnectionKind.Stopped, ctrl.ConnectionKind, "State reflects Stopped");
+    }
+
+    // -----------------------------------------------------------------------
+    // 43. TitleBarPalette Light / Dark / System / High-Contrast Contrast
+    // -----------------------------------------------------------------------
+    private static void TestTitleBarPaletteLightDarkAndHighContrast()
+    {
+        AssertEqual(
+            ElementTheme.Light,
+            TitleBarPalette.ResolveEffectiveTheme(ElementTheme.Light, ElementTheme.Dark),
+            "Explicit Light overrides dark OS actual theme");
+        AssertEqual(
+            ElementTheme.Dark,
+            TitleBarPalette.ResolveEffectiveTheme(ElementTheme.Dark, ElementTheme.Light),
+            "Explicit Dark overrides light OS actual theme");
+        AssertEqual(
+            ElementTheme.Light,
+            TitleBarPalette.ResolveEffectiveTheme(ElementTheme.Default, ElementTheme.Light),
+            "System theme follows Light OS actual theme");
+        AssertEqual(
+            ElementTheme.Dark,
+            TitleBarPalette.ResolveEffectiveTheme(ElementTheme.Default, ElementTheme.Dark),
+            "System theme follows Dark OS actual theme");
+
+        TitleBarColors? light = TitleBarPalette.Resolve(ElementTheme.Light, highContrast: false);
+        Assert(light is not null, "Light mode produces explicit caption button palette");
+        TitleBarColors lc = light!.Value;
+        AssertEqual((byte)0, lc.ButtonBackgroundColor.A, "Light resting button background stays transparent for Mica");
+        AssertEqual((byte)0, lc.ButtonInactiveBackgroundColor.A, "Light inactive button background stays transparent");
+        Assert(lc.ButtonHoverBackgroundColor.A > 0, "Light hover button has visible subtle tint");
+        Assert(lc.ButtonPressedBackgroundColor.A > 0, "Light pressed button has visible subtle tint");
+        double lightContrast = WcagContrastRatio(lc.ButtonForegroundColor, Windows.UI.Color.FromArgb(255, 243, 243, 243));
+        Assert(lightContrast >= 12.0, $"Light mode caption buttons must contrast sharply against light titlebar (got {lightContrast:0.00}:1)");
+
+        TitleBarColors? dark = TitleBarPalette.Resolve(ElementTheme.Dark, highContrast: false);
+        Assert(dark is not null, "Dark mode produces explicit caption button palette");
+        TitleBarColors dc = dark!.Value;
+        AssertEqual((byte)0, dc.ButtonBackgroundColor.A, "Dark resting button background stays transparent for Mica");
+        double darkContrast = WcagContrastRatio(dc.ButtonForegroundColor, Windows.UI.Color.FromArgb(255, 32, 32, 32));
+        Assert(darkContrast >= 12.0, $"Dark mode caption buttons must contrast sharply against dark titlebar (got {darkContrast:0.00}:1)");
+
+        Assert(TitleBarPalette.Resolve(ElementTheme.Light, highContrast: true) is null, "High Contrast defers to OS colors");
+        Assert(TitleBarPalette.Resolve(ElementTheme.Dark, highContrast: true) is null, "High Contrast defers to OS colors");
+    }
+
+    // -----------------------------------------------------------------------
+    // 44. Default Daemon Supervision Unless Explicitly Stopped
+    // -----------------------------------------------------------------------
+    private static async Task TestDefaultDaemonSupervisionAndExplicitStopAsync()
+    {
+        AssertEqual(TimeSpan.FromSeconds(3), AppController.ComputeAutoStartRetryDelay(0), "Initial cooldown 3s");
+        AssertEqual(TimeSpan.FromSeconds(10), AppController.ComputeAutoStartRetryDelay(1), "First failure backoff 10s");
+        AssertEqual(TimeSpan.FromSeconds(30), AppController.ComputeAutoStartRetryDelay(2), "Second+ failure backoff 30s");
+
+        // Even with legacy gui.toml auto_start_daemon = false, launching the app starts a stopped daemon.
+        var backend = new InMemoryDaemonBackend
+        {
+            StoredPrefs = new GuiPrefs { AutoStartDaemon = false },
+            SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" },
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+
+        await ctrl.InitializeAsync(cliMinimized: false);
+        Assert(!ctrl.DaemonExplicitlyStopped, "DaemonExplicitlyStopped starts false");
+        AssertEqual(1, backend.StartDaemonCalls, "Stopped daemon auto-starts on launch even with legacy AutoStartDaemon=false");
+
+        // Daemon comes online, then unexpectedly stops while app is still running -> auto-restarts!
+        backend.SnapshotResult = RunningSnapshotWithPeers(("peer_sup_01", "Phone", true, false));
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(DaemonConnectionKind.Running, ctrl.ConnectionKind, "Daemon running");
+
+        backend.SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" };
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(2, backend.StartDaemonCalls, "Unexpected daemon stop while app is running triggers automatic restart");
+
+        // User explicitly stops daemon -> stays stopped across subsequent polls!
+        backend.SnapshotResult = RunningSnapshotWithPeers(("peer_sup_01", "Phone", true, false));
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+
+        backend.SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" };
+        await ctrl.StopDaemonAsync();
+        Assert(ctrl.DaemonExplicitlyStopped, "Explicit StopDaemonAsync latches DaemonExplicitlyStopped");
+        AssertEqual(1, backend.StopDaemonCalls, "Backend StopDaemon called once");
+        AssertEqual(2, backend.StartDaemonCalls, "Explicit StopDaemonAsync does NOT auto-restart daemon");
+
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(2, backend.StartDaemonCalls, "Subsequent polls while explicitly stopped never auto-restart daemon");
+
+        // User explicitly starts again -> latch clears and unexpected stops auto-recover again!
+        await ctrl.StartDaemonAsync();
+        Assert(!ctrl.DaemonExplicitlyStopped, "StartDaemonAsync clears DaemonExplicitlyStopped");
+        AssertEqual(3, backend.StartDaemonCalls, "StartDaemonAsync called backend StartDaemon");
+
+        backend.SnapshotResult = RunningSnapshotWithPeers(("peer_sup_01", "Phone", true, false));
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        backend.SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" };
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(4, backend.StartDaemonCalls, "After StartDaemonAsync, unexpected stops auto-restart again");
+
+        // Tray stop_daemon also latches explicit stop and suppresses auto-restart.
+        backend.SnapshotResult = RunningSnapshotWithPeers(("peer_sup_01", "Phone", true, false));
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        backend.SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" };
+        backend.EnqueueTrayEvent(new TrayEventDto { Kind = "stop_daemon" });
+        Assert(ctrl.DaemonExplicitlyStopped, "Tray stop_daemon latches DaemonExplicitlyStopped");
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(4, backend.StartDaemonCalls, "Tray stop_daemon prevents auto-restart on subsequent polls");
     }
 
     // -----------------------------------------------------------------------

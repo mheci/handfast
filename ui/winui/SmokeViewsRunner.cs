@@ -367,6 +367,8 @@ internal static class SmokeViewsRunner
                 foreach (string theme in new[] { "dark", "light", "system" })
                 {
                     await controller.UpdatePrefsAsync(controller.Prefs with { Theme = theme, AdvancedMode = advanced });
+                    await YieldLayoutAsync(window, $"ThemeApplied({theme})");
+                    VerifyTitleBarTheme(window, theme);
                     (int Width, int Height)[] viewports = theme == "dark"
                         ? [(1280, 800), (640, 500), (900, 640), (1440, 900)]
                         : [(1280, 800), (640, 500)];
@@ -697,6 +699,38 @@ internal static class SmokeViewsRunner
                     "VerifyRemoteInputAccessibility",
                     new InvalidOperationException("TouchpadSurface must be keyboard-focusable (IsTabStop=true) with AutomationProperties.Name."));
             }
+        }
+    }
+
+    private static void VerifyTitleBarTheme(MainWindow window, string theme)
+    {
+        if (!Microsoft.UI.Windowing.AppWindowTitleBar.IsCustomizationSupported()
+            || Controls.SemanticPalette.IsHighContrast)
+        {
+            return;
+        }
+
+        Microsoft.UI.Windowing.AppWindowTitleBar titleBar = WindowInterop.GetAppWindow(window).TitleBar;
+        if (titleBar.ButtonForegroundColor is not Windows.UI.Color fg)
+        {
+            App.RecordSmokeError(
+                $"VerifyTitleBarTheme({theme})",
+                new InvalidOperationException($"Expected explicit AppWindowTitleBar.ButtonForegroundColor for theme '{theme}'."));
+            return;
+        }
+
+        int luma = (fg.R * 299 + fg.G * 587 + fg.B * 114) / 1000;
+        if (string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase) && luma > 80)
+        {
+            App.RecordSmokeError(
+                "VerifyTitleBarTheme(light)",
+                new InvalidOperationException($"Light-mode title bar caption buttons are too bright (luma={luma}, #{fg.R:X2}{fg.G:X2}{fg.B:X2}) and would blend into the light title bar."));
+        }
+        else if (string.Equals(theme, "dark", StringComparison.OrdinalIgnoreCase) && luma < 200)
+        {
+            App.RecordSmokeError(
+                "VerifyTitleBarTheme(dark)",
+                new InvalidOperationException($"Dark-mode title bar caption buttons are too dark (luma={luma}, #{fg.R:X2}{fg.G:X2}{fg.B:X2}) and would blend into the dark title bar."));
         }
     }
 

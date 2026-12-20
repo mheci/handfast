@@ -14,7 +14,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use handfast_proto::DeviceId;
 use handfast_runtime::{PluginAction, SftpCredentials};
@@ -168,6 +168,34 @@ pub fn next_adaptive_poll_delay(
         Duration::from_secs(4)
     };
     clamped_base.max(floor)
+}
+
+/// Compute the backoff cooldown before retrying an automatic daemon start after
+/// `consecutive_failures` failed attempts (`3s -> 10s -> 30s`).
+#[must_use]
+pub const fn auto_start_retry_delay(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::from_secs(3),
+        1 => Duration::from_secs(10),
+        _ => Duration::from_secs(30),
+    }
+}
+
+/// Return `true` when the GUI worker should automatically start a stopped daemon:
+/// enabled by default while the app is running unless the user explicitly stopped
+/// the daemon, a spawned daemon child is already live, or the retry cooldown has
+/// not yet elapsed.
+#[must_use]
+pub fn should_auto_start_daemon(
+    user_stopped: bool,
+    has_live_child: bool,
+    next_allowed_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if user_stopped || has_live_child {
+        return false;
+    }
+    next_allowed_at.is_none_or(|allowed| now >= allowed)
 }
 
 /// Snapshot of host autostart registration and firewall status queried off-thread.
@@ -566,6 +594,9 @@ struct WorkerRuntime<'a> {
     cached_snapshot: Option<Box<GuiSnapshot>>,
     last_non_running: Option<DaemonState>,
     idle_streak: u32,
+    user_stopped_daemon: bool,
+    consecutive_auto_start_failures: u32,
+    next_auto_start_at: Option<Instant>,
     batch_cancel: Arc<AtomicBool>,
     updates: &'a Sender<WorkerUpdate>,
     on_wake: &'a Option<Arc<dyn Fn() + Send + Sync>>,
@@ -586,6 +617,8 @@ impl WorkerRuntime<'_> {
 
         match self.control.gui_snapshot_if_changed(self.last_revision) {
             Ok(res) if !res.changed && self.cached_snapshot.is_some() => {
+                self.consecutive_auto_start_failures = 0;
+                self.next_auto_start_at = None;
                 self.idle_streak = self.idle_streak.saturating_add(1);
                 if let Some(cached) = self.cached_snapshot.as_mut() {
                     let prev_minute = cached.status.uptime_secs / 60;
@@ -606,6 +639,8 @@ impl WorkerRuntime<'_> {
                         Err(err) => return self.emit_non_running(err, alerted_pairings),
                     },
                 };
+                self.consecutive_auto_start_failures = 0;
+                self.next_auto_start_at = None;
                 self.idle_streak = 0;
                 self.last_non_running = None;
                 self.last_revision = (res.revision > 0).then_some(res.revision);
@@ -625,21 +660,63 @@ impl WorkerRuntime<'_> {
         }
     }
 
+    fn ensure_daemon_running(&mut self, now: Instant) {
+        if !should_auto_start_daemon(
+            self.user_stopped_daemon,
+            self.child.is_some(),
+            self.next_auto_start_at,
+            now,
+        ) {
+            return;
+        }
+        self.next_auto_start_at = Some(now + auto_start_retry_delay(0));
+        match spawn_daemon(self.exe, self.data_dir) {
+            Ok(spawned) => {
+                self.child = Some(spawned);
+                self.consecutive_auto_start_failures = 0;
+                self.idle_streak = 0;
+            }
+            Err(error) => {
+                self.consecutive_auto_start_failures =
+                    self.consecutive_auto_start_failures.saturating_add(1);
+                self.next_auto_start_at =
+                    Some(now + auto_start_retry_delay(self.consecutive_auto_start_failures));
+                if self.consecutive_auto_start_failures == 1 {
+                    let _ = send_update(
+                        self.updates,
+                        self.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Start Failed".to_string(),
+                            message: format!("Cannot start daemon: {error}"),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn emit_non_running(
         &mut self,
         err: ControlError,
         alerted_pairings: &mut BTreeSet<(String, String)>,
     ) -> bool {
+        let not_running = matches!(err, ControlError::NotRunning);
         self.idle_streak = self.idle_streak.saturating_add(1);
         self.last_revision = None;
         self.cached_snapshot = None;
         alerted_pairings.clear();
         let next = reduce_snapshot(Err(err));
-        if self.last_non_running.as_ref() == Some(&next) {
-            return true;
+        let ok = if self.last_non_running.as_ref() == Some(&next) {
+            true
+        } else {
+            self.last_non_running = Some(next.clone());
+            send_update(self.updates, self.on_wake, WorkerUpdate::State(next))
+        };
+        if ok && not_running {
+            self.ensure_daemon_running(Instant::now());
         }
-        self.last_non_running = Some(next.clone());
-        send_update(self.updates, self.on_wake, WorkerUpdate::State(next))
+        ok
     }
 
     fn current_poll_delay(&self) -> Duration {
@@ -698,6 +775,9 @@ fn worker_loop(
         cached_snapshot: None,
         last_non_running: None,
         idle_streak: 0,
+        user_stopped_daemon: false,
+        consecutive_auto_start_failures: 0,
+        next_auto_start_at: None,
         batch_cancel: Arc::new(AtomicBool::new(false)),
         updates,
         on_wake: &on_wake,
@@ -726,6 +806,9 @@ fn worker_loop(
 fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
     match cmd {
         WorkerCommand::Start => {
+            rt.user_stopped_daemon = false;
+            rt.consecutive_auto_start_failures = 0;
+            rt.next_auto_start_at = None;
             rt.reset_revision();
             if let Some(spawned) = rt.child.as_mut() {
                 if !matches!(spawned.try_wait(), Ok(None)) {
@@ -733,6 +816,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                 }
             }
             if rt.child.is_none() && rt.control.status().is_err() {
+                rt.next_auto_start_at = Some(Instant::now() + auto_start_retry_delay(0));
                 match spawn_daemon(rt.exe, rt.data_dir) {
                     Ok(spawned) => {
                         rt.child = Some(spawned);
@@ -761,6 +845,9 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             }
         }
         WorkerCommand::Stop => {
+            rt.user_stopped_daemon = true;
+            rt.consecutive_auto_start_failures = 0;
+            rt.next_auto_start_at = None;
             rt.reset_revision();
             match rt.control.shutdown() {
                 Ok(()) => {
@@ -788,6 +875,9 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             }
         }
         WorkerCommand::Restart => {
+            rt.user_stopped_daemon = false;
+            rt.consecutive_auto_start_failures = 0;
+            rt.next_auto_start_at = None;
             rt.reset_revision();
             let _ = rt.control.shutdown();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1646,6 +1736,84 @@ mod tests {
         assert!(expanded.skipped_non_files >= 1);
         assert!(expanded.files[0].ends_with("file_000.bin"));
         assert!(expanded.files[99].ends_with("file_099.bin"));
+    }
+
+    #[test]
+    fn auto_start_policy_runs_by_default_respects_explicit_stop_and_backs_off() {
+        let t0 = Instant::now();
+        assert_eq!(auto_start_retry_delay(0), Duration::from_secs(3));
+        assert_eq!(auto_start_retry_delay(1), Duration::from_secs(10));
+        assert_eq!(auto_start_retry_delay(2), Duration::from_secs(30));
+        assert_eq!(auto_start_retry_delay(9), Duration::from_secs(30));
+
+        // Running by default when not explicitly stopped and no child is alive.
+        assert!(should_auto_start_daemon(false, false, None, t0));
+        // Explicitly stopped suppresses automatic restarts.
+        assert!(!should_auto_start_daemon(true, false, None, t0));
+        // Already-spawned child prevents duplicate spawns.
+        assert!(!should_auto_start_daemon(false, true, None, t0));
+        // Cooldown suppresses retries until elapsed, then allows retry.
+        let allowed_at = t0 + Duration::from_secs(3);
+        assert!(!should_auto_start_daemon(
+            false,
+            false,
+            Some(allowed_at),
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(should_auto_start_daemon(
+            false,
+            false,
+            Some(allowed_at),
+            allowed_at
+        ));
+    }
+
+    #[test]
+    fn stop_command_latches_explicit_stop_until_start_or_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let control = ControlClient::new(dir.path().to_path_buf()).expect("control client");
+        let (updates, _update_rx) = mpsc::channel();
+        let on_wake = None;
+        let fake_exe = dir.path().join("nonexistent-handfast-bin");
+        let mut rt = WorkerRuntime {
+            exe: &fake_exe,
+            data_dir: dir.path(),
+            control: &control,
+            child: None,
+            poll_interval: Duration::from_secs(1),
+            window_hidden: false,
+            desktop_alerts: false,
+            last_revision: None,
+            cached_snapshot: None,
+            last_non_running: None,
+            idle_streak: 0,
+            user_stopped_daemon: false,
+            consecutive_auto_start_failures: 0,
+            next_auto_start_at: None,
+            batch_cancel: Arc::new(AtomicBool::new(false)),
+            updates: &updates,
+            on_wake: &on_wake,
+        };
+
+        assert!(!rt.user_stopped_daemon);
+
+        // Explicit Stop latches user_stopped_daemon and blocks auto-start supervision.
+        handle_command(&mut rt, WorkerCommand::Stop);
+        assert!(rt.user_stopped_daemon);
+        rt.ensure_daemon_running(Instant::now());
+        assert_eq!(rt.consecutive_auto_start_failures, 0);
+        assert!(rt.next_auto_start_at.is_none());
+
+        // Explicit Start clears user_stopped_daemon so supervision resumes.
+        handle_command(&mut rt, WorkerCommand::Start);
+        assert!(!rt.user_stopped_daemon);
+
+        // With user_stopped_daemon cleared and nonexistent binary, ensure_daemon_running
+        // attempts spawn once (after cooldown expires) and backs off on failure.
+        let later = Instant::now() + Duration::from_secs(5);
+        rt.ensure_daemon_running(later);
+        assert_eq!(rt.consecutive_auto_start_failures, 1);
+        assert!(rt.next_auto_start_at.is_some());
     }
 
     #[test]

@@ -883,17 +883,6 @@ fn render_gui_prefs_card(app: &HandfastApp, k: &Kit) -> El {
         ))
         .child(setting_toggle_row(
             k,
-            "prefs-auto-start-daemon",
-            "Auto-Start Daemon on GUI Launch",
-            "Spawn handfast daemon automatically if not already running",
-            p.auto_start_daemon,
-            |s: &mut HandfastApp| {
-                s.prefs.auto_start_daemon = !s.prefs.auto_start_daemon;
-                s.save_prefs();
-            },
-        ))
-        .child(setting_toggle_row(
-            k,
             "prefs-desktop-alerts",
             "Desktop Pairing & Alert Notifications",
             "Emit desktop notifications when new SAS pairing requests arrive",

@@ -151,6 +151,8 @@ pub struct HandfastApp {
     pub window_visible: bool,
     /// Set to `true` once an explicit quit has been requested.
     pub quitting: bool,
+    /// `true` only when the user explicitly stopped the daemon via the UI or system tray.
+    pub daemon_explicitly_stopped: bool,
     /// Whether an external OS file drag is hovering over the window.
     pub file_drag_hover: bool,
     /// Number of files carried by an active OS file drag hover.
@@ -331,9 +333,9 @@ pub fn run_with_options(data_dir: PathBuf, hide_console: bool, cli_minimized: bo
     if !initial_visible {
         let _ = commands.send(WorkerCommand::SetWindowHidden(true));
     }
-    if prefs.auto_start_daemon {
-        let _ = commands.send(WorkerCommand::Start);
-    }
+    // Always ensure the background daemon is running by default while the app is open;
+    // the worker keeps it running until the user explicitly sends WorkerCommand::Stop.
+    let _ = commands.send(WorkerCommand::Start);
 
     let mut toasts = ToastManager::new();
     for warning in startup_warnings {
@@ -443,6 +445,7 @@ impl HandfastApp {
             waker: None,
             window_visible: init.window_visible,
             quitting: false,
+            daemon_explicitly_stopped: false,
             file_drag_hover: false,
             hovered_file_count: 0,
             pending_clipboard_copy: None,
@@ -512,6 +515,24 @@ impl HandfastApp {
     /// Send one [`WorkerCommand`] to the background control worker.
     pub fn send(&self, command: WorkerCommand) {
         let _ = self.commands.send(command);
+    }
+
+    /// Start the daemon and re-enable automatic daemon supervision while the app is running.
+    pub fn request_start_daemon(&mut self) {
+        self.daemon_explicitly_stopped = false;
+        self.send(WorkerCommand::Start);
+    }
+
+    /// Explicitly stop the daemon and suppress automatic restarts until the user starts it again.
+    pub fn request_stop_daemon(&mut self) {
+        self.daemon_explicitly_stopped = true;
+        self.send(WorkerCommand::Stop);
+    }
+
+    /// Restart the daemon and keep automatic daemon supervision active.
+    pub fn request_restart_daemon(&mut self) {
+        self.daemon_explicitly_stopped = false;
+        self.send(WorkerCommand::Restart);
     }
 
     /// Send a batch of [`WorkerCommand`]s in order.
@@ -1190,10 +1211,10 @@ impl HandfastApp {
                 self.set_window_visible(false);
             }
             TrayEvent::StartDaemon => {
-                self.send(WorkerCommand::Start);
+                self.request_start_daemon();
             }
             TrayEvent::StopDaemon => {
-                self.send(WorkerCommand::Stop);
+                self.request_stop_daemon();
             }
             TrayEvent::OpenIncoming => {
                 if let Some(t) = tx {
@@ -1521,7 +1542,7 @@ impl HandfastApp {
                 Button::new("Start Daemon")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press(|app: &mut Self, _tx: &mut Tx| app.send(WorkerCommand::Start))
+                    .on_press(|app: &mut Self, _tx: &mut Tx| app.request_start_daemon())
                     .build(k)
                     .key("toolbar-start-daemon"),
             );
@@ -1531,7 +1552,7 @@ impl HandfastApp {
                     Button::new("Stop")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press(|app: &mut Self, _tx: &mut Tx| app.send(WorkerCommand::Stop))
+                        .on_press(|app: &mut Self, _tx: &mut Tx| app.request_stop_daemon())
                         .build(k)
                         .key("toolbar-stop-daemon"),
                 )
@@ -1539,7 +1560,7 @@ impl HandfastApp {
                     Button::new("Restart")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(|app: &mut Self, _tx: &mut Tx| app.send(WorkerCommand::Restart))
+                        .on_press(|app: &mut Self, _tx: &mut Tx| app.request_restart_daemon())
                         .build(k)
                         .key("toolbar-restart-daemon"),
                 );
@@ -2710,11 +2731,23 @@ mod tests {
         assert!(rt.state.prefs.advanced_mode);
         assert!(GuiPrefs::load_or_default(dir.path()).0.advanced_mode);
 
-        // Toolbar Stop & Restart buttons dispatch their respective worker commands.
+        // Toolbar Stop & Restart buttons dispatch their respective worker commands
+        // and update daemon_explicitly_stopped accurately.
+        assert!(!rt.state.daemon_explicitly_stopped);
         rt.click("toolbar-stop-daemon");
+        assert!(rt.state.daemon_explicitly_stopped);
         assert_eq!(cmd_rx.try_recv(), Ok(WorkerCommand::Stop));
         rt.click("toolbar-restart-daemon");
+        assert!(!rt.state.daemon_explicitly_stopped);
         assert_eq!(cmd_rx.try_recv(), Ok(WorkerCommand::Restart));
+
+        // Tray StopDaemon latches explicit stop; tray StartDaemon clears it.
+        rt.state.apply_tray_event(TrayEvent::StopDaemon, None);
+        assert!(rt.state.daemon_explicitly_stopped);
+        assert_eq!(cmd_rx.try_recv(), Ok(WorkerCommand::Stop));
+        rt.state.apply_tray_event(TrayEvent::StartDaemon, None);
+        assert!(!rt.state.daemon_explicitly_stopped);
+        assert_eq!(cmd_rx.try_recv(), Ok(WorkerCommand::Start));
 
         // File & URL/text drag-and-drop jump to Share and dispatch exact actions.
         let sample_file = dir.path().join("photo.png");

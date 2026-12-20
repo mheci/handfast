@@ -1,3 +1,4 @@
+using Handfast.WinUI.Controls;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -7,12 +8,86 @@ using System.IO;
 using System.Runtime;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
+using Color = Windows.UI.Color;
 
 namespace Handfast.WinUI.Interop;
 
 /// <summary>
+/// Resolved WinUI 3 <see cref="AppWindowTitleBar"/> foreground and caption-button colors.
+/// </summary>
+public readonly record struct TitleBarColors(
+    Color ForegroundColor,
+    Color InactiveForegroundColor,
+    Color ButtonForegroundColor,
+    Color ButtonBackgroundColor,
+    Color ButtonHoverForegroundColor,
+    Color ButtonHoverBackgroundColor,
+    Color ButtonPressedForegroundColor,
+    Color ButtonPressedBackgroundColor,
+    Color ButtonInactiveForegroundColor,
+    Color ButtonInactiveBackgroundColor);
+
+/// <summary>
+/// Pure theme resolver for WinUI 3 extended title-bar caption buttons so Minimize, Maximize,
+/// and Close glyphs maintain high contrast across Light, Dark, Follow-System, and High-Contrast modes.
+/// </summary>
+public static class TitleBarPalette
+{
+    /// <summary>
+    /// Resolve the effective Light/Dark theme from the window's requested and actual themes.
+    /// </summary>
+    public static ElementTheme ResolveEffectiveTheme(ElementTheme requested, ElementTheme actual) =>
+        requested switch
+        {
+            ElementTheme.Light => ElementTheme.Light,
+            ElementTheme.Dark => ElementTheme.Dark,
+            _ => actual == ElementTheme.Light ? ElementTheme.Light : ElementTheme.Dark,
+        };
+
+    /// <summary>
+    /// Compute Fluent 2 title-bar caption button colors for <paramref name="effectiveTheme"/>,
+    /// returning <see langword="null"/> in Windows High Contrast mode so OS contrast colors apply.
+    /// </summary>
+    public static TitleBarColors? Resolve(ElementTheme effectiveTheme, bool highContrast)
+    {
+        if (highContrast)
+        {
+            return null;
+        }
+
+        if (effectiveTheme == ElementTheme.Light)
+        {
+            return new TitleBarColors(
+                ForegroundColor: Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A),
+                InactiveForegroundColor: Color.FromArgb(0x88, 0x1A, 0x1A, 0x1A),
+                ButtonForegroundColor: Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A),
+                ButtonBackgroundColor: Colors.Transparent,
+                ButtonHoverForegroundColor: Colors.Black,
+                ButtonHoverBackgroundColor: Color.FromArgb(0x0F, 0x00, 0x00, 0x00),
+                ButtonPressedForegroundColor: Color.FromArgb(0xA6, 0x00, 0x00, 0x00),
+                ButtonPressedBackgroundColor: Color.FromArgb(0x0A, 0x00, 0x00, 0x00),
+                ButtonInactiveForegroundColor: Color.FromArgb(0x88, 0x1A, 0x1A, 0x1A),
+                ButtonInactiveBackgroundColor: Colors.Transparent);
+        }
+
+        return new TitleBarColors(
+            ForegroundColor: Colors.White,
+            InactiveForegroundColor: Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF),
+            ButtonForegroundColor: Colors.White,
+            ButtonBackgroundColor: Colors.Transparent,
+            ButtonHoverForegroundColor: Colors.White,
+            ButtonHoverBackgroundColor: Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF),
+            ButtonPressedForegroundColor: Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF),
+            ButtonPressedBackgroundColor: Color.FromArgb(0x0B, 0xFF, 0xFF, 0xFF),
+            ButtonInactiveForegroundColor: Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF),
+            ButtonInactiveBackgroundColor: Colors.Transparent);
+    }
+}
+
+/// <summary>
 /// Win32 / AppWindow interop helpers for WinUI 3 window sizing, icon setup,
-/// single-instance activation, close-to-tray hide/show, and WinRT picker HWND wiring.
+/// title-bar caption theming, single-instance activation, close-to-tray hide/show,
+/// and WinRT picker HWND wiring.
 /// </summary>
 public static partial class WindowInterop
 {
@@ -20,6 +95,8 @@ public static partial class WindowInterop
     private const uint WmNcDestroy = 0x0082;
     private const int SwRestore = 9;
     private const int SwShow = 5;
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
     private const nuint MinSizeSubclassId = 0x4846_4D49; // "HFMI"
 
     private delegate nint SubclassProc(
@@ -62,6 +139,66 @@ public static partial class WindowInterop
         if (File.Exists(iconPath))
         {
             GetAppWindow(window).SetIcon(iconPath);
+        }
+    }
+
+    /// <summary>
+    /// Synchronize the WinUI 3 <see cref="AppWindowTitleBar"/> caption button colors and Win32 DWM
+    /// dark/light frame attribute so window controls never blend into the title bar when switching
+    /// between Dark, Light, and Follow-System themes.
+    /// </summary>
+    public static void ApplyTitleBarTheme(Window window, ElementTheme requestedTheme, ElementTheme actualTheme)
+    {
+        ElementTheme effective = TitleBarPalette.ResolveEffectiveTheme(requestedTheme, actualTheme);
+        bool useDarkMode = effective != ElementTheme.Light;
+
+        nint hwnd = GetHwnd(window);
+        if (hwnd != 0)
+        {
+            int darkValue = useDarkMode ? 1 : 0;
+            int hr = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref darkValue, sizeof(int));
+            if (hr != 0)
+            {
+                _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeBefore20H1, ref darkValue, sizeof(int));
+            }
+        }
+
+        if (!AppWindowTitleBar.IsCustomizationSupported())
+        {
+            return;
+        }
+
+        AppWindowTitleBar titleBar = GetAppWindow(window).TitleBar;
+        TitleBarColors? colors = TitleBarPalette.Resolve(effective, SemanticPalette.IsHighContrast);
+        if (colors is TitleBarColors c)
+        {
+            titleBar.BackgroundColor = Colors.Transparent;
+            titleBar.InactiveBackgroundColor = Colors.Transparent;
+            titleBar.ForegroundColor = c.ForegroundColor;
+            titleBar.InactiveForegroundColor = c.InactiveForegroundColor;
+            titleBar.ButtonForegroundColor = c.ButtonForegroundColor;
+            titleBar.ButtonBackgroundColor = c.ButtonBackgroundColor;
+            titleBar.ButtonHoverForegroundColor = c.ButtonHoverForegroundColor;
+            titleBar.ButtonHoverBackgroundColor = c.ButtonHoverBackgroundColor;
+            titleBar.ButtonPressedForegroundColor = c.ButtonPressedForegroundColor;
+            titleBar.ButtonPressedBackgroundColor = c.ButtonPressedBackgroundColor;
+            titleBar.ButtonInactiveForegroundColor = c.ButtonInactiveForegroundColor;
+            titleBar.ButtonInactiveBackgroundColor = c.ButtonInactiveBackgroundColor;
+        }
+        else
+        {
+            titleBar.BackgroundColor = null;
+            titleBar.InactiveBackgroundColor = null;
+            titleBar.ForegroundColor = null;
+            titleBar.InactiveForegroundColor = null;
+            titleBar.ButtonForegroundColor = null;
+            titleBar.ButtonBackgroundColor = null;
+            titleBar.ButtonHoverForegroundColor = null;
+            titleBar.ButtonHoverBackgroundColor = null;
+            titleBar.ButtonPressedForegroundColor = null;
+            titleBar.ButtonPressedBackgroundColor = null;
+            titleBar.ButtonInactiveForegroundColor = null;
+            titleBar.ButtonInactiveBackgroundColor = null;
         }
     }
 
@@ -330,6 +467,13 @@ public static partial class WindowInterop
 
     [DllImport("kernel32.dll")]
     private static extern nint GetCurrentProcess();
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(
+        nint hwnd,
+        int dwAttribute,
+        ref int pvAttribute,
+        int cbAttribute);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

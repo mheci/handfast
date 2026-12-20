@@ -47,6 +47,9 @@ public sealed partial class MainWindow : Window
 
         _appWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
+        RootGrid.ActualThemeChanged += OnRootActualThemeChanged;
+        RootGrid.Loaded += OnRootLoaded;
+        SyncTitleBarTheme();
 
         _controller.StateChanged += RefreshShellChrome;
         _controller.UptimeChanged += RefreshUptimeOnly;
@@ -77,6 +80,7 @@ public sealed partial class MainWindow : Window
         ApplyElementTheme(FormattingHelpers.ThemeToElementTheme(_controller.Prefs.Theme));
         RootGrid.Visibility = Visibility.Visible;
         EnsureBackdropConfigured();
+        SyncTitleBarTheme();
         SelectNavItem(_controller.ActiveWorkspace);
         SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace));
         SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace));
@@ -108,6 +112,17 @@ public sealed partial class MainWindow : Window
         {
             RootGrid.RequestedTheme = theme;
         }
+        SyncTitleBarTheme(theme);
+    }
+
+    private void OnRootLoaded(object sender, RoutedEventArgs e) => SyncTitleBarTheme();
+
+    private void OnRootActualThemeChanged(FrameworkElement sender, object args) => SyncTitleBarTheme();
+
+    private void SyncTitleBarTheme(ElementTheme? requestedOverride = null)
+    {
+        ElementTheme requested = requestedOverride ?? RootGrid.RequestedTheme;
+        WindowInterop.ApplyTitleBarTheme(this, requested, RootGrid.ActualTheme);
     }
 
     private void ApplyWindowVisibility(bool visible)
@@ -120,6 +135,7 @@ public sealed partial class MainWindow : Window
         {
             RootGrid.Visibility = Visibility.Visible;
             EnsureBackdropConfigured();
+            SyncTitleBarTheme();
             EnsureWorkspacePageLoaded(_controller.ActiveWorkspace);
             RefreshShellChrome();
             WindowInterop.ShowAndActivate(this);
@@ -152,6 +168,8 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        RootGrid.ActualThemeChanged -= OnRootActualThemeChanged;
+        RootGrid.Loaded -= OnRootLoaded;
         _controller.StateChanged -= RefreshShellChrome;
         _controller.UptimeChanged -= RefreshUptimeOnly;
         _controller.ToastsChanged -= RebuildToastStack;

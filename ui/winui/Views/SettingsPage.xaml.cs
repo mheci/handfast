@@ -214,7 +214,6 @@ public sealed partial class SettingsPage : Page
 
         PrefCloseToTrayCheck.IsChecked = p.CloseToTray;
         PrefStartMinimizedCheck.IsChecked = p.StartMinimized;
-        PrefAutoStartDaemonCheck.IsChecked = p.AutoStartDaemon;
         PrefDesktopAlertsCheck.IsChecked = p.DesktopAlerts;
         PrefAdvancedModeSwitch.IsOn = p.AdvancedMode;
 
@@ -895,7 +894,7 @@ public sealed partial class SettingsPage : Page
         {
             CloseToTray = PrefCloseToTrayCheck.IsChecked == true,
             StartMinimized = PrefStartMinimizedCheck.IsChecked == true,
-            AutoStartDaemon = PrefAutoStartDaemonCheck.IsChecked == true,
+            AutoStartDaemon = true,
             DesktopAlerts = PrefDesktopAlertsCheck.IsChecked == true,
         };
         _ = _controller.UpdatePrefsAsync(next);

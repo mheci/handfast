@@ -51,10 +51,6 @@
                             Content="Start minimized in the system tray on launch"
                             Click="OnPrefCheckboxClicked" />
                         <CheckBox
-                            x:Name="PrefAutoStartDaemonCheck"
-                            Content="Automatically start the background daemon when opening Handfast"
-                            Click="OnPrefCheckboxClicked" />
-                        <CheckBox
                             x:Name="PrefDesktopAlertsCheck"
                             Content="Show alerts for incoming pairing requests"
                             Click="OnPrefCheckboxClicked" />
