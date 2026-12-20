@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -150,13 +152,26 @@ public static class FluentCardBuilder
     /// </summary>
     public static void ApplyResponsiveColumns(
         Grid grid,
-        IReadOnlyList<FrameworkElement> cells,
+        List<FrameworkElement> cells,
+        int columns,
+        double columnSpacing = 12,
+        double rowSpacing = 12) =>
+        ApplyResponsiveColumns(grid, CollectionsMarshal.AsSpan(cells), columns, columnSpacing, rowSpacing);
+
+    /// <summary>
+    /// Reflows <paramref name="cells"/> inside <paramref name="grid"/> into <paramref name="columns"/>
+    /// equal star columns and the required number of <c>Auto</c> rows without recreating child controls.
+    /// </summary>
+    [OverloadResolutionPriority(1)]
+    public static void ApplyResponsiveColumns(
+        Grid grid,
+        ReadOnlySpan<FrameworkElement> cells,
         int columns,
         double columnSpacing = 12,
         double rowSpacing = 12)
     {
         int colCount = Math.Max(1, columns);
-        int rowCount = cells.Count == 0 ? 1 : (cells.Count + colCount - 1) / colCount;
+        int rowCount = cells.Length == 0 ? 1 : (cells.Length + colCount - 1) / colCount;
 
         grid.ColumnSpacing = colCount > 1 ? columnSpacing : 0;
         grid.RowSpacing = rowCount > 1 ? rowSpacing : 0;
@@ -182,7 +197,7 @@ public static class FluentCardBuilder
             }
         }
 
-        for (int i = 0; i < cells.Count; i++)
+        for (int i = 0; i < cells.Length; i++)
         {
             FrameworkElement cell = cells[i];
             Grid.SetRow(cell, i / colCount);
@@ -200,21 +215,33 @@ public static class FluentCardBuilder
     /// and keyboard/filter strips never overflow or clip at narrow window widths.
     /// </summary>
     public static StackPanel BuildWrappedStrip(
-        IReadOnlyList<FrameworkElement> items,
+        List<FrameworkElement> items,
+        int itemsPerRow,
+        double itemSpacing = 8,
+        double rowSpacing = 6) =>
+        BuildWrappedStrip(CollectionsMarshal.AsSpan(items), itemsPerRow, itemSpacing, rowSpacing);
+
+    /// <summary>
+    /// Groups horizontal controls into multi-row wrapped horizontal strips so action toolbars
+    /// and keyboard/filter strips never overflow or clip at narrow window widths.
+    /// </summary>
+    [OverloadResolutionPriority(1)]
+    public static StackPanel BuildWrappedStrip(
+        ReadOnlySpan<FrameworkElement> items,
         int itemsPerRow,
         double itemSpacing = 8,
         double rowSpacing = 6)
     {
         int perRow = Math.Max(1, itemsPerRow);
         var outer = new StackPanel { Spacing = rowSpacing };
-        for (int idx = 0; idx < items.Count; idx += perRow)
+        for (int idx = 0; idx < items.Length; idx += perRow)
         {
             var row = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = itemSpacing,
             };
-            int end = Math.Min(items.Count, idx + perRow);
+            int end = Math.Min(items.Length, idx + perRow);
             for (int j = idx; j < end; j++)
             {
                 row.Children.Add(items[j]);
