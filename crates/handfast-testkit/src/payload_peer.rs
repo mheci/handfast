@@ -102,9 +102,14 @@ impl Default for PayloadSenderConfig {
     }
 }
 
+enum Listener {
+    Async(TcpListener),
+    Std(std::net::TcpListener),
+}
+
 /// A bound testkit payload sender. It is the TLS server.
 pub struct PayloadSender {
-    listener: TcpListener,
+    listener: Listener,
     config: PayloadSenderConfig,
     acceptor: TlsAcceptor,
     cert_der: Vec<u8>,
@@ -130,15 +135,33 @@ impl PayloadSender {
         let acceptor = TlsAcceptor::from(Arc::new(tls.server_config()?));
         let cert_der = tls.cert_der().to_vec();
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.bind_port.unwrap_or(0)));
-        let socket = TcpSocket::new_v4()?;
-        if let Some(buf) = config.socket_buffer_size {
+        let (port, bound_at, listener) = if let Some(buf) = config.socket_buffer_size {
+            // Use `TcpSocket` + BSD `accept()` rather than Mio's `AcceptEx` so
+            // the accepted stream inherits `SO_SNDBUF` / `SO_RCVBUF` on Windows
+            // Server (disabling Winsock Dynamic Send Buffering during stalls).
+            let socket = TcpSocket::new_v4()?;
+            #[cfg(unix)]
+            socket.set_reuseaddr(true)?;
             socket.set_send_buffer_size(buf)?;
             socket.set_recv_buffer_size(buf)?;
-        }
-        socket.bind(bind_addr)?;
-        let bound_at = Instant::now();
-        let listener = socket.listen(128)?;
-        let port = listener.local_addr()?.port();
+            socket.bind(bind_addr)?;
+            let bound_at = Instant::now();
+            let tokio_listener = socket.listen(128)?;
+            let port = tokio_listener.local_addr()?.port();
+            let std_listener = tokio_listener.into_std()?;
+            std_listener.set_nonblocking(true)?;
+            (port, bound_at, Listener::Std(std_listener))
+        } else {
+            let std_listener = std::net::TcpListener::bind(bind_addr)?;
+            let port = std_listener.local_addr()?.port();
+            let bound_at = Instant::now();
+            std_listener.set_nonblocking(true)?;
+            (
+                port,
+                bound_at,
+                Listener::Async(TcpListener::from_std(std_listener)?),
+            )
+        };
         let gate = if config.pause_second_until_first_completes {
             Some(Mutex::new(()))
         } else {
@@ -184,9 +207,31 @@ impl PayloadSender {
         if remaining.is_zero() {
             return Err(TestkitError::Timeout);
         }
-        let (tcp, _) = timeout(remaining, self.listener.accept())
-            .await
-            .map_err(|_| TestkitError::Timeout)??;
+        let tcp = match &self.listener {
+            Listener::Async(listener) => {
+                let (tcp, _) = timeout(remaining, listener.accept())
+                    .await
+                    .map_err(|_| TestkitError::Timeout)??;
+                tcp
+            }
+            Listener::Std(std_listener) => {
+                let (std_tcp, _) = timeout(remaining, async {
+                    loop {
+                        match std_listener.accept() {
+                            Ok(accepted) => break Ok(accepted),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(error) => break Err(error),
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| TestkitError::Timeout)??;
+                std_tcp.set_nonblocking(true)?;
+                TcpStream::from_std(std_tcp)?
+            }
+        };
         tcp.set_nodelay(true)?;
         let stream = timeout(self.config.idle_timeout, self.acceptor.accept(tcp))
             .await

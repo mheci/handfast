@@ -917,8 +917,20 @@ fn free_payload_port() -> u16 {
 }
 
 fn occupy_payload_ports() -> Vec<std::net::TcpListener> {
+    let deadline = Instant::now() + Duration::from_secs(3);
     (PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX)
-        .map(|port| std::net::TcpListener::bind(("0.0.0.0", port)).expect("occupy a payload port"))
+        .map(|port| loop {
+            match std::net::TcpListener::bind(("0.0.0.0", port)) {
+                Ok(listener) => break listener,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(error) => panic!("occupy payload port {port}: {error}"),
+            }
+        })
         .collect()
 }
 
