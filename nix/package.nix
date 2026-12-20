@@ -30,7 +30,11 @@ rustPlatform.buildRustPackage {
   pname = "handfast";
   version = cargoToml.workspace.package.version;
 
-  src = lib.cleanSource ./..;
+  src = lib.cleanSourceWith {
+    src = ./..;
+    filter =
+      path: type: lib.cleanSourceFilter path type && builtins.baseNameOf (toString path) != "flake.lock";
+  };
 
   cargoLock = {
     lockFile = ../Cargo.lock;
@@ -39,6 +43,8 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [
     "-p"
     "handfast-daemon"
+    "--bin"
+    "handfast"
   ];
   buildFeatures = [ "gui" ];
 
