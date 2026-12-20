@@ -18,6 +18,7 @@ const GDBUS: &str = "gdbus";
 const MAX_PEER_ID_BYTES: usize = 512;
 const MAX_TRACKED_IDS: usize = 1024;
 const REPLACE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Output captured from a finished command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +56,15 @@ pub struct TokioCommandRunner;
 #[async_trait]
 impl CommandRunner for TokioCommandRunner {
     async fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = tokio::process::Command::new(program)
-            .kill_on_drop(true)
-            .args(args)
-            .output()
-            .await?;
+        let output = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::process::Command::new(program)
+                .kill_on_drop(true)
+                .args(args)
+                .output(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
         Ok(CommandOutput {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),

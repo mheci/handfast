@@ -511,7 +511,11 @@ ExecStart={} daemon --data-dir {} --log-file {}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target
@@ -1138,7 +1142,11 @@ ExecStart=/opt/handfast/handfast daemon --data-dir /home/me/.local/share/handfas
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target

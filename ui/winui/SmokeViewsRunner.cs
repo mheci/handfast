@@ -1,6 +1,7 @@
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Windows.Graphics;
 
 namespace Handfast.WinUI;
@@ -326,15 +327,21 @@ internal static class SmokeViewsRunner
             await YieldLayoutAsync(window, "Populated snapshot loaded");
             VerifyToastWrapping(window);
             VerifyStatusPillDescenderBounds(window);
+            VerifyShellAccessibilityMetadata(window);
 
-            // Exercise both AdvancedMode=false & true, Dark & Light themes, Wide & Narrow (640x500)
+            // Exercise AdvancedMode=false & true, Dark / Light / System (Default) themes,
+            // and 640x500 / 900x640 / 1280x800 / 1440x900 responsive viewports!
             foreach (bool advanced in new[] { false, true })
             {
                 await controller.SetAdvancedModeAsync(advanced);
-                foreach (string theme in new[] { "dark", "light" })
+                foreach (string theme in new[] { "dark", "light", "system" })
                 {
                     await controller.UpdatePrefsAsync(controller.Prefs with { Theme = theme, AdvancedMode = advanced });
-                    foreach ((int w, int h) in new[] { (1180, 780), (640, 500) })
+                    (int Width, int Height)[] viewports = theme == "dark"
+                        ? [(1280, 800), (640, 500), (900, 640), (1440, 900)]
+                        : [(1280, 800), (640, 500)];
+
+                    foreach ((int w, int h) in viewports)
                     {
                         AppWindowMoveOffscreen(window, w, h);
 
@@ -345,6 +352,7 @@ internal static class SmokeViewsRunner
                                 controller.NavigateTo(ws);
                                 return Task.CompletedTask;
                             });
+                            VerifyNoHorizontalOverflow(window, $"{ws}@{w}x{h}/{theme}/adv={advanced}");
 
                             if (ws == NavWorkspace.Messaging)
                             {
@@ -371,6 +379,7 @@ internal static class SmokeViewsRunner
                             }
                             else if (ws == NavWorkspace.RemoteInput)
                             {
+                                VerifyRemoteInputAccessibility(window);
                                 await StepAsync(window, $"RemoteInput -> PresenterMode ({w}x{h})", () =>
                                 {
                                     controller.PresenterMode = true;
@@ -381,13 +390,7 @@ internal static class SmokeViewsRunner
                             }
                             else if (ws == NavWorkspace.Plugins)
                             {
-                                await StepAsync(window, $"Plugins -> DeviceScope ({w}x{h})", () =>
-                                {
-                                    controller.PluginScopeDeviceId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
-                                    controller.NotifyViewMutated();
-                                    return Task.CompletedTask;
-                                });
-                                controller.PluginScopeDeviceId = null;
+                                await VerifyPluginsSearchAndScopeAsync(window, controller, w, h);
                             }
                         }
                     }
@@ -405,7 +408,7 @@ internal static class SmokeViewsRunner
             if (errors.Count == 0)
             {
                 Program.ExitCode = 0;
-                string passMsg = "[smoke-views] PASS: All 8 WinUI 3 workspaces, sub-tabs, themes, Advanced modes, and 640x500..1180x780 layouts rendered with 0 XAML/UI exceptions.";
+                string passMsg = "[smoke-views] PASS: All 8 WinUI 3 workspaces, sub-tabs, Dark/Light/System themes, Advanced modes, plugin search filtering, accessibility labels, and 640x500..1440x900 layouts rendered with 0 XAML/UI exceptions.";
                 reportLines.Add(passMsg);
                 Console.WriteLine(passMsg);
             }
@@ -539,6 +542,135 @@ internal static class SmokeViewsRunner
                     new InvalidOperationException(
                         $"StatusPill ('{sampleText}', {tone}) DesiredSize.Height={sample.DesiredSize.Height:0.00} (< 16.0)."));
             }
+        }
+    }
+
+    private static async Task VerifyPluginsSearchAndScopeAsync(
+        MainWindow window,
+        AppController controller,
+        int w,
+        int h)
+    {
+        // 1. Device scope switch
+        await StepAsync(window, $"Plugins -> DeviceScope ({w}x{h})", () =>
+        {
+            controller.PluginScopeDeviceId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+            controller.NotifyViewMutated();
+            return Task.CompletedTask;
+        });
+
+        // 2. Search filter narrows rendered plugin rows to "share"
+        await StepAsync(window, $"Plugins -> Search('share') ({w}x{h})", () =>
+        {
+            controller.PluginsSearch = "share";
+            controller.NotifyViewMutated();
+            return Task.CompletedTask;
+        });
+
+        if (window.Content is FrameworkElement root
+            && root.FindName("WorkspaceFrame") is Microsoft.UI.Xaml.Controls.Frame frame
+            && frame.Content is FrameworkElement page)
+        {
+            if (page.FindName("PluginsListPanel") is Microsoft.UI.Xaml.Controls.StackPanel listPanel
+                && listPanel.Children.Count != 1)
+            {
+                App.RecordSmokeError(
+                    "VerifyPluginsSearch",
+                    new InvalidOperationException(
+                        $"Expected 1 matching plugin card for 'share', found {listPanel.Children.Count}."));
+            }
+
+            // 3. Unmatched query reveals NoMatchingPluginsCard cleanly
+            await StepAsync(window, $"Plugins -> Search('__no_such_plugin__') ({w}x{h})", () =>
+            {
+                controller.PluginsSearch = "__no_such_plugin__";
+                controller.NotifyViewMutated();
+                return Task.CompletedTask;
+            });
+
+            if (page.FindName("NoMatchingPluginsCard") is FrameworkElement emptyCard
+                && emptyCard.Visibility != Visibility.Visible)
+            {
+                App.RecordSmokeError(
+                    "VerifyPluginsSearchEmptyState",
+                    new InvalidOperationException("Expected NoMatchingPluginsCard to be Visible on empty filter match."));
+            }
+        }
+
+        // Restore clean state
+        controller.PluginsSearch = string.Empty;
+        controller.PluginScopeDeviceId = null;
+        await StepAsync(window, $"Plugins -> ResetSearch ({w}x{h})", () =>
+        {
+            controller.NotifyViewMutated();
+            return Task.CompletedTask;
+        });
+    }
+
+    private static void VerifyShellAccessibilityMetadata(MainWindow window)
+    {
+        if (window.Content is not FrameworkElement root)
+        {
+            return;
+        }
+
+        string[] namedShellElements =
+        [
+            "TargetDeviceCombo",
+            "RefreshButton",
+            "DaemonToggleButton",
+            "AdvancedModeButton",
+            "ThemeCycleButton",
+            "HideToTrayButton",
+            "QuitAppButton",
+            "TitleDaemonPill",
+            "TopBarBatteryGauge",
+        ];
+
+        foreach (string elementName in namedShellElements)
+        {
+            if (root.FindName(elementName) is DependencyObject obj
+                && string.IsNullOrWhiteSpace(AutomationProperties.GetName(obj)))
+            {
+                App.RecordSmokeError(
+                    "VerifyShellAccessibilityMetadata",
+                    new InvalidOperationException($"Missing AutomationProperties.Name on shell control '{elementName}'."));
+            }
+        }
+    }
+
+    private static void VerifyRemoteInputAccessibility(MainWindow window)
+    {
+        if (window.Content is FrameworkElement root
+            && root.FindName("WorkspaceFrame") is Microsoft.UI.Xaml.Controls.Frame frame
+            && frame.Content is FrameworkElement page
+            && page.FindName("PadSurface") is Controls.TouchpadSurface pad)
+        {
+            if (!pad.IsTabStop || string.IsNullOrWhiteSpace(AutomationProperties.GetName(pad)))
+            {
+                App.RecordSmokeError(
+                    "VerifyRemoteInputAccessibility",
+                    new InvalidOperationException("TouchpadSurface must be keyboard-focusable (IsTabStop=true) with AutomationProperties.Name."));
+            }
+        }
+    }
+
+    private static void VerifyNoHorizontalOverflow(MainWindow window, string context)
+    {
+        if (window.Content is not FrameworkElement root
+            || root.FindName("WorkspaceFrame") is not Microsoft.UI.Xaml.Controls.Frame frame
+            || frame.Content is not FrameworkElement page
+            || page.FindName("PageScroller") is not Microsoft.UI.Xaml.Controls.ScrollViewer scroller)
+        {
+            return;
+        }
+
+        if (scroller.ViewportWidth > 0 && scroller.ExtentWidth > scroller.ViewportWidth + 2.0)
+        {
+            App.RecordSmokeError(
+                $"VerifyNoHorizontalOverflow({context})",
+                new InvalidOperationException(
+                    $"Horizontal overflow detected on {context}: ExtentWidth={scroller.ExtentWidth:0.0} > ViewportWidth={scroller.ViewportWidth:0.0}."));
         }
     }
 

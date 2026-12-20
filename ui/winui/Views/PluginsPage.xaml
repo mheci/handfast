@@ -61,6 +61,8 @@
                                     Click="OnGlobalScopeClicked" />
                                 <ComboBox
                                     x:Name="DeviceScopeCombo"
+                                    AutomationProperties.Name="Feature scope paired device selector"
+                                    ToolTipService.ToolTip="Choose a specific paired device to customize per-device features"
                                     Grid.Row="0"
                                     Grid.Column="2"
                                     MinWidth="170"
@@ -93,12 +95,15 @@
                             </Grid.ColumnDefinitions>
                             <TextBox
                                 x:Name="PluginSearchBox"
+                                AutomationProperties.Name="Filter KDE Connect features by name or description"
                                 PlaceholderText="Filter features by name or description..."
                                 TextChanged="OnPluginSearchChanged" />
                             <Button
                                 x:Name="ClearPluginSearchBtn"
                                 Grid.Column="1"
                                 Content="Clear"
+                                AutomationProperties.Name="Clear feature search filter"
+                                ToolTipService.ToolTip="Clear feature search filter"
                                 Visibility="Collapsed"
                                 Click="OnClearPluginSearchClicked" />
                         </Grid>

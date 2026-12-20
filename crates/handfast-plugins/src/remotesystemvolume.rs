@@ -162,6 +162,14 @@ impl Plugin for RemoteSystemVolumePlugin {
         !self.pending.is_empty()
     }
 
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::time::Duration::ZERO)
+        }
+    }
+
     fn has_telemetry(&self) -> bool {
         true
     }

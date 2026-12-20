@@ -599,36 +599,58 @@ const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 /// a transfer by at most this long.
 const PROGRESS_FINISH_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Byte step between clock checks when a progress channel is active, avoiding
+/// a clock syscall on every I/O chunk while preserving 500 ms responsiveness.
+const PROGRESS_CLOCK_CHECK_STEP: u64 = 512 * 1024;
+
 /// One progress update per `PROGRESS_INTERVAL` or `PROGRESS_STEP`, plus the
 /// exact final byte count.
 struct ProgressThrottle {
     sender: Option<mpsc::Sender<u64>>,
     attempted: u64,
+    last_clock_bytes: u64,
     sent: u64,
-    last_at: Instant,
+    last_at: Option<Instant>,
 }
 
 impl ProgressThrottle {
     fn new(sender: Option<&mpsc::Sender<u64>>) -> Self {
+        let sender = sender.cloned();
+        let last_at = if sender.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         Self {
-            sender: sender.cloned(),
+            sender,
             attempted: 0,
+            last_clock_bytes: 0,
             sent: 0,
-            last_at: Instant::now(),
+            last_at,
         }
     }
 
+    #[inline]
     fn update(&mut self, bytes: u64) {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        if bytes.saturating_sub(self.attempted) < PROGRESS_STEP
-            && self.last_at.elapsed() < PROGRESS_INTERVAL
-        {
-            return;
+        let since_attempted = bytes.saturating_sub(self.attempted);
+        if since_attempted < PROGRESS_STEP {
+            if bytes.saturating_sub(self.last_clock_bytes) < PROGRESS_CLOCK_CHECK_STEP {
+                return;
+            }
+            self.last_clock_bytes = bytes;
+            if self
+                .last_at
+                .is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL)
+            {
+                return;
+            }
         }
         self.attempted = bytes;
-        self.last_at = Instant::now();
+        self.last_clock_bytes = bytes;
+        self.last_at = Some(Instant::now());
         if sender.try_send(bytes).is_ok() {
             self.sent = bytes;
         }

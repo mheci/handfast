@@ -18,6 +18,8 @@ pub mod winacl;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::sync::watch;
+
 pub use error::{DesktopError, Result};
 pub use files::{
     default_incoming_dir, sanitize_filename, FileLimits, Files, FilesError, IncomingFile,
@@ -87,6 +89,43 @@ impl std::fmt::Debug for DesktopOptions {
     }
 }
 
+/// Event-driven signal emitted by native OS desktop listeners (such as Win32
+/// `WM_CLIPBOARDUPDATE` and `WM_POWERBROADCAST`) whenever polled desktop state
+/// changes.
+#[derive(Clone, Debug)]
+pub struct DesktopChangeWatch {
+    tx: Arc<watch::Sender<u64>>,
+}
+
+impl DesktopChangeWatch {
+    /// Create a fresh desktop change watch initialized at sequence `0`.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Notify every subscribed session that desktop state (clipboard or power)
+    /// may have changed.
+    pub fn notify(&self) {
+        self.tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    /// Subscribe to future desktop change notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for DesktopChangeWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A composed desktop backend.
 #[derive(Clone, Default)]
 pub struct Desktop {
@@ -118,6 +157,9 @@ pub struct Desktop {
     pub contacts: Option<Arc<dyn Contacts>>,
     /// Virtual display adapter.
     pub display: Option<Arc<dyn Display>>,
+    /// Optional OS-level push notifier waking sessions immediately on clipboard
+    /// or power changes so idle polling timers can back off.
+    pub change_watch: Option<DesktopChangeWatch>,
 }
 
 impl std::fmt::Debug for Desktop {
@@ -250,6 +292,21 @@ impl Desktop {
     pub fn with_lock(mut self, lock: Arc<dyn Lock>) -> Self {
         self.lock = Some(lock);
         self
+    }
+
+    /// Install an event-driven desktop change watch.
+    #[must_use]
+    pub fn with_change_watch(mut self, watch: DesktopChangeWatch) -> Self {
+        self.change_watch = Some(watch);
+        self
+    }
+
+    /// Subscribe to OS-pushed desktop change events, if this host provides them.
+    #[must_use]
+    pub fn subscribe_changes(&self) -> Option<watch::Receiver<u64>> {
+        self.change_watch
+            .as_ref()
+            .map(DesktopChangeWatch::subscribe)
     }
 
     /// Report which adapters are present.

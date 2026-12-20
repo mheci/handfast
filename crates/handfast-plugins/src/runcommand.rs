@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
@@ -54,6 +55,9 @@ const MAX_LINE_BYTES: usize = 1024;
 
 /// Maximum number of commands executing concurrently for one paired peer.
 const MAX_RUNNING_COMMANDS: usize = 8;
+
+/// Maximum queued output packets buffered between ticks.
+const MAX_QUEUED_OUTPUT: usize = 256;
 
 /// One configured command, tokenized into an executable and direct arguments.
 pub type ConfiguredCommand = handfast_runtime::TokenizedCommand;
@@ -324,6 +328,16 @@ impl Plugin for RunCommandPlugin {
         !self.running.is_empty() || !self.queued.is_empty() || !self.output.is_empty()
     }
 
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if !self.queued.is_empty() || !self.output.is_empty() {
+            Some(Duration::ZERO)
+        } else if !self.running.is_empty() {
+            Some(Duration::from_millis(200))
+        } else {
+            None
+        }
+    }
+
     fn has_telemetry(&self) -> bool {
         false
     }
@@ -350,8 +364,11 @@ impl Plugin for RunCommandPlugin {
                 self.queued.push(packet);
             }
         }
-        // Drain whatever the child wrote since the last tick.
-        while let Ok(packet) = self.output.try_recv() {
+        // Drain whatever the child wrote since the last tick, bounded by MAX_QUEUED_OUTPUT.
+        while self.queued.len() < MAX_QUEUED_OUTPUT {
+            let Ok(packet) = self.output.try_recv() else {
+                break;
+            };
             self.queued.push(packet);
         }
         if self.queued.is_empty() {
@@ -405,7 +422,7 @@ impl Plugin for RunCommandPlugin {
                 message: "runcommand request without a key".to_string(),
             }));
         };
-        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
             return Ok(refuse("runcommand key is unusable"));
         }
         let Some(command) = self.commands.get(key).cloned() else {
@@ -721,5 +738,19 @@ mod tests {
         };
         plugin.on_disconnect(&mut ctx).await.unwrap();
         assert_eq!(plugin.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn control_character_key_is_refused() {
+        let mut harness = Harness::new("");
+        let out = harness.send(json!({ "key": "lock\ninjected" })).await;
+        assert_eq!(harness.plugin.running(), 0);
+        assert!(matches!(
+            out.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
     }
 }

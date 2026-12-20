@@ -392,10 +392,9 @@ fn print_help() -> ExitCode {
 }
 
 fn run_daemon(args: DaemonArgs) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .thread_keep_alive(Duration::from_secs(15))
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(6)
+        .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()
     {

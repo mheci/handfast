@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
@@ -23,6 +24,8 @@ public sealed partial class BatteryGauge : UserControl
             typeof(bool),
             typeof(BatteryGauge),
             new PropertyMetadata(false, OnVisualPropertyChanged));
+
+    private (ElementTheme Theme, int Charge, bool IsCharging)? _appliedState;
 
     public BatteryGauge()
     {
@@ -56,30 +59,47 @@ public sealed partial class BatteryGauge : UserControl
 
     private void ApplyVisuals()
     {
-        int? validCharge = Charge is >= 0 and <= 100 ? Charge : (Charge > 100 ? 100 : null);
-        StatusTone tone = SemanticPalette.BatteryTone(validCharge, IsCharging);
-        var colors = SemanticPalette.Resolve(tone, ActualTheme);
-        bool dark = ActualTheme != ElementTheme.Light;
+        ElementTheme theme = ActualTheme;
+        int rawCharge = Charge;
+        bool charging = IsCharging;
+
+        var stateKey = (theme, rawCharge, charging);
+        if (_appliedState == stateKey)
+        {
+            return;
+        }
+        _appliedState = stateKey;
+
+        int? validCharge = rawCharge is >= 0 and <= 100 ? rawCharge : (rawCharge > 100 ? 100 : null);
+        StatusTone tone = SemanticPalette.BatteryTone(validCharge, charging);
+        var colors = SemanticPalette.Resolve(tone, theme);
+        bool dark = theme != ElementTheme.Light;
 
         Color frameColor = validCharge.HasValue
             ? colors.Border
-            : (dark ? Color.FromArgb(120, 148, 163, 184) : Color.FromArgb(120, 100, 116, 139));
+            : (SemanticPalette.IsHighContrast
+                ? colors.Foreground
+                : (dark ? Color.FromArgb(135, 148, 163, 184) : Color.FromArgb(140, 71, 85, 105)));
 
         SolidColorBrush frameBrush = SemanticPalette.Brush(frameColor);
         SolidColorBrush fgBrush = SemanticPalette.Brush(colors.Foreground);
         ChassisBorder.BorderBrush = frameBrush;
-        ChassisBorder.Background = SemanticPalette.Brush(
-            dark ? Color.FromArgb(64, 15, 23, 42) : Color.FromArgb(30, 148, 163, 184));
+        ChassisBorder.Background = SemanticPalette.IsHighContrast
+            ? SemanticPalette.LayerFillBrush(theme)
+            : SemanticPalette.Brush(
+                dark ? Color.FromArgb(64, 15, 23, 42) : Color.FromArgb(36, 148, 163, 184));
         TerminalNub.Background = frameBrush;
 
         const double maxInnerWidth = 21.6;
+        string a11yLabel;
         if (validCharge is int pct)
         {
             FillBar.Width = Math.Max(2.0, maxInnerWidth * (pct / 100.0));
             FillBar.Background = fgBrush;
             FillBar.Visibility = Visibility.Visible;
             ChargeText.Text = $"{pct}%";
-            ChargeText.Foreground = SemanticPalette.PrimaryTextBrush(ActualTheme);
+            ChargeText.Foreground = SemanticPalette.PrimaryTextBrush(theme);
+            a11yLabel = charging ? $"Battery {pct} percent, charging" : $"Battery {pct} percent";
         }
         else
         {
@@ -87,9 +107,12 @@ public sealed partial class BatteryGauge : UserControl
             FillBar.Visibility = Visibility.Collapsed;
             ChargeText.Text = "Battery N/A";
             ChargeText.Foreground = fgBrush;
+            a11yLabel = "Battery level not reported";
         }
 
         BoltIcon.Foreground = fgBrush;
-        BoltIcon.Visibility = IsCharging ? Visibility.Visible : Visibility.Collapsed;
+        BoltIcon.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetName(this, a11yLabel);
+        ToolTipService.SetToolTip(this, a11yLabel);
     }
 }

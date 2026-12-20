@@ -5,38 +5,37 @@
     VerticalAlignment="Center">
     <StackPanel
         Orientation="Horizontal"
-        Spacing="6"
+        Spacing="2"
+        Height="16"
         VerticalAlignment="Center">
-        <StackPanel
-            Orientation="Horizontal"
-            Spacing="2"
-            Height="14"
-            VerticalAlignment="Center">
-            <Border
-                x:Name="Bar1"
-                Width="3.5"
-                Height="4"
-                CornerRadius="1"
-                VerticalAlignment="Bottom" />
-            <Border
-                x:Name="Bar2"
-                Width="3.5"
-                Height="7"
-                CornerRadius="1"
-                VerticalAlignment="Bottom" />
-            <Border
-                x:Name="Bar3"
-                Width="3.5"
-                Height="10"
-                CornerRadius="1"
-                VerticalAlignment="Bottom" />
-            <Border
-                x:Name="Bar4"
-                Width="3.5"
-                Height="13"
-                CornerRadius="1"
-                VerticalAlignment="Bottom" />
-        </StackPanel>
+        <Border
+            x:Name="Bar1"
+            Width="3.5"
+            Height="4"
+            Margin="0,0,0,1"
+            CornerRadius="1"
+            VerticalAlignment="Bottom" />
+        <Border
+            x:Name="Bar2"
+            Width="3.5"
+            Height="7"
+            Margin="0,0,0,1"
+            CornerRadius="1"
+            VerticalAlignment="Bottom" />
+        <Border
+            x:Name="Bar3"
+            Width="3.5"
+            Height="10"
+            Margin="0,0,0,1"
+            CornerRadius="1"
+            VerticalAlignment="Bottom" />
+        <Border
+            x:Name="Bar4"
+            Width="3.5"
+            Height="13"
+            Margin="0,0,4,1"
+            CornerRadius="1"
+            VerticalAlignment="Bottom" />
         <TextBlock
             x:Name="NetworkText"
             FontSize="12"

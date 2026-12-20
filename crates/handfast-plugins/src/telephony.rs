@@ -61,12 +61,20 @@ impl IncomingCall {
         let phone_number = body
             .get("phoneNumber")
             .and_then(Value::as_str)
-            .filter(|number| !number.is_empty() && number.len() <= MAX_NUMBER_BYTES)
+            .filter(|number| {
+                !number.is_empty()
+                    && number.len() <= MAX_NUMBER_BYTES
+                    && !number.chars().any(char::is_control)
+            })
             .map(str::to_string);
         let contact_name = body
             .get("contactName")
             .and_then(Value::as_str)
-            .filter(|name| !name.is_empty() && name.len() <= MAX_NAME_BYTES)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_NAME_BYTES
+                    && !name.chars().any(char::is_control)
+            })
             .map(str::to_string);
         Some(Self {
             event: event.to_string(),
@@ -159,6 +167,14 @@ impl Plugin for TelephonyPlugin {
 
     fn has_telemetry(&self) -> bool {
         false
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.ringing = false;
+        Ok(PluginOutput::new())
     }
 
     async fn on_packet(
@@ -434,5 +450,37 @@ mod tests {
                 assert!(!message.contains("+15550199"), "leaked number: {message}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn control_char_caller_fields_are_dropped_and_disconnect_clears_ringing() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let mut plugin = TelephonyPlugin::new();
+        send(
+            &mut plugin,
+            &desktop,
+            types::TELEPHONY,
+            serde_json::json!({
+                "event": "ringing",
+                "phoneNumber": "+1555\0spoof",
+                "contactName": "Alice\nInjected",
+            }),
+        )
+        .await;
+        assert!(plugin.is_ringing());
+        assert_eq!(
+            mock.notifications()[0].text,
+            "Incoming call from unknown number"
+        );
+
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert!(!plugin.is_ringing());
     }
 }

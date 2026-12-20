@@ -19,6 +19,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
@@ -30,6 +33,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250602001" />
   </ItemGroup>
 
@@ -38,4 +45,21 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+
+  <!-- Prune ~170 non-en-US WindowsAppSDK .mui satellite folders while keeping en-us/en-US intact. -->
+  <Target Name="PruneNonEnUsCopyLocalMui" AfterTargets="ResolveAssemblyReferences;ResolvePackageAssets" BeforeTargets="CopyFilesToOutputDirectory;_CopyFilesMarkedCopyLocal">
+    <ItemGroup>
+      <_NonEnUsCopyLocalMui Include="@(ReferenceCopyLocalPaths)"
+                            Condition="'%(ReferenceCopyLocalPaths.Extension)' == '.mui' and !$([System.String]::Copy('%(ReferenceCopyLocalPaths.DestinationSubDirectory)').Trim('\').Trim('/').Equals('en-us', System.StringComparison.OrdinalIgnoreCase))" />
+      <ReferenceCopyLocalPaths Remove="@(_NonEnUsCopyLocalMui)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="PruneNonEnUsPublishMui" AfterTargets="ComputeFilesToPublish" BeforeTargets="_CopyResolvedFilesToPublishPreserveNewest">
+    <ItemGroup>
+      <_NonEnUsPublishMui Include="@(ResolvedFileToPublish)"
+                          Condition="'%(ResolvedFileToPublish.Extension)' == '.mui' and !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('en-us\', System.StringComparison.OrdinalIgnoreCase)) and !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('en-us/', System.StringComparison.OrdinalIgnoreCase))" />
+      <ResolvedFileToPublish Remove="@(_NonEnUsPublishMui)" />
+    </ItemGroup>
+  </Target>
 </Project>

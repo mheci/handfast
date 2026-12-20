@@ -165,6 +165,14 @@ impl Plugin for SendNotificationsPlugin {
         self.filtered > 0 || !self.pending.is_empty()
     }
 
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.filtered > 0 || !self.pending.is_empty() {
+            Some(std::time::Duration::ZERO)
+        } else {
+            None
+        }
+    }
+
     fn has_telemetry(&self) -> bool {
         false
     }

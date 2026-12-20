@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use handfast_desktop::Desktop;
@@ -166,7 +166,7 @@ pub struct DeviceHost {
     plugins: Vec<Box<dyn Plugin>>,
     metas: Vec<&'static PluginMeta>,
     name_index: HashMap<&'static str, usize>,
-    incoming_index: HashMap<&'static str, Vec<usize>>,
+    incoming_mask: HashMap<&'static str, u64>,
     telemetry_indices: Vec<usize>,
     implemented_mask: u64,
     desktop_supported_mask: u64,
@@ -175,6 +175,7 @@ pub struct DeviceHost {
     failed_mask: u64,
     failure_reasons: Vec<Option<String>>,
     slot_templates: Vec<PluginSlotStatus>,
+    next_due: Vec<Option<Instant>>,
     telemetry_revision: u64,
     cached_telemetry: Mutex<Option<(u64, DeviceTelemetry)>>,
 }
@@ -198,7 +199,7 @@ impl DeviceHost {
         let len = plugins.len();
         let mut metas = Vec::with_capacity(len);
         let mut name_index = HashMap::with_capacity(len);
-        let mut incoming_index: HashMap<&'static str, Vec<usize>> = HashMap::with_capacity(len * 2);
+        let mut incoming_mask: HashMap<&'static str, u64> = HashMap::with_capacity(len * 2);
         let mut telemetry_indices = Vec::new();
         let mut implemented_mask = 0u64;
         let mut desktop_supported_mask = 0u64;
@@ -215,7 +216,7 @@ impl DeviceHost {
             if implemented {
                 implemented_mask |= mask;
                 for &ptype in meta.incoming {
-                    incoming_index.entry(ptype).or_default().push(idx);
+                    *incoming_mask.entry(ptype).or_insert(0) |= mask;
                 }
             }
             if supported {
@@ -243,7 +244,7 @@ impl DeviceHost {
             plugins,
             metas,
             name_index,
-            incoming_index,
+            incoming_mask,
             telemetry_indices,
             implemented_mask,
             desktop_supported_mask,
@@ -252,6 +253,7 @@ impl DeviceHost {
             failed_mask: 0,
             failure_reasons: vec![None; len],
             slot_templates,
+            next_due: vec![None; len],
             telemetry_revision: 1,
             cached_telemetry: Mutex::new(None),
         }
@@ -441,8 +443,8 @@ impl DeviceHost {
     /// Fails only if a plugin metadata table contains a malformed packet type.
     pub fn active_capabilities(&self) -> Result<Capabilities, RuntimeError> {
         let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
-        let mut incoming = Vec::new();
-        let mut outgoing = Vec::new();
+        let mut incoming = Vec::with_capacity(64);
+        let mut outgoing = Vec::with_capacity(64);
         for (idx, &meta) in self.metas.iter().enumerate() {
             if (active & bit(idx)) == 0 {
                 continue;
@@ -537,10 +539,11 @@ impl DeviceHost {
     /// Call `on_connect` on every enabled plugin.
     pub async fn on_connect(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
-        let mut newly_failed: Vec<(usize, String)> = Vec::new();
-        let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
-        for idx in 0..self.plugins.len() {
-            if (active & bit(idx)) == 0 {
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() {
                 continue;
             }
             let name = self.metas[idx].name;
@@ -553,18 +556,16 @@ impl DeviceHost {
                 Call::Connect,
             )
             .await;
+            self.next_due[idx] = None;
             match outcome {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((idx, error.to_string()));
+                        self.record_fault(idx, error.to_string());
                     }
                     result.errors.push(error);
                 }
             }
-        }
-        for (idx, reason) in newly_failed {
-            self.record_fault(idx, reason);
         }
         self.bump_revision();
         result
@@ -573,15 +574,19 @@ impl DeviceHost {
     /// Dispatch one packet to every matching plugin.
     pub async fn dispatch(&mut self, packet: &Packet) -> Dispatch {
         let mut result = Dispatch::default();
-        let active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
-        let Some(targets) = self.incoming_index.get(packet.ptype.as_str()) else {
+        let Some(&registered) = self.incoming_mask.get(packet.ptype.as_str()) else {
             return result;
         };
-
-        // Fast path for the common single-target case (no index Vec clone needed).
-        if let &[idx] = targets.as_slice() {
-            if (active & bit(idx)) == 0 {
-                return result;
+        let mut targets =
+            registered & self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        if targets == 0 {
+            return result;
+        }
+        while targets != 0 {
+            let idx = targets.trailing_zeros() as usize;
+            targets &= targets - 1;
+            if idx >= self.plugins.len() {
+                continue;
             }
             let name = self.metas[idx].name;
             match invoke(
@@ -602,20 +607,110 @@ impl DeviceHost {
                     result.errors.push(error);
                 }
             }
-            self.bump_revision();
-            return result;
+            self.next_due[idx] = None;
         }
+        self.bump_revision();
+        result
+    }
 
-        let indices: Vec<usize> = targets
-            .iter()
-            .copied()
-            .filter(|&idx| (active & bit(idx)) != 0)
-            .collect();
-        if indices.is_empty() {
-            return result;
+    /// Whether at least one active plugin currently has tick work.
+    #[must_use]
+    pub fn has_tick_work(&self) -> bool {
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx < self.plugins.len() && self.plugins[idx].has_tick_work() {
+                return true;
+            }
         }
-        let mut newly_failed: Vec<(usize, String)> = Vec::new();
-        for idx in indices {
+        false
+    }
+
+    /// Minimum adaptive tick interval across all active plugins, or `None` when
+    /// every active plugin is completely event-driven and can sleep until the
+    /// next inbound packet or outbound action.
+    #[must_use]
+    pub fn next_tick_interval(&self) -> Option<Duration> {
+        let mut min_interval: Option<Duration> = None;
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() {
+                continue;
+            }
+            if let Some(interval) = self.plugins[idx].next_tick_interval() {
+                if interval.is_zero() {
+                    return Some(Duration::ZERO);
+                }
+                min_interval = Some(match min_interval {
+                    Some(cur) => cur.min(interval),
+                    None => interval,
+                });
+            }
+        }
+        min_interval
+    }
+
+    /// Compute the remaining delay until the earliest active plugin tick is due
+    /// relative to `now`, or `None` when no active plugin requires periodic ticks.
+    #[must_use]
+    pub fn next_tick_delay_at(&self, now: Instant) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() {
+                continue;
+            }
+            let Some(interval) = self.plugins[idx].next_tick_interval() else {
+                continue;
+            };
+            let wait = match self.next_due[idx] {
+                Some(due) if interval > Duration::ZERO => due.saturating_duration_since(now),
+                _ => interval,
+            };
+            if wait.is_zero() {
+                return Some(Duration::ZERO);
+            }
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(wait),
+                None => wait,
+            });
+        }
+        earliest
+    }
+
+    /// Deadline-aware adaptive tick runner: invokes only active plugins whose
+    /// per-plugin deadline has elapsed at `now` (or that request immediate
+    /// `Duration::ZERO` flushing), advances their `next_due` deadlines from
+    /// [`Plugin::next_tick_interval`], and returns the resulting [`Dispatch`]
+    /// together with the delay until the next scheduled wakeup (`None` to sleep
+    /// indefinitely until an event arrives).
+    pub async fn on_tick_scheduled(&mut self, now: Instant) -> (Dispatch, Option<Duration>) {
+        let mut result = Dispatch::default();
+        let mut had_fault = false;
+        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
+                self.next_due[idx] = None;
+                continue;
+            }
+            let Some(pre_interval) = self.plugins[idx].next_tick_interval() else {
+                self.next_due[idx] = None;
+                continue;
+            };
+            if !pre_interval.is_zero() {
+                if let Some(due) = self.next_due[idx] {
+                    if now < due {
+                        continue;
+                    }
+                }
+            }
             let name = self.metas[idx].name;
             match invoke(
                 self.plugins[idx].as_mut(),
@@ -623,34 +718,41 @@ impl DeviceHost {
                 &self.device,
                 &self.desktop,
                 &self.config,
-                Call::Packet(packet),
+                Call::Tick,
             )
             .await
             {
-                Ok(output) => result.absorb(output),
+                Ok(output) => {
+                    result.absorb(output);
+                    self.next_due[idx] = self.plugins[idx]
+                        .next_tick_interval()
+                        .map(|next| now + next);
+                }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((idx, error.to_string()));
+                        had_fault = true;
+                        self.record_fault(idx, error.to_string());
+                        self.next_due[idx] = None;
                     }
                     result.errors.push(error);
                 }
             }
         }
-        for (idx, reason) in newly_failed {
-            self.record_fault(idx, reason);
+        if had_fault || result.has_effects() {
+            self.bump_revision();
         }
-        self.bump_revision();
-        result
+        let next_delay = self.next_tick_delay_at(now);
+        (result, next_delay)
     }
 
     /// Give every enabled plugin with active tick work a chance to originate
-    /// packets.
+    /// packets immediately.
     ///
     /// Called once per session tick. A failing plugin is marked failed exactly
     /// as a failed packet call would be, so a broken timer path cannot spin.
     pub async fn on_tick(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
-        let mut newly_failed: Vec<(usize, String)> = Vec::new();
+        let mut had_fault = false;
         let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
@@ -672,15 +774,12 @@ impl DeviceHost {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
-                        newly_failed.push((idx, error.to_string()));
+                        had_fault = true;
+                        self.record_fault(idx, error.to_string());
                     }
                     result.errors.push(error);
                 }
             }
-        }
-        let had_fault = !newly_failed.is_empty();
-        for (idx, reason) in newly_failed {
-            self.record_fault(idx, reason);
         }
         if had_fault || result.has_effects() {
             self.bump_revision();
@@ -779,6 +878,7 @@ impl DeviceHost {
                 result.errors.push(error);
             }
         }
+        self.next_due[idx] = None;
         self.bump_revision();
         result
     }
@@ -1509,5 +1609,109 @@ mod tests {
         assert!(host.telemetry_revision() > rev1);
         let snap4 = host.telemetry();
         assert_eq!(snap4.battery.as_ref().and_then(|b| b.charge), Some(61));
+    }
+
+    struct AdaptiveTickPlugin {
+        meta: &'static PluginMeta,
+        interval: Arc<Mutex<Option<Duration>>>,
+        ticks: Arc<Mutex<u32>>,
+    }
+
+    #[async_trait]
+    impl Plugin for AdaptiveTickPlugin {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        fn has_tick_work(&self) -> bool {
+            self.interval.lock().unwrap().is_some()
+        }
+
+        fn next_tick_interval(&self) -> Option<Duration> {
+            *self.interval.lock().unwrap()
+        }
+
+        async fn on_packet(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+            _packet: &Packet,
+        ) -> Result<PluginOutput, PluginError> {
+            Ok(PluginOutput::new().with_event(PluginEvent::Ping { message: None }))
+        }
+
+        async fn on_tick(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+        ) -> Result<PluginOutput, PluginError> {
+            *self.ticks.lock().unwrap() += 1;
+            Ok(PluginOutput::new())
+        }
+    }
+
+    struct AdaptiveTickFactory {
+        meta: &'static PluginMeta,
+        interval: Arc<Mutex<Option<Duration>>>,
+        ticks: Arc<Mutex<u32>>,
+    }
+
+    impl PluginFactory for AdaptiveTickFactory {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        fn create(&self) -> Box<dyn Plugin> {
+            Box::new(AdaptiveTickPlugin {
+                meta: self.meta,
+                interval: Arc::clone(&self.interval),
+                ticks: Arc::clone(&self.ticks),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_tick_scheduling_respects_deadlines_and_broadcast_incoming_mask() {
+        let fast_interval = Arc::new(Mutex::new(Some(Duration::from_secs(1))));
+        let slow_interval = Arc::new(Mutex::new(Some(Duration::from_secs(30))));
+        let fast_ticks = Arc::new(Mutex::new(0));
+        let slow_ticks = Arc::new(Mutex::new(0));
+
+        let mut host = host(vec![
+            Box::new(AdaptiveTickFactory {
+                meta: meta("fast", PluginStatus::Implemented, &[types::PING]),
+                interval: Arc::clone(&fast_interval),
+                ticks: Arc::clone(&fast_ticks),
+            }),
+            Box::new(AdaptiveTickFactory {
+                meta: meta("slow", PluginStatus::Implemented, &[types::PING]),
+                interval: Arc::clone(&slow_interval),
+                ticks: Arc::clone(&slow_ticks),
+            }),
+        ]);
+
+        // Both plugins share incoming type `PING`; bitmask dispatch delivers to both.
+        let dispatched = host.dispatch(&ping()).await;
+        assert_eq!(dispatched.events.len(), 2);
+        assert!(host.has_tick_work());
+        assert_eq!(host.next_tick_interval(), Some(Duration::from_secs(1)));
+
+        let t0 = Instant::now();
+        let (_, delay0) = host.on_tick_scheduled(t0).await;
+        assert_eq!(*fast_ticks.lock().unwrap(), 1);
+        assert_eq!(*slow_ticks.lock().unwrap(), 1);
+        assert_eq!(delay0, Some(Duration::from_secs(1)));
+
+        // At t0 + 1s, only `fast` is due; `slow` (30s) must stay asleep.
+        let (_, delay1) = host.on_tick_scheduled(t0 + Duration::from_secs(1)).await;
+        assert_eq!(*fast_ticks.lock().unwrap(), 2);
+        assert_eq!(*slow_ticks.lock().unwrap(), 1);
+        assert_eq!(delay1, Some(Duration::from_secs(1)));
+
+        // Once both become completely event-driven (`None`), host sleeps indefinitely.
+        *fast_interval.lock().unwrap() = None;
+        *slow_interval.lock().unwrap() = None;
+        assert!(!host.has_tick_work());
+        assert_eq!(host.next_tick_interval(), None);
+        let (_, delay_idle) = host.on_tick_scheduled(t0 + Duration::from_secs(2)).await;
+        assert_eq!(delay_idle, None);
     }
 }

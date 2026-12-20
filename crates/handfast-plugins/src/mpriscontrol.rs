@@ -21,11 +21,16 @@ const ACTIONS: &[(&str, MediaAction)] = &[
 ];
 
 const MAX_PLAYER_BYTES: usize = 256;
+const LOOP_STATUSES: &[&str] = &["None", "Track", "Playlist"];
 
 struct Request<'a> {
     player: Option<&'a str>,
     action: Option<(&'static str, MediaAction)>,
     volume: Option<u8>,
+    /// Optional validated protocol fields (`Seek`, `SetPosition`, `loopStatus`,
+    /// `shuffle`, `albumArtUrl`) acknowledged without local side effects when
+    /// the host `Media` adapter only exposes transport and volume controls.
+    protocol_noop: bool,
     /// The peer asked for player or playback state instead of an action.
     wants_state: bool,
 }
@@ -65,6 +70,46 @@ fn parse(packet: &Packet) -> Result<Request<'_>, String> {
             Some(value.clamp(0, 100) as u8)
         }
     };
+    let mut protocol_noop = false;
+    if let Some(seek) = packet.body.get("Seek") {
+        let _ = seek
+            .as_i64()
+            .ok_or_else(|| "Seek is not an integer".to_string())?;
+        protocol_noop = true;
+    }
+    if let Some(pos) = packet.body.get("SetPosition") {
+        let pos = pos
+            .as_i64()
+            .ok_or_else(|| "SetPosition is not an integer".to_string())?;
+        if pos < 0 {
+            return Err("SetPosition is negative".to_string());
+        }
+        protocol_noop = true;
+    }
+    if let Some(loop_val) = packet.body.get("loopStatus") {
+        let status = loop_val
+            .as_str()
+            .ok_or_else(|| "loopStatus is not a string".to_string())?;
+        if !LOOP_STATUSES.contains(&status) {
+            return Err(format!("invalid loopStatus {status:?}"));
+        }
+        protocol_noop = true;
+    }
+    if let Some(shuffle) = packet.body.get("shuffle") {
+        let _ = shuffle
+            .as_bool()
+            .ok_or_else(|| "shuffle is not a boolean".to_string())?;
+        protocol_noop = true;
+    }
+    if let Some(art) = packet.body.get("albumArtUrl") {
+        let art = art
+            .as_str()
+            .ok_or_else(|| "albumArtUrl is not a string".to_string())?;
+        if art.len() > 2048 || art.chars().any(char::is_control) {
+            return Err("albumArtUrl is invalid".to_string());
+        }
+        protocol_noop = true;
+    }
     let wants_state = packet
         .body
         .get("requestNowPlaying")
@@ -80,13 +125,14 @@ fn parse(packet: &Packet) -> Result<Request<'_>, String> {
             .get("requestVolume")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    if action.is_none() && volume.is_none() && !wants_state {
+    if action.is_none() && volume.is_none() && !wants_state && !protocol_noop {
         return Err("no supported action".to_string());
     }
     Ok(Request {
         player,
         action,
         volume,
+        protocol_noop,
         wants_state,
     })
 }
@@ -229,6 +275,9 @@ impl Plugin for MprisControlPlugin {
         };
         if request.wants_state {
             return state_output(media.as_ref(), request.player).await;
+        }
+        if request.action.is_none() && request.volume.is_none() && request.protocol_noop {
+            return Ok(PluginOutput::new());
         }
         let targets = match request.player {
             Some(player) => vec![player.to_string()],
@@ -599,5 +648,38 @@ mod tests {
         assert_eq!(MprisControlPlugin::new().meta(), &roster::MPRISCONTROL);
         assert_eq!(MprisControlFactory.meta(), &roster::MPRISCONTROL);
         assert_eq!(roster::MPRISCONTROL.status, PluginStatus::Implemented);
+    }
+
+    #[tokio::test]
+    async fn seek_set_position_loop_shuffle_and_album_art_are_validated_safely() {
+        let media = Arc::new(RecordingMedia::new(&["VLC"]));
+        let desktop = Desktop::default().with_media(media);
+
+        for valid_noop in [
+            json!({"player": "VLC", "Seek": 10_000_000}),
+            json!({"player": "VLC", "SetPosition": 45_000}),
+            json!({"player": "VLC", "loopStatus": "Playlist"}),
+            json!({"player": "VLC", "shuffle": true}),
+            json!({"player": "VLC", "albumArtUrl": "https://example.org/art.png"}),
+        ] {
+            let out = run_with(&desktop, &request(valid_noop)).await.unwrap();
+            assert!(out.events.is_empty());
+        }
+
+        for malformed in [
+            json!({"player": "VLC", "SetPosition": -10}),
+            json!({"player": "VLC", "loopStatus": "Bogus"}),
+            json!({"player": "VLC", "shuffle": "yes"}),
+            json!({"player": "VLC", "albumArtUrl": "bad\0url"}),
+        ] {
+            let out = run_with(&desktop, &request(malformed)).await.unwrap();
+            assert!(matches!(
+                out.events.as_slice(),
+                [PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    ..
+                }]
+            ));
+        }
     }
 }

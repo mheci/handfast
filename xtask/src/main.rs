@@ -167,6 +167,34 @@ fn is_winui_self_contained(winui_dir: &Path) -> bool {
         .is_ok_and(|config| config.contains("\"includedFrameworks\""))
 }
 
+/// Remove debug symbol (`.pdb`) files from a staged WinUI bundle so neither
+/// the MSI installer nor the portable zip ships debug symbols. Runtime DLLs,
+/// `.pri`, `.mui`, `.winmd`, and executable files are never touched.
+#[cfg(any(windows, test))]
+fn prune_winui_stage_extras(winui_dir: &Path) -> std::io::Result<usize> {
+    if !winui_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![winui_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdb"))
+            {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn build_winui() -> bool {
     build_winui_opts(default_winui_self_contained())
 }
@@ -231,6 +259,10 @@ fn build_winui_opts(self_contained: bool) -> bool {
                 );
                 return false;
             }
+        }
+        if let Err(error) = prune_winui_stage_extras(&stage_dir) {
+            eprintln!("failed to prune WinUI stage extras: {error}");
+            return false;
         }
         println!("staged WinUI 3 bundle in {}", stage_dir.display());
         true
@@ -405,6 +437,11 @@ fn msi(out: &Path) -> bool {
             "WinUI bundle {} is missing; run `xtask build` first",
             winui_dir.display()
         );
+        return false;
+    }
+    #[cfg(windows)]
+    if let Err(error) = prune_winui_stage_extras(&winui_dir) {
+        eprintln!("failed to prune WinUI stage extras before MSI harvest: {error}");
         return false;
     }
     let wix_dir = Path::new("target").join("wix");
@@ -1133,5 +1170,39 @@ mod tests {
         )
         .unwrap();
         assert!(is_winui_self_contained(dir));
+    }
+
+    #[test]
+    fn prune_winui_stage_extras_removes_pdbs_only() {
+        let temp = ScopedTempDir::new("prune-winui");
+        let dir = temp.path();
+        let nested = dir.join("en-US");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let keep_files = [
+            dir.join("Handfast.WinUI.exe"),
+            dir.join("handfast_daemon.dll"),
+            dir.join("resources.pri"),
+            nested.join("Microsoft.ui.xaml.dll.mui"),
+        ];
+        for file in &keep_files {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let pdb_root = dir.join("Handfast.WinUI.pdb");
+        let pdb_nested = nested.join("extra.PDB");
+        std::fs::write(&pdb_root, b"symbols").unwrap();
+        std::fs::write(&pdb_nested, b"symbols").unwrap();
+
+        let removed = prune_winui_stage_extras(dir).expect("prune succeeds");
+        assert_eq!(removed, 2);
+        assert!(!pdb_root.exists());
+        assert!(!pdb_nested.exists());
+        for file in &keep_files {
+            assert!(
+                file.is_file(),
+                "runtime asset preserved: {}",
+                file.display()
+            );
+        }
     }
 }

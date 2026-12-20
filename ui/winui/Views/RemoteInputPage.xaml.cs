@@ -2,6 +2,7 @@ using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -201,6 +202,8 @@ public sealed partial class RemoteInputPage : Page
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
             };
+            AutomationProperties.SetName(btn, $"Send {label} key");
+            ToolTipService.SetToolTip(btn, $"Send remote {label} key");
             btn.Click += (_, _) => SendSpecialKey(capturedCode);
             _navKeyButtons.Add(btn);
         }
@@ -216,6 +219,8 @@ public sealed partial class RemoteInputPage : Page
                 Padding = new Thickness(6, 5, 6, 5),
                 FontSize = 12,
             };
+            AutomationProperties.SetName(btn, $"Send {label} function key");
+            ToolTipService.SetToolTip(btn, $"Send remote {label} key");
             btn.Click += (_, _) => SendSpecialKey(capturedCode);
             _fnKeyButtons.Add(btn);
         }

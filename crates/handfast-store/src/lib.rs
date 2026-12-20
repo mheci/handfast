@@ -180,6 +180,10 @@ pub struct GuiStateSnapshot {
     pub configured_incoming_dir: Option<String>,
 }
 
+/// Embedded `redb` page cache budget (`512 KiB` instead of `redb`'s `1 GiB`
+/// default) to keep resident memory minimal for small device/plugin tables.
+const STORE_CACHE_BYTES: usize = 512 * 1024;
+
 /// Embedded state.
 pub struct Store {
     database: Database,
@@ -192,10 +196,24 @@ impl Store {
     ///
     /// Fails when the database cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let database = Database::create(path)?;
+        let database = Database::builder()
+            .set_cache_size(STORE_CACHE_BYTES)
+            .create(path)?;
         let store = Self { database };
         store.initialize()?;
         Ok(store)
+    }
+
+    /// Reclaim unused database pages in place when no other transaction holds
+    /// exclusive access. Returns `true` if compaction freed space.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `redb` cannot compact the database file.
+    pub fn compact(&mut self) -> Result<bool> {
+        self.database
+            .compact(redb::CompactionMode::Balanced)
+            .map_err(|error| StoreError::Data(format!("compaction failed: {error}")))
     }
 
     /// Create every table if it does not exist.
@@ -718,6 +736,48 @@ impl Store {
             .get(global_key.as_str())?
             .map(|value| value.value() != 0);
         Ok(enabled)
+    }
+
+    /// Resolve all effective persisted plugin overrides for `device_id` across
+    /// `plugin_names` in one single `redb` read transaction (per-device override
+    /// takes precedence over global default).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn effective_plugin_overrides(
+        &self,
+        device_id: &str,
+        plugin_names: &[&'static str],
+    ) -> Result<Vec<(&'static str, bool)>> {
+        let (global_start, global_end) = Self::plugin_prefix_range("*");
+        let (dev_start, dev_end) = Self::plugin_prefix_range(device_id);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+
+        let mut global = std::collections::HashMap::new();
+        for entry in table.range(global_start.as_str()..global_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(global_start.as_str()) {
+                global.insert(plugin.to_string(), value.value() != 0);
+            }
+        }
+
+        let mut per_device = std::collections::HashMap::new();
+        for entry in table.range(dev_start.as_str()..dev_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(dev_start.as_str()) {
+                per_device.insert(plugin.to_string(), value.value() != 0);
+            }
+        }
+
+        let mut overrides = Vec::new();
+        for &name in plugin_names {
+            if let Some(&enabled) = per_device.get(name).or_else(|| global.get(name)) {
+                overrides.push((name, enabled));
+            }
+        }
+        Ok(overrides)
     }
 
     /// Read a setting.
@@ -1385,5 +1445,99 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.device("a").unwrap().unwrap().name, "Phone");
+    }
+
+    #[test]
+    fn store_reopens_recovers_and_compacts_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let mut dev = device("dev-paired", "Phone");
+            dev.paired = true;
+            dev.certificate_fingerprint = Some([7u8; 32]);
+            store.upsert_device(&dev).unwrap();
+            store
+                .set_global_plugin_enabled("ping", Some(false))
+                .unwrap();
+            store
+                .set_global_plugin_enabled("share", Some(true))
+                .unwrap();
+            store
+                .set_plugin_enabled("dev-paired", "ping", true)
+                .unwrap();
+
+            // Churn temporary settings + global overrides to create free pages.
+            for idx in 0..80 {
+                let id = format!("churn-{idx:03}");
+                store.set_setting(&id, "payload-data-padding").unwrap();
+                store.set_global_plugin_enabled(&id, Some(true)).unwrap();
+            }
+            for idx in 0..80 {
+                let id = format!("churn-{idx:03}");
+                store.set_setting(&id, None).unwrap();
+                store.set_global_plugin_enabled(&id, None).unwrap();
+            }
+        }
+
+        let mut reopened = Store::open(&path).unwrap();
+        let _compacted = reopened.compact().expect("compaction succeeds");
+
+        assert_eq!(reopened.paired_devices().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .effective_plugin_overrides("dev-paired", &["ping", "share", "battery"])
+                .unwrap(),
+            vec![("ping", true), ("share", true)]
+        );
+        assert_eq!(reopened.devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn store_concurrent_reads_and_writes_stay_consistent() {
+        let (_directory, store) = test_store();
+        let store = Arc::new(store);
+        let mut dev = device("dev-conc", "Phone");
+        dev.paired = true;
+        dev.certificate_fingerprint = Some([3u8; 32]);
+        store.upsert_device(&dev).unwrap();
+        store
+            .set_global_plugin_enabled("ping", Some(false))
+            .unwrap();
+
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            for idx in 0..40u32 {
+                let val = format!("Desktop-{idx}");
+                writer_store
+                    .set_setting("device_name", val.as_str())
+                    .unwrap();
+                writer_store
+                    .set_plugin_enabled("dev-conc", "ping", idx % 2 == 0)
+                    .unwrap();
+            }
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let reader_store = Arc::clone(&store);
+            readers.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let snap = reader_store.gui_state_snapshot().unwrap();
+                    assert_eq!(snap.paired_devices.len(), 1);
+                    assert_eq!(snap.paired_devices[0].id, "dev-conc");
+                    let eff = reader_store
+                        .effective_plugin_overrides("dev-conc", &["ping", "share"])
+                        .unwrap();
+                    assert_eq!(eff.len(), 1);
+                    assert_eq!(eff[0].0, "ping");
+                }
+            }));
+        }
+
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
 }

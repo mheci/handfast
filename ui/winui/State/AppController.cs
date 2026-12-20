@@ -43,7 +43,8 @@ public sealed class AppController
     private readonly Action _dispatchToastsChanged;
     private readonly Action _dispatchLogsChanged;
 
-    private bool _pollInFlight;
+    private int _pollInFlightFlag;
+    private int _consecutiveUnchangedPolls;
     private bool _logRefreshInFlight;
     private bool _hasLoadedLogs;
     private bool _hasShutDown;
@@ -64,7 +65,7 @@ public sealed class AppController
         _dispatchToastsChanged = () => ToastsChanged?.Invoke();
         _dispatchLogsChanged = () => LogsChanged?.Invoke();
 
-        _pollTimer = _dispatcher.CreateRepeatingTimer(TimeSpan.FromMilliseconds(1000));
+        _pollTimer = _dispatcher.CreateBackgroundTimer(TimeSpan.FromMilliseconds(1000));
         _pollTimer.Tick += OnPollTimerTick;
 
         // On-demand toast expiry timer: stays STOPPED (0 ticks/hr) whenever _toasts.Count == 0.
@@ -478,7 +479,7 @@ public sealed class AppController
         }
 
         WindowVisible = visible;
-        UpdatePollTimerCadence();
+        ResetIdlePollBackoff();
         RaiseOnUi(WindowVisibilityRequested, visible);
         SyncTray();
         if (visible)
@@ -565,12 +566,58 @@ public sealed class AppController
         _backend.TrayShutdown();
     }
 
+    private void ResetIdlePollBackoff()
+    {
+        Volatile.Write(ref _consecutiveUnchangedPolls, 0);
+        UpdatePollTimerCadence();
+    }
+
+    private void AdvanceIdlePollBackoff(GuiSnapshot snap)
+    {
+        if (snap.Status.Transfers.Count > 0 || ActiveOutboundShares > 0)
+        {
+            if (Volatile.Read(ref _consecutiveUnchangedPolls) != 0)
+            {
+                ResetIdlePollBackoff();
+            }
+            return;
+        }
+
+        int streak = Interlocked.Increment(ref _consecutiveUnchangedPolls);
+        if (streak is 2 or 3 or 4 or 6)
+        {
+            UpdatePollTimerCadence();
+        }
+    }
+
     private void UpdatePollTimerCadence()
     {
-        ulong ms = WindowVisible
-            ? Math.Clamp(Prefs.PollMsVisible, 250UL, 10_000UL)
-            : Math.Clamp(Prefs.PollMsHidden, 500UL, 30_000UL);
-        _pollTimer.Interval = TimeSpan.FromMilliseconds(ms);
+        int streak = Volatile.Read(ref _consecutiveUnchangedPolls);
+        ulong ms;
+        if (WindowVisible)
+        {
+            ulong baseMs = Math.Clamp(Prefs.PollMsVisible, 250UL, 10_000UL);
+            ms = streak >= 6
+                ? Math.Max(baseMs, Math.Min(4_000UL, baseMs * 4UL))
+                : (streak >= 3
+                    ? Math.Max(baseMs, Math.Min(2_500UL, (baseMs * 5UL) / 2UL))
+                    : baseMs);
+        }
+        else
+        {
+            ulong baseMs = Math.Clamp(Prefs.PollMsHidden, 500UL, 30_000UL);
+            ms = streak >= 4
+                ? Math.Max(baseMs, Math.Min(15_000UL, baseMs * 5UL))
+                : (streak >= 2
+                    ? Math.Max(baseMs, Math.Min(10_000UL, (baseMs * 10UL) / 3UL))
+                    : baseMs);
+        }
+
+        TimeSpan desired = TimeSpan.FromMilliseconds(ms);
+        if (_pollTimer.Interval != desired)
+        {
+            _pollTimer.Interval = desired;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -581,6 +628,10 @@ public sealed class AppController
     {
         bool changed = ActiveWorkspace != workspace;
         ActiveWorkspace = workspace;
+        if (changed && WindowVisible)
+        {
+            ResetIdlePollBackoff();
+        }
         RaiseOnUi(WorkspaceRequested, workspace);
         if (changed)
         {
@@ -813,6 +864,7 @@ public sealed class AppController
 
     public async Task RefreshAllAsync()
     {
+        ResetIdlePollBackoff();
         await RefreshSnapshotAsync(forceFull: true);
         if (ShouldPollLogsNow())
         {
@@ -828,32 +880,69 @@ public sealed class AppController
 
     public async Task RefreshSnapshotAsync(bool forceFull)
     {
-        if (_pollInFlight || IsQuitting)
+        if (IsQuitting || Interlocked.CompareExchange(ref _pollInFlightFlag, 1, 0) != 0)
         {
             return;
         }
-        _pollInFlight = true;
         try
         {
+            GuiSnapshot? currentSnap = Snapshot;
             ulong? sinceRev = (!forceFull
                 && ConnectionKind == DaemonConnectionKind.Running
-                && Snapshot is not null)
+                && currentSnap is not null)
                 ? _lastDaemonRevision
                 : null;
 
-            GuiSnapshotIfChangedResult res = await _backend.GetGuiSnapshotIfChangedAsync(sinceRev, _shutdownCts.Token);
+            GuiSnapshotIfChangedResult res = await _backend
+                .GetGuiSnapshotIfChangedAsync(sinceRev, _shutdownCts.Token)
+                .ConfigureAwait(false);
 
             // Detect external daemon restart where a new PID reset its revision counter to the same number.
             if (!res.Changed
                 && string.Equals(res.DaemonState, "running", StringComparison.OrdinalIgnoreCase)
-                && Snapshot is not null
-                && res.UptimeSecs < Snapshot.Status.UptimeSecs)
+                && currentSnap is not null
+                && res.UptimeSecs < currentSnap.Status.UptimeSecs)
             {
                 _lastDaemonRevision = null;
-                res = await _backend.GetGuiSnapshotIfChangedAsync(null, _shutdownCts.Token);
+                res = await _backend
+                    .GetGuiSnapshotIfChangedAsync(null, _shutdownCts.Token)
+                    .ConfigureAwait(false);
             }
 
-            ApplySnapshotIfChangedResult(res);
+            if (!res.Changed
+                && string.Equals(res.DaemonState, "running", StringComparison.OrdinalIgnoreCase)
+                && currentSnap is not null
+                && ConnectionKind == DaemonConnectionKind.Running)
+            {
+                // Zero-deserialization, zero-UI-thread-wakeup steady-state idle fast path!
+                if (res.Revision > 0)
+                {
+                    _lastDaemonRevision = res.Revision;
+                }
+                ulong prevUptime = currentSnap.Status.UptimeSecs;
+                if (prevUptime != res.UptimeSecs)
+                {
+                    currentSnap.Status.UptimeSecs = res.UptimeSecs;
+                    if ((prevUptime / 60UL) != (res.UptimeSecs / 60UL)
+                        && WindowVisible
+                        && ActiveWorkspace == NavWorkspace.Overview)
+                    {
+                        RaiseUptimeChanged();
+                    }
+                }
+                AdvanceIdlePollBackoff(currentSnap);
+                return;
+            }
+
+            if (_dispatcher.HasThreadAccess)
+            {
+                ApplySnapshotChangedOnUi(res);
+            }
+            else
+            {
+                GuiSnapshotIfChangedResult captured = res;
+                _dispatcher.Enqueue(() => ApplySnapshotChangedOnUi(captured));
+            }
         }
         catch (OperationCanceledException)
         {
@@ -861,44 +950,48 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            ConnectionKind = DaemonConnectionKind.Unreachable;
-            ConnectionError = ex.Message;
-            Snapshot = null;
-            _lastDaemonRevision = null;
-            _seenPairingPrompts.Clear();
-            PruneStaleSftpCredentials();
-            SyncTray();
-            if (WindowVisible)
+            string message = ex.Message;
+            if (_dispatcher.HasThreadAccess)
             {
-                RaiseStateChanged();
+                ApplyPollExceptionOnUi(message);
+            }
+            else
+            {
+                _dispatcher.Enqueue(() => ApplyPollExceptionOnUi(message));
             }
         }
         finally
         {
-            _pollInFlight = false;
+            Volatile.Write(ref _pollInFlightFlag, 0);
         }
     }
 
-    private void ApplySnapshotIfChangedResult(GuiSnapshotIfChangedResult res)
+    private void ApplyPollExceptionOnUi(string message)
     {
+        bool wasUnreachableSameError = ConnectionKind == DaemonConnectionKind.Unreachable
+            && Snapshot is null
+            && string.Equals(ConnectionError, message, StringComparison.Ordinal);
+
+        ConnectionKind = DaemonConnectionKind.Unreachable;
+        ConnectionError = message;
+        Snapshot = null;
+        _lastDaemonRevision = null;
+        _seenPairingPrompts.Clear();
+        ResetIdlePollBackoff();
+        PruneStaleSftpCredentials();
+        SyncTray();
+        if (WindowVisible && !wasUnreachableSameError)
+        {
+            RaiseStateChanged();
+        }
+    }
+
+    private void ApplySnapshotChangedOnUi(GuiSnapshotIfChangedResult res)
+    {
+        ResetIdlePollBackoff();
         string daemonState = res.DaemonState ?? "stopped";
         if (string.Equals(daemonState, "running", StringComparison.OrdinalIgnoreCase))
         {
-            if (!res.Changed && Snapshot is not null && ConnectionKind == DaemonConnectionKind.Running)
-            {
-                // Zero-deserialization idle fast path: nothing in daemon state changed except uptime!
-                _lastDaemonRevision = res.Revision > 0 ? res.Revision : _lastDaemonRevision;
-                if (Snapshot.Status.UptimeSecs != res.UptimeSecs)
-                {
-                    Snapshot.Status.UptimeSecs = res.UptimeSecs;
-                    if (WindowVisible && ActiveWorkspace == NavWorkspace.Overview)
-                    {
-                        RaiseUptimeChanged();
-                    }
-                }
-                return;
-            }
-
             if (res.Snapshot is not null)
             {
                 ConnectionKind = DaemonConnectionKind.Running;
@@ -1585,7 +1678,7 @@ public sealed class AppController
             RaiseOnUi(ThemeRequested, FormattingHelpers.ThemeToElementTheme(nextTheme));
         }
 
-        UpdatePollTimerCadence();
+        ResetIdlePollBackoff();
         RaiseStateChanged();
 
         if (!prevAdvanced && Prefs.AdvancedMode && ShouldPollLogsNow())

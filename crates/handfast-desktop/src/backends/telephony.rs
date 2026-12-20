@@ -17,6 +17,7 @@
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -26,6 +27,7 @@ use crate::traits::Telephony;
 
 /// The program used to query modems.
 pub const PROGRAM: &str = "mmcli";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs one command and returns its standard output.
 #[async_trait]
@@ -46,14 +48,18 @@ pub struct TokioRunner;
 #[async_trait]
 impl Runner for TokioRunner {
     async fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
-        let output = tokio::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::process::Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "{program} exited with {}",
@@ -122,7 +128,7 @@ pub fn parse_calls(text: &str) -> Vec<CallEvent> {
             continue;
         }
         // Some versions print every call on one line, comma separated.
-        if line.contains("state:") && line.contains(',') {
+        if line.contains(',') && line.to_ascii_lowercase().contains("state:") {
             for field in line.split(',') {
                 let Some((key, value)) = field.split_once(':') else {
                     continue;
@@ -328,5 +334,13 @@ mod tests {
         let (telephony, _) = adapter(Err(io::Error::other("modem busy")));
         let error = telephony.poll().await.unwrap_err();
         assert!(matches!(error, DesktopError::Backend(_)));
+    }
+
+    #[test]
+    fn parse_calls_handles_mixed_case_single_line_rows() {
+        let events = parse_calls("State: ringing-in, Number: +15550100\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "ringing");
+        assert_eq!(events[0].phone_number.as_deref(), Some("+15550100"));
     }
 }

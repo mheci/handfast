@@ -49,9 +49,13 @@ public sealed partial class OverviewPage : Page
         }
 
         DaemonStatus status = snap.Status;
-        KpiDaemonSub.Text = _controller.AdvancedMode
+        string next = _controller.AdvancedMode
             ? $"v{status.Version} · PID {status.Pid} · up {FormattingHelpers.FormatUptime(status.UptimeSecs)}"
             : $"Version {status.Version} · Up {FormattingHelpers.FormatUptime(status.UptimeSecs)}";
+        if (!string.Equals(KpiDaemonSub.Text, next, StringComparison.Ordinal))
+        {
+            KpiDaemonSub.Text = next;
+        }
     }
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)

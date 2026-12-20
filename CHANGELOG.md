@@ -13,6 +13,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Multi-distro Linux packaging for **Debian 13 (Trixie)**, **Debian 12 (Bookworm)**, **Ubuntu 26.04 LTS**, **Ubuntu 24.04 LTS**, **Fedora (`.rpm`)**, and **Arch Linux (`.pkg.tar.zst`)**, including FreeDesktop `.desktop` launcher, autostart entry, and scalable SVG icon.
 - First-class **NixOS Flake** (`flake.nix`, `nixosModules.handfast`, `homeManagerModules.handfast`, `overlays.default`, `devShells.default`, and `checks`).
 - Automated Conventional Commit release cuts (`.github/workflows/auto-release.yml` + `xtask bump-version` + reusable `release.yml`) and Mend Renovate (`renovate.json`) covering Cargo, WinUI NuGet, Nix flake inputs, and digest-pinned GitHub Actions.
+- [SECURITY.md](SECURITY.md) documenting threat model, transport/IPC/filesystem defenses, and vulnerability reporting.
+
+### Changed
+- **Performance & Idle Efficiency**: Event-driven Windows clipboard/power watcher (`DesktopChangeWatch` via `WM_CLIPBOARDUPDATE`/`WM_POWERBROADCAST`), per-plugin `DeviceHost` deadline scheduling (disarming idle session timers when no plugin needs polling), suspended discovery announce timers while links are active, single-threaded daemon Tokio runtime, bounded `512 KiB` `redb` cache with single-transaction GUI/override queries, persistent keep-alive control IPC with reusable framing buffers and `GuiSnapshotIfChanged`, `Condvar`-backed `tray_wait_events`, and WinUI 3 minute-granularity uptime / background polling / tray visual-tree unload.
+- **Packaging & Security Hardening**: Enabled WiX `CompressionLevel="high"` LZX CAB compression and `.pdb` pruning in `xtask`; added `LockPersonality`, `RestrictRealtime`, `RestrictSUIDSGID`, and `SystemCallArchitectures=native` across Linux systemd units and Nix modules; added `wireplumber`/`xdotool` to Debian `Recommends`; enforced `4 MiB` C-ABI FFI request caps, `:443`-only updater URL validation, `HANDFAST_HEADLESS_DESKTOP=1` integration-test isolation, timeouts/validation across Linux desktop adapters, and Windows reserved-name + NTFS ADS filename sanitization across `share` and `sms`.
 
 ## [0.3.0] - 2026-12-20
 

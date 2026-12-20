@@ -85,6 +85,7 @@ fn install_host_adapters(desktop: &mut Desktop, _wayland: bool, _available: impl
     desktop.lock = Some(lock());
     desktop.input = Some(input());
     desktop.battery = Some(battery());
+    desktop.change_watch = windows::events::shared_change_watch();
 }
 
 #[cfg(not(windows))]

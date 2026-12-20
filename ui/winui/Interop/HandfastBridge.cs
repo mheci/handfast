@@ -241,6 +241,11 @@ public static class HandfastBridge
     public static Task<GuiSnapshotResult> GetGuiSnapshotAsync(string? dataDir = null, CancellationToken ct = default) =>
         RunAsync(() => GetGuiSnapshotSync(EffectiveDataDir(dataDir)), ct);
 
+    public static GuiSnapshotIfChangedResult GetGuiSnapshotIfChanged(
+        ulong? sinceRevision,
+        string? dataDir = null) =>
+        GetGuiSnapshotIfChangedSync(sinceRevision, EffectiveDataDir(dataDir));
+
     public static Task<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
         ulong? sinceRevision,
         string? dataDir = null,

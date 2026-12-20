@@ -76,6 +76,8 @@
                         </StackPanel>
                         <ToggleSwitch
                             x:Name="PrefAdvancedModeSwitch"
+                            AutomationProperties.Name="Advanced and verbose diagnostics"
+                            ToolTipService.ToolTip="Show host adapter coverage, raw IDs, SHA-256 fingerprints, wire packets, polling sliders, and live daemon logs"
                             Grid.Column="1"
                             OnContent=""
                             OffContent=""
@@ -92,6 +94,7 @@
                             </StackPanel>
                             <Slider
                                 x:Name="PrefSensSlider"
+                                AutomationProperties.Name="Touchpad sensitivity multiplier"
                                 MaxWidth="320"
                                 HorizontalAlignment="Stretch"
                                 Minimum="0.25"
@@ -106,6 +109,7 @@
                             </StackPanel>
                             <Slider
                                 x:Name="VisiblePollSlider"
+                                AutomationProperties.Name="Visible window poll interval in milliseconds"
                                 Minimum="250"
                                 Maximum="10000"
                                 StepFrequency="250" />
@@ -118,6 +122,7 @@
                             </StackPanel>
                             <Slider
                                 x:Name="HiddenPollSlider"
+                                AutomationProperties.Name="Tray hidden poll interval in milliseconds"
                                 Minimum="500"
                                 Maximum="30000"
                                 StepFrequency="500" />
@@ -157,6 +162,7 @@
                                 <TextBlock Text="Custom Device Name" Style="{StaticResource CaptionSecondaryTextStyle}" />
                                 <TextBox
                                     x:Name="CfgDeviceNameBox"
+                                    AutomationProperties.Name="Custom device display name"
                                     MaxWidth="440"
                                     HorizontalAlignment="Stretch"
                                     PlaceholderText="Leave blank to use computer hostname"
@@ -172,9 +178,10 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBox
                                         x:Name="CfgIncomingDirBox"
+                                        AutomationProperties.Name="Incoming downloads folder path"
                                         PlaceholderText="Leave blank for default Downloads\Handfast"
                                         TextChanged="OnCfgFieldTextChanged" />
-                                    <Button Grid.Column="1" Content="Browse..." Click="OnBrowseIncomingFolderClicked" />
+                                    <Button Grid.Column="1" Content="Browse..." AutomationProperties.Name="Browse incoming downloads folder" ToolTipService.ToolTip="Pick incoming downloads folder" Click="OnBrowseIncomingFolderClicked" />
                                 </Grid>
                             </StackPanel>
 
@@ -188,10 +195,11 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBox
                                         x:Name="CfgContactsDirBox"
+                                        AutomationProperties.Name="Local vCard contacts folder path"
                                         PlaceholderText="Optional folder of .vcf contact cards served to paired devices"
                                         TextChanged="OnCfgFieldTextChanged" />
-                                    <Button Grid.Column="1" Content="Browse..." Click="OnBrowseContactsFolderClicked" />
-                                    <Button x:Name="ClearContactsDirBtn" Grid.Column="2" Content="Clear" Visibility="Collapsed" Click="OnClearContactsDirClicked" />
+                                    <Button Grid.Column="1" Content="Browse..." AutomationProperties.Name="Browse local contacts folder" ToolTipService.ToolTip="Pick local vCard contacts folder" Click="OnBrowseContactsFolderClicked" />
+                                    <Button x:Name="ClearContactsDirBtn" Grid.Column="2" Content="Clear" AutomationProperties.Name="Clear local contacts folder" Visibility="Collapsed" Click="OnClearContactsDirClicked" />
                                 </Grid>
                             </StackPanel>
 
@@ -223,12 +231,14 @@
 
                                 <TextBox
                                     x:Name="NewCmdKeyBox"
+                                    AutomationProperties.Name="New allowed command key"
                                     Grid.Row="0"
                                     Grid.Column="0"
                                     PlaceholderText="Command key (e.g. lock)"
                                     TextChanged="OnNewCmdDraftChanged" />
                                 <TextBox
                                     x:Name="NewCmdNameBox"
+                                    AutomationProperties.Name="New allowed command display name"
                                     Grid.Row="0"
                                     Grid.Column="1"
                                     PlaceholderText="Display name (optional)"
@@ -242,16 +252,20 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBox
                                         x:Name="NewCmdCommandBox"
+                                        AutomationProperties.Name="New allowed command program path and arguments"
                                         PlaceholderText="Program path &amp; arguments"
                                         TextChanged="OnNewCmdDraftChanged" />
                                     <Button
                                         Grid.Column="1"
                                         Content="Browse..."
+                                        AutomationProperties.Name="Browse command executable"
+                                        ToolTipService.ToolTip="Pick local executable program"
                                         Click="OnBrowseExecutableClicked" />
                                     <Button
                                         x:Name="AddRunCommandButton"
                                         Grid.Column="2"
                                         Content="Add"
+                                        AutomationProperties.Name="Add allowed local command"
                                         Click="OnAddRunCommandClicked" />
                                 </Grid>
                             </Grid>
@@ -271,6 +285,7 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBox
                                     x:Name="NewNotifAppBox"
+                                    AutomationProperties.Name="Allowed desktop notification application name"
                                     PlaceholderText="Application name (e.g. Firefox, Slack, Outlook)..."
                                     TextChanged="OnNewNotifAppTextChanged" />
                                 <Button
@@ -422,6 +437,7 @@
 
                         <TextBox
                             x:Name="LogSearchBox"
+                            AutomationProperties.Name="Filter daemon log lines"
                             Grid.Row="0"
                             Grid.Column="1"
                             PlaceholderText="Filter log lines by module, message, or timestamp..."

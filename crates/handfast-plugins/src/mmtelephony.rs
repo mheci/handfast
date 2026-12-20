@@ -148,6 +148,14 @@ impl Plugin for MmTelephonyPlugin {
         true
     }
 
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if !self.pending.is_empty() {
+            Some(std::time::Duration::ZERO)
+        } else {
+            Some(std::time::Duration::from_secs(2))
+        }
+    }
+
     fn has_telemetry(&self) -> bool {
         false
     }

@@ -62,12 +62,14 @@
                             </Grid.ColumnDefinitions>
                             <TextBox
                                 x:Name="NotifSearchBox"
+                                AutomationProperties.Name="Filter mirrored phone notifications"
                                 PlaceholderText="Filter notifications by app, title, or message..."
                                 TextChanged="OnNotifSearchChanged" />
                             <Button
                                 x:Name="ClearNotifSearchButton"
                                 Grid.Column="1"
                                 Content="Clear"
+                                AutomationProperties.Name="Clear notification filter"
                                 Visibility="Collapsed"
                                 Click="OnClearNotifSearchClicked" />
                         </Grid>
@@ -125,6 +127,7 @@
 
                             <TextBox
                                 x:Name="SmsBodyBox"
+                                AutomationProperties.Name="SMS message body"
                                 AcceptsReturn="True"
                                 TextWrapping="Wrap"
                                 MinHeight="72"
@@ -168,6 +171,7 @@
 
                                 <TextBox
                                     x:Name="SmsSearchBox"
+                                    AutomationProperties.Name="Filter SMS conversations"
                                     PlaceholderText="Filter threads by phone or text..."
                                     TextChanged="OnSmsSearchChanged" />
 

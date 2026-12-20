@@ -13,6 +13,7 @@
 //! nothing happened" is the worst possible outcome for a remote action.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
@@ -26,6 +27,9 @@ use crate::roster;
 
 /// Longest accepted command key, in bytes.
 const MAX_KEY_BYTES: usize = 128;
+const MAX_REMOTE_COMMANDS: usize = 128;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_COMMAND_BYTES: usize = 1024;
 
 /// One command the phone offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,18 +74,26 @@ pub fn parse_command_list(body: &Value) -> BTreeMap<String, RemoteCommand> {
     };
     let mut commands = BTreeMap::new();
     for (key, entry) in map {
+        if commands.len() >= MAX_REMOTE_COMMANDS {
+            break;
+        }
         if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
             continue;
         }
         let name = entry
             .get("name")
             .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_NAME_BYTES
+                    && !name.chars().any(char::is_control)
+            })
             .unwrap_or(&key)
             .to_string();
         let command = entry
             .get("command")
             .and_then(Value::as_str)
+            .filter(|cmd| cmd.len() <= MAX_COMMAND_BYTES && !cmd.chars().any(char::is_control))
             .unwrap_or_default()
             .to_string();
         commands.insert(key.clone(), RemoteCommand { key, name, command });
@@ -143,6 +155,14 @@ impl Plugin for RemoteCommandsPlugin {
 
     fn has_tick_work(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
     }
 
     fn has_telemetry(&self) -> bool {
@@ -448,5 +468,17 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[test]
+    fn parse_command_list_filters_control_chars_and_bounds_entries() {
+        let parsed = parse_command_list(&json!({
+            "good": { "name": "Lock", "command": "loginctl lock-session" },
+            "bad\nkey": { "name": "Evil", "command": "rm" },
+            "ctrl_fields": { "name": "Bad\0Name", "command": "cmd\nspoof" },
+        }));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["ctrl_fields"].name, "ctrl_fields");
+        assert!(parsed["ctrl_fields"].command.is_empty());
     }
 }

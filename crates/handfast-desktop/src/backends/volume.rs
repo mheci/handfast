@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -11,6 +12,7 @@ use crate::traits::{AudioSink, Volume};
 
 const PROGRAM: &str = "wpctl";
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Captured result of a finished command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,11 +44,15 @@ pub struct TokioRunner;
 #[async_trait]
 impl CommandRunner for TokioRunner {
     async fn run(&self, args: &[&str]) -> io::Result<CommandOutput> {
-        let output = tokio::process::Command::new(PROGRAM)
-            .args(args)
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::process::Command::new(PROGRAM)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{PROGRAM} timed out")))??;
         Ok(CommandOutput {
             success: output.status.success(),
             code: output.status.code(),

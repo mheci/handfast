@@ -170,8 +170,16 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
 
     public ValueTask<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
         ulong? sinceRevision,
-        CancellationToken ct = default) =>
-        new(HandfastBridge.GetGuiSnapshotIfChangedAsync(sinceRevision, DataDir, ct));
+        CancellationToken ct = default)
+    {
+        if (Thread.CurrentThread.IsBackground)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(HandfastBridge.GetGuiSnapshotIfChanged(sinceRevision, DataDir));
+        }
+        return new ValueTask<GuiSnapshotIfChangedResult>(
+            HandfastBridge.GetGuiSnapshotIfChangedAsync(sinceRevision, DataDir, ct));
+    }
 
     public Task StartDaemonAsync(CancellationToken ct = default) =>
         HandfastBridge.StartDaemonAsync(DataDir, ct);
@@ -478,7 +486,11 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
 
     public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default)
     {
-        DispatchedActions.Add((deviceId, action.ToJsonString()));
+        string json = action.ToJsonString();
+        lock (DispatchedActions)
+        {
+            DispatchedActions.Add((deviceId, json));
+        }
         return Task.CompletedTask;
     }
 
@@ -490,7 +502,10 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
             RealtimePointerKind.Presenter => $"{{\"PresenterPointer\":{{\"dx_milli\":{dx},\"dy_milli\":{dy}}}}}",
             _ => $"{{\"RemoteMove\":{{\"dx\":{dx},\"dy\":{dy}}}}}",
         };
-        DispatchedActions.Add((deviceId, json));
+        lock (DispatchedActions)
+        {
+            DispatchedActions.Add((deviceId, json));
+        }
     }
 
     public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default)

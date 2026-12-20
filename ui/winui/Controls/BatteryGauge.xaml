@@ -5,41 +5,39 @@
     VerticalAlignment="Center">
     <StackPanel
         Orientation="Horizontal"
-        Spacing="6"
+        Spacing="0"
         VerticalAlignment="Center">
-        <StackPanel
-            Orientation="Horizontal"
-            Spacing="1"
-            VerticalAlignment="Center">
+        <Border
+            x:Name="ChassisBorder"
+            Width="28"
+            Height="13"
+            Padding="2"
+            BorderThickness="1.2"
+            CornerRadius="3">
             <Border
-                x:Name="ChassisBorder"
-                Width="28"
-                Height="13"
-                Padding="2"
-                BorderThickness="1.2"
-                CornerRadius="3">
-                <Border
-                    x:Name="FillBar"
-                    HorizontalAlignment="Left"
-                    CornerRadius="1.5" />
-            </Border>
-            <Border
-                x:Name="TerminalNub"
-                Width="2.5"
-                Height="6"
-                CornerRadius="0,1.5,1.5,0"
-                VerticalAlignment="Center" />
-        </StackPanel>
+                x:Name="FillBar"
+                HorizontalAlignment="Left"
+                CornerRadius="1.5" />
+        </Border>
+        <Border
+            x:Name="TerminalNub"
+            Width="2.5"
+            Height="6"
+            Margin="1,0,0,0"
+            CornerRadius="0,1.5,1.5,0"
+            VerticalAlignment="Center" />
         <FontIcon
             x:Name="BoltIcon"
             Glyph="&#xE945;"
             FontSize="11"
+            Margin="6,0,0,0"
             VerticalAlignment="Center"
             Visibility="Collapsed" />
         <TextBlock
             x:Name="ChargeText"
             FontSize="12"
             FontWeight="SemiBold"
+            Margin="6,0,0,0"
             VerticalAlignment="Center" />
     </StackPanel>
 </UserControl>

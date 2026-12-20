@@ -10,8 +10,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 handfast-daemon = { path = "../crates/handfast-daemon" }
+handfast-net = { path = "../crates/handfast-net" }
+handfast-plugins = { path = "../crates/handfast-plugins" }
 handfast-proto = { path = "../crates/handfast-proto" }
 serde_json = "1"
+tokio = { version = "1", features = ["io-util"] }
 
 [[bin]]
 name = "frame_decode"

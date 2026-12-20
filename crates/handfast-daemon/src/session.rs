@@ -44,11 +44,45 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 /// Byte step that also releases a progress event.
 const PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
 
-/// How often every enabled plugin gets a tick.
+/// Safety-net fallback tick interval when the host desktop provides native OS
+/// push change notifications (e.g., Win32 `WM_CLIPBOARDUPDATE` + `WM_POWERBROADCAST`).
+const EVENT_DRIVEN_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Sub-second plugin deadline threshold: urgent drains (`Duration::ZERO`) and
+/// active child-process polls (`200ms` for `runcommand`) are always honoured
+/// immediately even when an OS desktop change watch is active.
+const URGENT_TICK_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Translate `DeviceHost`'s next per-plugin deadline into the actual session
+/// timer delay.
 ///
-/// The interval bounds how long a polled plugin's state can lag. Plugins that
-/// have nothing to say return an empty output, so this is a cheap wakeup.
-const PLUGIN_TICK_INTERVAL: Duration = Duration::from_secs(2);
+/// - Returns `None` when no active plugin needs periodic ticks (timer disarmed,
+///   zero idle wakeups).
+/// - On event-driven desktops (`DesktopChangeWatch`), stretches slow periodic
+///   polls (`>= 1s`, e.g., clipboard/battery) out to the 60s safety fallback
+///   while preserving sub-second urgent deadlines verbatim.
+/// - On polled-only desktops, honours `DeviceHost`'s exact adaptive per-plugin
+///   deadline.
+#[must_use]
+fn effective_tick_delay(event_driven: bool, host_delay: Option<Duration>) -> Option<Duration> {
+    let delay = host_delay?;
+    if event_driven && delay >= URGENT_TICK_THRESHOLD {
+        Some(delay.max(EVENT_DRIVEN_FALLBACK_INTERVAL))
+    } else {
+        Some(delay)
+    }
+}
+
+async fn next_desktop_change(watch: &mut Option<watch::Receiver<u64>>) {
+    match watch.as_mut() {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 /// An event from a session or a pairing task back to the daemon.
 #[derive(Debug)]
@@ -932,6 +966,7 @@ impl TransferRunner {
 /// One step of the session loop.
 enum SessionStep {
     Input(Option<SessionInput>),
+    DesktopChange,
     Tick,
     Stop(String),
     Receive(Option<Result<(), JoinError>>),
@@ -980,6 +1015,8 @@ async fn run(
         paired: true,
         connected: true,
     };
+    let mut desktop_changes = desktop.subscribe_changes();
+    let event_driven = desktop_changes.is_some();
     let mut host = DeviceHost::with_config(device, registry.as_ref(), desktop, config);
     for (name, enabled) in plugin_overrides {
         // Respect persisted per-device disables; only enable a plugin if its
@@ -998,8 +1035,10 @@ async fn run(
         runner.enqueue_all(transfers).await;
     }
 
-    let mut ticker = tokio::time::interval(PLUGIN_TICK_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let initial_delay = effective_tick_delay(event_driven, host.next_tick_delay_at(Instant::now()));
+    let mut tick_armed = initial_delay.is_some();
+    let tick_sleep = tokio::time::sleep(initial_delay.unwrap_or(EVENT_DRIVEN_FALLBACK_INTERVAL));
+    tokio::pin!(tick_sleep);
 
     let reason = loop {
         if let Some(runner) = runner.as_mut() {
@@ -1020,7 +1059,10 @@ async fn run(
                     biased;
                     reason = next_stop(&mut stop) => SessionStep::Stop(reason),
                     input = input.recv() => SessionStep::Input(input),
-                    _ = ticker.tick() => SessionStep::Tick,
+                    () = next_desktop_change(&mut desktop_changes), if event_driven => {
+                        SessionStep::DesktopChange
+                    }
+                    () = &mut tick_sleep, if tick_armed => SessionStep::Tick,
                     joined = runner.receives.join_next(), if receives_open => {
                         SessionStep::Receive(joined)
                     }
@@ -1037,7 +1079,10 @@ async fn run(
                     biased;
                     reason = next_stop(&mut stop) => SessionStep::Stop(reason),
                     input = input.recv() => SessionStep::Input(input),
-                    _ = ticker.tick() => SessionStep::Tick,
+                    () = next_desktop_change(&mut desktop_changes), if event_driven => {
+                        SessionStep::DesktopChange
+                    }
+                    () = &mut tick_sleep, if tick_armed => SessionStep::Tick,
                 }
             }
         };
@@ -1049,6 +1094,10 @@ async fn run(
                 if let Some(reason) = stop.borrow().clone() {
                     break reason;
                 }
+                let may_reschedule = !matches!(
+                    input,
+                    SessionInput::Telemetry { .. } | SessionInput::SftpCredentials { .. }
+                );
                 handle_input(
                     input,
                     &mut host,
@@ -1059,8 +1108,22 @@ async fn run(
                     &telemetry_revision,
                 )
                 .await;
+                if may_reschedule {
+                    match effective_tick_delay(
+                        event_driven,
+                        host.next_tick_delay_at(Instant::now()),
+                    ) {
+                        Some(delay) => {
+                            tick_armed = true;
+                            tick_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + delay);
+                        }
+                        None => tick_armed = false,
+                    }
+                }
             }
-            SessionStep::Tick => {
+            SessionStep::DesktopChange => {
                 let dispatch = host.on_tick().await;
                 if !dispatch.packets.is_empty()
                     || !dispatch.events.is_empty()
@@ -1072,6 +1135,38 @@ async fn run(
                 let transfers = send_dispatch(&link, &events, &device_id, dispatch).await;
                 if let Some(runner) = runner.as_mut() {
                     runner.enqueue_all(transfers).await;
+                }
+                match effective_tick_delay(event_driven, host.next_tick_delay_at(Instant::now())) {
+                    Some(delay) => {
+                        tick_armed = true;
+                        tick_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + delay);
+                    }
+                    None => tick_armed = false,
+                }
+            }
+            SessionStep::Tick => {
+                let (dispatch, host_delay) = host.on_tick_scheduled(Instant::now()).await;
+                if !dispatch.packets.is_empty()
+                    || !dispatch.events.is_empty()
+                    || !dispatch.errors.is_empty()
+                    || !dispatch.transfers.is_empty()
+                {
+                    telemetry_revision.fetch_add(1, Ordering::Release);
+                }
+                let transfers = send_dispatch(&link, &events, &device_id, dispatch).await;
+                if let Some(runner) = runner.as_mut() {
+                    runner.enqueue_all(transfers).await;
+                }
+                match effective_tick_delay(event_driven, host_delay) {
+                    Some(delay) => {
+                        tick_armed = true;
+                        tick_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + delay);
+                    }
+                    None => tick_armed = false,
                 }
             }
             SessionStep::Receive(joined) => {
@@ -2887,5 +2982,92 @@ mod tests {
                 && packet.body.get("url").and_then(serde_json::Value::as_str)
                     == Some("https://example.com")
         }));
+    }
+
+    #[test]
+    fn effective_tick_delay_disarms_when_idle_and_preserves_urgent_deadlines() {
+        // When DeviceHost reports no plugin needs periodic ticks, timer disarms completely.
+        assert_eq!(effective_tick_delay(true, None), None);
+        assert_eq!(effective_tick_delay(false, None), None);
+
+        // Urgent sub-second deadlines (queued drain / running command) are preserved on both.
+        assert_eq!(
+            effective_tick_delay(true, Some(Duration::ZERO)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            effective_tick_delay(true, Some(Duration::from_millis(200))),
+            Some(Duration::from_millis(200))
+        );
+
+        // Slow periodic polls stretch to 60s safety fallback when OS push events are active,
+        // while polled-only desktops honour DeviceHost's exact adaptive delay.
+        assert_eq!(
+            effective_tick_delay(true, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            effective_tick_delay(false, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn event_driven_desktop_change_wakes_session_immediately() {
+        let mock = MockDesktop::new();
+        let watch = handfast_desktop::DesktopChangeWatch::new();
+        let desktop = mock.desktop().with_change_watch(watch.clone());
+        let (link_tx, mut link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, _events_rx) = mpsc::channel(16);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            desktop,
+            events_tx,
+            SessionLimits::default(),
+        );
+
+        // Drain initial on_connect packets.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        while link_rx.try_recv().is_ok() {}
+
+        // Mutate mock clipboard and signal OS push event: session must emit a
+        // clipboard packet well under the 60s fallback (and 2s poll) interval.
+        mock.desktop()
+            .clipboard
+            .as_ref()
+            .expect("mock clipboard")
+            .write_text("instant-push-sync")
+            .await
+            .expect("write mock clipboard");
+        let start = Instant::now();
+        watch.notify();
+
+        let packet = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let pkt = link_rx.recv().await.expect("link stays open");
+                if pkt.ptype == types::CLIPBOARD {
+                    break pkt;
+                }
+            }
+        })
+        .await
+        .expect("event-driven clipboard change wakes session immediately");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "expected <500ms event-driven wakeup, got {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            packet
+                .body
+                .get("content")
+                .and_then(serde_json::Value::as_str),
+            Some("instant-push-sync")
+        );
+
+        stop_session(session).await;
     }
 }

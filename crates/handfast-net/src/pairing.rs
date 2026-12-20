@@ -144,6 +144,11 @@ impl PairingSession {
         if self.state == PairingState::Paired {
             return Err(NetError::Pairing("device is already paired".to_string()));
         }
+        if timestamp < 0 {
+            return Err(NetError::Pairing(
+                "pairing timestamp cannot be negative".to_string(),
+            ));
+        }
         self.state = PairingState::Requested { timestamp };
         self.origin = Some(PendingOrigin::Local);
         self.received_at_secs = None;
@@ -341,7 +346,13 @@ impl PairingSession {
             if self.state == PairingState::Paired {
                 return Ok(None);
             }
-            if timestamp.saturating_sub(now_secs).saturating_abs() > MAX_CLOCK_SKEW_SECS {
+            if timestamp < 0 || now_secs < 0 {
+                return Err(NetError::Pairing(
+                    "pairing timestamp cannot be negative".to_string(),
+                ));
+            }
+            let skew = (i128::from(timestamp) - i128::from(now_secs)).abs();
+            if skew > i128::from(MAX_CLOCK_SKEW_SECS) {
                 return Err(NetError::Pairing(
                     "pairing timestamp outside allowed clock skew".to_string(),
                 ));
@@ -363,6 +374,11 @@ impl PairingSession {
                     ));
                 }
                 if peer_protocol_version < PROTOCOL_VERSION {
+                    if now_secs < 0 {
+                        return Err(NetError::Pairing(
+                            "pairing timestamp cannot be negative".to_string(),
+                        ));
+                    }
                     self.state = PairingState::Requested {
                         timestamp: now_secs,
                     };

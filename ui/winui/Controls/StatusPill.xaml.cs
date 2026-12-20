@@ -1,7 +1,9 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace Handfast.WinUI.Controls;
 
@@ -19,14 +21,89 @@ public enum StatusTone
 }
 
 /// <summary>
-/// Semantic palette colors resolved for Dark and Light Windows 11 themes.
+/// Semantic palette colors resolved for Dark, Light, and Windows High-Contrast themes.
 /// </summary>
 public static class SemanticPalette
 {
     public readonly record struct ToneColors(Color Background, Color Border, Color Foreground);
 
+    private static AccessibilitySettings? s_accessibility;
+    private static UISettings? s_uiSettings;
+    private static volatile bool s_highContrastInitialized;
+    private static volatile bool s_isHighContrast;
+
+    public static bool IsHighContrast
+    {
+        get
+        {
+            if (!s_highContrastInitialized)
+            {
+                InitializeAccessibilityWatch();
+            }
+            return s_isHighContrast;
+        }
+    }
+
+    private static void InitializeAccessibilityWatch()
+    {
+        try
+        {
+            var acc = new AccessibilitySettings();
+            s_isHighContrast = acc.HighContrast;
+            acc.HighContrastChanged += (_, _) =>
+            {
+                try
+                {
+                    s_isHighContrast = acc.HighContrast;
+                }
+                catch
+                {
+                    s_isHighContrast = false;
+                }
+            };
+            s_accessibility = acc;
+            s_uiSettings = new UISettings();
+        }
+        catch
+        {
+            s_isHighContrast = false;
+        }
+        finally
+        {
+            s_highContrastInitialized = true;
+        }
+    }
+
+    private static Color SystemUiColor(UIElementType kind, Color fallback)
+    {
+        try
+        {
+            UISettings? ui = s_uiSettings;
+            if (ui is not null)
+            {
+                return ui.UIElementColor(kind);
+            }
+        }
+        catch
+        {
+            // Fallback when WinRT UISettings is unavailable in headless console runner.
+        }
+        return fallback;
+    }
+
     public static ToneColors Resolve(StatusTone tone, ElementTheme actualTheme)
     {
+        if (IsHighContrast)
+        {
+            Color hcBg = SystemUiColor(UIElementType.Window, Color.FromArgb(255, 0, 0, 0));
+            Color hcText = SystemUiColor(UIElementType.WindowText, Color.FromArgb(255, 255, 255, 255));
+            Color hcHighlight = SystemUiColor(UIElementType.Hotlight, Color.FromArgb(255, 255, 255, 0));
+            Color hcBorder = tone is StatusTone.Warning or StatusTone.Danger or StatusTone.Accent
+                ? hcHighlight
+                : hcText;
+            return new ToneColors(hcBg, hcBorder, hcBorder);
+        }
+
         bool dark = actualTheme != ElementTheme.Light;
         return (tone, dark) switch
         {
@@ -36,7 +113,7 @@ public static class SemanticPalette
                 Color.FromArgb(255, 94, 234, 212)),
             (StatusTone.Accent, false) => new(
                 Color.FromArgb(32, 13, 148, 136),
-                Color.FromArgb(135, 13, 148, 136),
+                Color.FromArgb(150, 15, 118, 110),
                 Color.FromArgb(255, 15, 118, 110)),
 
             (StatusTone.Info, true) => new(
@@ -45,7 +122,7 @@ public static class SemanticPalette
                 Color.FromArgb(255, 125, 211, 252)),
             (StatusTone.Info, false) => new(
                 Color.FromArgb(30, 2, 132, 199),
-                Color.FromArgb(125, 2, 132, 199),
+                Color.FromArgb(140, 3, 105, 161),
                 Color.FromArgb(255, 3, 105, 161)),
 
             (StatusTone.Success, true) => new(
@@ -54,7 +131,7 @@ public static class SemanticPalette
                 Color.FromArgb(255, 110, 231, 183)),
             (StatusTone.Success, false) => new(
                 Color.FromArgb(32, 5, 150, 105),
-                Color.FromArgb(135, 5, 150, 105),
+                Color.FromArgb(145, 4, 120, 87),
                 Color.FromArgb(255, 4, 120, 87)),
 
             (StatusTone.Warning, true) => new(
@@ -63,8 +140,8 @@ public static class SemanticPalette
                 Color.FromArgb(255, 252, 211, 77)),
             (StatusTone.Warning, false) => new(
                 Color.FromArgb(36, 217, 119, 6),
-                Color.FromArgb(140, 217, 119, 6),
-                Color.FromArgb(255, 180, 83, 9)),
+                Color.FromArgb(165, 180, 83, 9),
+                Color.FromArgb(255, 146, 64, 14)),
 
             (StatusTone.Danger, true) => new(
                 Color.FromArgb(48, 244, 63, 94),
@@ -72,7 +149,7 @@ public static class SemanticPalette
                 Color.FromArgb(255, 253, 164, 175)),
             (StatusTone.Danger, false) => new(
                 Color.FromArgb(32, 225, 29, 72),
-                Color.FromArgb(135, 225, 29, 72),
+                Color.FromArgb(155, 190, 18, 60),
                 Color.FromArgb(255, 190, 18, 60)),
 
             (_, true) => new(
@@ -81,8 +158,8 @@ public static class SemanticPalette
                 Color.FromArgb(255, 203, 213, 225)),
             (_, false) => new(
                 Color.FromArgb(28, 100, 116, 139),
-                Color.FromArgb(92, 100, 116, 139),
-                Color.FromArgb(255, 71, 85, 105)),
+                Color.FromArgb(110, 71, 85, 105),
+                Color.FromArgb(255, 51, 65, 85)),
         };
     }
 
@@ -146,24 +223,32 @@ public static class SemanticPalette
         Brush(Color.FromArgb(0, 0, 0, 0));
 
     public static SolidColorBrush CardStrokeBrush(ElementTheme actualTheme) =>
-        Brush(actualTheme == ElementTheme.Light
-            ? Color.FromArgb(32, 15, 23, 42)
-            : Color.FromArgb(36, 255, 255, 255));
+        IsHighContrast
+            ? Brush(SystemUiColor(UIElementType.WindowText, Color.FromArgb(255, 255, 255, 255)))
+            : Brush(actualTheme == ElementTheme.Light
+                ? Color.FromArgb(42, 15, 23, 42)
+                : Color.FromArgb(36, 255, 255, 255));
 
     public static SolidColorBrush LayerFillBrush(ElementTheme actualTheme) =>
-        Brush(actualTheme == ElementTheme.Light
-            ? Color.FromArgb(140, 255, 255, 255)
-            : Color.FromArgb(20, 255, 255, 255));
+        IsHighContrast
+            ? Brush(SystemUiColor(UIElementType.Window, Color.FromArgb(255, 0, 0, 0)))
+            : Brush(actualTheme == ElementTheme.Light
+                ? Color.FromArgb(185, 255, 255, 255)
+                : Color.FromArgb(20, 255, 255, 255));
 
     public static SolidColorBrush PrimaryTextBrush(ElementTheme actualTheme) =>
-        Brush(actualTheme == ElementTheme.Light
-            ? Color.FromArgb(255, 15, 23, 42)
-            : Color.FromArgb(255, 241, 245, 249));
+        IsHighContrast
+            ? Brush(SystemUiColor(UIElementType.WindowText, Color.FromArgb(255, 255, 255, 255)))
+            : Brush(actualTheme == ElementTheme.Light
+                ? Color.FromArgb(255, 15, 23, 42)
+                : Color.FromArgb(255, 241, 245, 249));
 
     public static SolidColorBrush SecondaryTextBrush(ElementTheme actualTheme) =>
-        Brush(actualTheme == ElementTheme.Light
-            ? Color.FromArgb(255, 71, 85, 105)
-            : Color.FromArgb(255, 148, 163, 184));
+        IsHighContrast
+            ? Brush(SystemUiColor(UIElementType.WindowText, Color.FromArgb(255, 255, 255, 255)))
+            : Brush(actualTheme == ElementTheme.Light
+                ? Color.FromArgb(255, 51, 65, 85)
+                : Color.FromArgb(255, 148, 163, 184));
 
     public static SolidColorBrush SuccessBrush(ElementTheme actualTheme) =>
         Brush(Resolve(StatusTone.Success, actualTheme).Foreground);
@@ -203,6 +288,8 @@ public sealed partial class StatusPill : UserControl
             typeof(StatusPill),
             new PropertyMetadata(true, OnVisualPropertyChanged));
 
+    private (ElementTheme Theme, StatusTone Tone, bool ShowDot, string Text)? _appliedState;
+
     public StatusPill()
     {
         InitializeComponent();
@@ -238,8 +325,20 @@ public sealed partial class StatusPill : UserControl
 
     private void ApplyVisuals()
     {
-        var colors = SemanticPalette.Resolve(Tone, ActualTheme);
-        bool boxed = SemanticPalette.ShouldRenderBadgeBox(Tone);
+        ElementTheme theme = ActualTheme;
+        StatusTone tone = Tone;
+        bool showDot = ShowDot;
+        string text = Text ?? string.Empty;
+
+        var stateKey = (theme, tone, showDot, text);
+        if (_appliedState == stateKey)
+        {
+            return;
+        }
+        _appliedState = stateKey;
+
+        var colors = SemanticPalette.Resolve(tone, theme);
+        bool boxed = SemanticPalette.ShouldRenderBadgeBox(tone);
 
         if (boxed)
         {
@@ -257,12 +356,13 @@ public sealed partial class StatusPill : UserControl
             PillBorder.BorderBrush = transparent;
             PillBorder.BorderThickness = new Thickness(0);
             PillBorder.Padding = new Thickness(1, 1, 2, 1);
-            LabelBlock.Foreground = SemanticPalette.SecondaryTextBrush(ActualTheme);
+            LabelBlock.Foreground = SemanticPalette.SecondaryTextBrush(theme);
             LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
         }
 
         DotEllipse.Fill = SemanticPalette.Brush(colors.Foreground);
-        DotEllipse.Visibility = ShowDot ? Visibility.Visible : Visibility.Collapsed;
-        LabelBlock.Text = Text ?? string.Empty;
+        DotEllipse.Visibility = showDot ? Visibility.Visible : Visibility.Collapsed;
+        LabelBlock.Text = text;
+        AutomationProperties.SetName(this, text);
     }
 }

@@ -142,6 +142,30 @@ public static partial class WindowInterop
     }
 
     /// <summary>
+    /// Schedule a one-shot background Gen2/LOH heap compaction 1.5s after initial window launch
+    /// so cold-boot WinRT/XAML initialization temporaries are returned from Private Commit
+    /// without calling <c>K32EmptyWorkingSet</c> on hot visible pages.
+    /// </summary>
+    public static void ScheduleStartupHeapCompaction()
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1_500).ConfigureAwait(false);
+            try
+            {
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            }
+            catch
+            {
+                // Best-effort post-boot heap compaction.
+            }
+        });
+    }
+
+    /// <summary>
     /// Schedule a background working-set trim 150ms after hiding to tray so UI hide latency
     /// remains instant while DWM/XAML composition buffers are reclaimed into minimal background RAM.
     /// </summary>

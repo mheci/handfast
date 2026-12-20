@@ -21,6 +21,7 @@
 //!   upstream single-packet `"uids"` array + top-level `<uid>` map layout.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_desktop::ContactRecord;
@@ -50,6 +51,12 @@ const MAX_TELEMETRY_CONTACTS: usize = 512;
 
 /// Maximum phone numbers or emails extracted per contact summary.
 const MAX_CONTACT_ENDPOINTS: usize = 8;
+
+/// Maximum unfolded property lines examined per vCard.
+const MAX_VCARD_LINES: usize = 512;
+
+/// Maximum byte length of a single extracted contact name, phone, or email.
+const MAX_CONTACT_FIELD_BYTES: usize = 256;
 
 /// Decode RFC 2045 quoted-printable UTF-8 text commonly used in Android vCard 2.1.
 fn decode_quoted_printable(input: &str) -> String {
@@ -106,6 +113,9 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
             owned.pop();
             qp_continuation = true;
         }
+        if lines.len() >= MAX_VCARD_LINES {
+            break;
+        }
         lines.push(owned);
     }
 
@@ -125,7 +135,10 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
         } else {
             raw_val.trim().replace("\\,", ",").replace("\\;", ";")
         };
-        if val.is_empty() || val.chars().any(char::is_control) {
+        if val.is_empty()
+            || val.len() > MAX_CONTACT_FIELD_BYTES
+            || val.chars().any(char::is_control)
+        {
             continue;
         }
         let prop_name = prop_upper
@@ -195,6 +208,8 @@ pub struct ContactsPlugin {
     peer_timestamps: BTreeMap<String, i64>,
     /// Synced contacts received from the peer (`uid -> ContactRecord`).
     synced: BTreeMap<String, ContactRecord>,
+    /// Pre-parsed summaries cached on vCard arrival so telemetry never re-parses vCards.
+    summaries: BTreeMap<String, ContactSummary>,
 }
 
 impl ContactsPlugin {
@@ -206,6 +221,7 @@ impl ContactsPlugin {
             sync_queued: false,
             peer_timestamps: BTreeMap::new(),
             synced: BTreeMap::new(),
+            summaries: BTreeMap::new(),
         }
     }
 
@@ -314,6 +330,7 @@ impl ContactsPlugin {
     ) -> Result<PluginOutput, PluginError> {
         let reported = Self::parse_peer_uids_timestamps(body);
         self.synced.retain(|uid, _| reported.contains_key(uid));
+        self.summaries.retain(|uid, _| reported.contains_key(uid));
 
         let mut needed = Vec::new();
         for (uid, &timestamp) in &reported {
@@ -364,6 +381,8 @@ impl ContactsPlugin {
                     continue;
                 }
                 let timestamp_ms = self.peer_timestamps.get(uid).copied().unwrap_or(0);
+                let summary = parse_vcard_summary(uid, vcard);
+                self.summaries.insert(uid.to_string(), summary);
                 self.synced.insert(
                     uid.to_string(),
                     ContactRecord {
@@ -382,9 +401,11 @@ impl ContactsPlugin {
             if is_valid_uid(uid)
                 && !vcard.is_empty()
                 && vcard.len() <= MAX_VCARD_BYTES
-                && self.synced.len() < MAX_SYNCED_CONTACTS
+                && (self.synced.contains_key(uid) || self.synced.len() < MAX_SYNCED_CONTACTS)
             {
                 let timestamp_ms = self.peer_timestamps.get(uid).copied().unwrap_or(0);
+                let summary = parse_vcard_summary(uid, vcard);
+                self.summaries.insert(uid.to_string(), summary);
                 self.synced.insert(
                     uid.to_string(),
                     ContactRecord {
@@ -415,6 +436,14 @@ impl Plugin for ContactsPlugin {
 
     fn has_tick_work(&self) -> bool {
         self.sync_queued
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.sync_queued {
+            Some(Duration::ZERO)
+        } else {
+            None
+        }
     }
 
     fn has_telemetry(&self) -> bool {
@@ -472,6 +501,9 @@ impl Plugin for ContactsPlugin {
                 for (uid, timestamp) in list {
                     if !is_valid_uid(&uid) {
                         continue;
+                    }
+                    if uids.len() >= MAX_SYNCED_CONTACTS {
+                        break;
                     }
                     body.insert(uid.clone(), json!(timestamp));
                     uids.push(Value::String(uid));
@@ -548,16 +580,17 @@ impl Plugin for ContactsPlugin {
         self.sync_queued = false;
         self.peer_timestamps.clear();
         self.synced.clear();
+        self.summaries.clear();
         Ok(PluginOutput::new())
     }
 
     fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
         let total_reported = self.peer_timestamps.len().max(self.synced.len());
         let contacts = self
-            .synced
+            .summaries
             .values()
             .take(MAX_TELEMETRY_CONTACTS)
-            .map(|record| parse_vcard_summary(&record.uid, &record.vcard))
+            .cloned()
             .collect();
         telemetry.contacts = ContactsTelemetry {
             total_reported,
@@ -817,5 +850,52 @@ mod tests {
         let body = json!({ "uids": uids });
         let requested = ContactsPlugin::requested_uids(body.as_object().unwrap());
         assert_eq!(requested.len(), MAX_UIDS_PER_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cached_vcard_summaries_prune_deleted_uids_and_bound_pathological_vcards() {
+        let desktop = handfast_desktop::Desktop::default();
+        let mut plugin = ContactsPlugin::new();
+        send(
+            &mut plugin,
+            &desktop,
+            types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
+            json!({ "uids": ["u1", "u2"], "u1": 100, "u2": 100 }),
+        )
+        .await;
+        let many_lines = format!(
+            "BEGIN:VCARD\r\nFN:Grace Hopper\r\n{}TEL:+15550101\r\nEND:VCARD",
+            "X-JUNK:pad\r\n".repeat(700)
+        );
+        send(
+            &mut plugin,
+            &desktop,
+            types::CONTACTS_RESPONSE_VCARDS,
+            json!({
+                "uids": ["u1", "u2"],
+                "u1": many_lines,
+                "u2": "BEGIN:VCARD\r\nFN:Alan\0Bad\r\nEMAIL:alan@example.org\r\nEND:VCARD",
+            }),
+        )
+        .await;
+        let mut telem = DeviceTelemetry::default();
+        plugin.telemetry(&mut telem);
+        assert_eq!(telem.contacts.contacts.len(), 2);
+        assert_eq!(telem.contacts.contacts[0].full_name, "Grace Hopper");
+        // Control-char FN falls back cleanly to UID while preserving clean EMAIL.
+        assert_eq!(telem.contacts.contacts[1].full_name, "u2");
+        assert_eq!(telem.contacts.contacts[1].emails, vec!["alan@example.org"]);
+
+        // Peer deletes u1 in subsequent UID table -> cached summary is pruned too.
+        send(
+            &mut plugin,
+            &desktop,
+            types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
+            json!({ "uids": ["u2"], "u2": 100 }),
+        )
+        .await;
+        plugin.telemetry(&mut telem);
+        assert_eq!(telem.contacts.contacts.len(), 1);
+        assert_eq!(telem.contacts.contacts[0].uid, "u2");
     }
 }

@@ -2,6 +2,7 @@ using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
@@ -412,6 +413,8 @@ public sealed partial class PluginsPage : Page
                 Padding = new Thickness(10, 4, 10, 4),
                 FontSize = 12,
             };
+            AutomationProperties.SetName(pktBtn, $"{(expanded ? "Hide" : "Show")} wire packets for {friendlyTitle}");
+            ToolTipService.SetToolTip(pktBtn, $"Toggle incoming and outgoing packet types for {friendlyTitle}");
             pktBtn.Click += (_, _) =>
             {
                 if (!_controller.ExpandedPluginPackets.Remove(pluginName))
@@ -431,6 +434,8 @@ public sealed partial class PluginsPage : Page
                 Padding = new Thickness(10, 4, 10, 4),
                 FontSize = 12,
             };
+            AutomationProperties.SetName(resetBtn, $"Reset {friendlyTitle} override to global default");
+            ToolTipService.SetToolTip(resetBtn, $"Reset {friendlyTitle} to use global default");
             resetBtn.Click += (_, _) => _ = _controller.SetPluginEnabledAsync(scopeDevId, pluginName, null);
             rightRow.Children.Add(resetBtn);
         }
@@ -445,6 +450,8 @@ public sealed partial class PluginsPage : Page
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        AutomationProperties.SetName(toggle, $"Enable {friendlyTitle}");
+        ToolTipService.SetToolTip(toggle, $"Enable or disable {friendlyTitle}");
         toggle.Toggled += (_, _) =>
         {
             if (toggle.IsOn == desiredState)

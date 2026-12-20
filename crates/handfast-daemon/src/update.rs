@@ -397,18 +397,29 @@ fn parse_hex(value: &str) -> Option<[u8; 32]> {
 /// Fails when the scheme is not `https`, the authority carries user
 /// information, or the host is not in [`ALLOWED_HOSTS`].
 pub fn check_url(url: &str) -> Result<(), UpdateError> {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(UpdateError::Url(
+            "URL contains control characters or whitespace".to_string(),
+        ));
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return Err(UpdateError::Url(format!("{url} is not https")));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err(UpdateError::Url(format!("{url} has no plain host")));
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return Err(UpdateError::Url(format!(
+                    "{url} uses disallowed port :{port}"
+                )));
+            }
+            h.to_ascii_lowercase()
+        }
+        None => authority.to_ascii_lowercase(),
+    };
     if ALLOWED_HOSTS.contains(&host.as_str()) {
         return Ok(());
     }
@@ -1291,5 +1302,15 @@ mod tests {
             resolve_redirect(base, "/mheci/handfast/releases/other").unwrap(),
             "https://github.com/mheci/handfast/releases/other"
         );
+    }
+
+    #[test]
+    fn check_url_rejects_non_443_ports_control_chars_and_backslashes() {
+        assert!(check_url("https://github.com:443/mheci/handfast").is_ok());
+        assert!(check_url("https://github.com:8443/mheci/handfast").is_err());
+        assert!(check_url("https://github.com:abc/mheci/handfast").is_err());
+        assert!(check_url("https://github.com\\@evil.example/asset").is_err());
+        assert!(check_url("https://github.com/mheci\r\nHost: evil").is_err());
+        assert!(check_url("https://github.com/mheci/handfast ").is_err());
     }
 }

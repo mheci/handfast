@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -9,6 +10,7 @@ use crate::error::{DesktopError, Result};
 use crate::traits::Lock;
 
 const PROGRAM: &str = "loginctl";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Captured result of a finished `loginctl` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,11 +40,15 @@ pub struct TokioLockRunner;
 #[async_trait]
 impl LockRunner for TokioLockRunner {
     async fn run(&self, args: &[&str]) -> io::Result<LockOutput> {
-        let output = tokio::process::Command::new(PROGRAM)
-            .args(args)
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::process::Command::new(PROGRAM)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{PROGRAM} timed out")))??;
         Ok(LockOutput {
             success: output.status.success(),
             code: output.status.code(),

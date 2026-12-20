@@ -68,12 +68,15 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBox
                                     x:Name="SearchBox"
+                                    AutomationProperties.Name="Filter devices by name or type"
                                     PlaceholderText="Filter by device name or type..."
                                     TextChanged="OnSearchTextChanged" />
                                 <Button
                                     x:Name="ClearSearchButton"
                                     Grid.Column="1"
                                     Content="Clear"
+                                    AutomationProperties.Name="Clear device filter"
+                                    ToolTipService.ToolTip="Clear device search filter"
                                     Visibility="Collapsed"
                                     Click="OnClearSearchClicked" />
                             </Grid>
@@ -88,12 +91,15 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBox
                                     x:Name="CustomPingBox"
+                                    AutomationProperties.Name="Custom ping message"
                                     PlaceholderText="Optional message sent when clicking Ping..."
                                     TextChanged="OnCustomPingTextChanged" />
                                 <Button
                                     x:Name="ClearPingButton"
                                     Grid.Column="1"
                                     Content="Clear"
+                                    AutomationProperties.Name="Clear custom ping message"
+                                    ToolTipService.ToolTip="Clear custom ping message"
                                     Visibility="Collapsed"
                                     Click="OnClearPingClicked" />
                             </Grid>

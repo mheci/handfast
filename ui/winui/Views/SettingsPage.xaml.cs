@@ -2,6 +2,7 @@ using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -308,6 +309,7 @@ public sealed partial class SettingsPage : Page
             EditableRunCommand entry = draft.RunCommands[i];
 
             var keyBox = new TextBox { Text = entry.Key, PlaceholderText = "key" };
+            AutomationProperties.SetName(keyBox, $"Command {rowIndex + 1} key");
             keyBox.TextChanged += (_, _) =>
             {
                 entry.Key = keyBox.Text ?? string.Empty;
@@ -317,6 +319,7 @@ public sealed partial class SettingsPage : Page
             };
 
             var nameBox = new TextBox { Text = entry.Name, PlaceholderText = "Display name" };
+            AutomationProperties.SetName(nameBox, $"Command {rowIndex + 1} display name");
             nameBox.TextChanged += (_, _) =>
             {
                 entry.Name = nameBox.Text ?? string.Empty;
@@ -326,6 +329,7 @@ public sealed partial class SettingsPage : Page
             };
 
             var cmdBox = new TextBox { Text = entry.Command, PlaceholderText = "Executable & args" };
+            AutomationProperties.SetName(cmdBox, $"Command {rowIndex + 1} executable path and arguments");
             cmdBox.TextChanged += (_, _) =>
             {
                 entry.Command = cmdBox.Text ?? string.Empty;
@@ -335,6 +339,7 @@ public sealed partial class SettingsPage : Page
             };
 
             var removeBtn = new Button { Content = "Remove" };
+            AutomationProperties.SetName(removeBtn, $"Remove command {entry.Key}");
             removeBtn.Click += (_, _) =>
             {
                 if (rowIndex >= 0 && rowIndex < draft.RunCommands.Count)
@@ -415,6 +420,7 @@ public sealed partial class SettingsPage : Page
                 Padding = new Thickness(8, 2, 8, 2),
                 FontSize = 11,
             };
+            AutomationProperties.SetName(delBtn, $"Remove allowed notification app {appName}");
             delBtn.Click += (_, _) =>
             {
                 if (idx >= 0 && idx < draft.SendNotificationsApps.Count)

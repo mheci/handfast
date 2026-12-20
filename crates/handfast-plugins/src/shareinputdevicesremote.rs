@@ -206,6 +206,14 @@ impl Plugin for ShareInputDevicesRemotePlugin {
         !self.pending.is_empty()
     }
 
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::time::Duration::ZERO)
+        }
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if self.pending.is_empty() {
             return Ok(PluginOutput::new());

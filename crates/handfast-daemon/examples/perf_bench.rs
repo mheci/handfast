@@ -16,6 +16,7 @@ use handfast_daemon::control::{
     ControlClient, ControlResponse, ControlServer, DaemonCommand, DaemonConfigSnapshot,
     DaemonStatus, DeviceSummary, GuiSnapshot, IdentitySummary, PairedDevice, RunCommandEntry,
 };
+use handfast_daemon::ffi::bridge_call_json;
 use handfast_desktop::{Desktop, Input, KeyEvent, MockDesktop, PointerEvent};
 use handfast_net::{
     PayloadLimits, PayloadPeer, PayloadService, PayloadSource, PeerCertificate, TlsIdentity,
@@ -29,6 +30,7 @@ use handfast_runtime::{
     RemotePlayerTelemetry, RemoteSinkTelemetry, SftpTelemetry, SignalSubscription,
     SmsConversationSummary, SmsMessageItem, SmsTelemetry,
 };
+use handfast_store::{DeviceRecord, Store};
 use handfast_testkit::payload_peer::{
     PayloadReceiver, PayloadReceiverConfig, PayloadSender, PayloadSenderConfig,
 };
@@ -42,6 +44,8 @@ const TICK_ITERS: u64 = 10_000;
 const TELEMETRY_ITERS: u64 = 5_000;
 const SNAPSHOT_IPC_ITERS: u64 = 500;
 const ACTION_IPC_ITERS: u64 = 1_000;
+const STORE_ITERS: u64 = 500;
+const FFI_ITERS: u64 = 500;
 
 struct CountingInput {
     pointer_events: AtomicU64,
@@ -490,7 +494,7 @@ fn bench_control_ipc(base_telemetry: DeviceTelemetry) -> Result<(), Box<dyn Erro
         }
     });
 
-    let client = ControlClient::new(data_dir)?;
+    let client = ControlClient::new(data_dir.clone())?;
 
     // Warmup
     for _ in 0..10 {
@@ -546,8 +550,86 @@ fn bench_control_ipc(base_telemetry: DeviceTelemetry) -> Result<(), Box<dyn Erro
         act_rps,
     );
 
+    // Direct C-ABI bridge (`bridge_call_json`) conditional unchanged round-trip
+    // against the live loopback pipe server.
+    let ffi_req = serde_json::to_vec(&json!({
+        "op": "gui_snapshot_if_changed",
+        "data_dir": data_dir.display().to_string(),
+        "since_revision": 1,
+    }))?;
+    let mut ffi_resp_bytes = 0usize;
+    for _ in 0..10 {
+        let resp = bridge_call_json(black_box(&ffi_req));
+        ffi_resp_bytes = resp.len();
+        black_box(resp);
+    }
+    let start_ffi = Instant::now();
+    for _ in 0..FFI_ITERS {
+        let resp = bridge_call_json(black_box(&ffi_req));
+        black_box(resp);
+    }
+    let ffi_elapsed = start_ffi.elapsed();
+    let ffi_us = ffi_elapsed.as_secs_f64() * 1_000_000.0 / FFI_ITERS as f64;
+    let ffi_rps = FFI_ITERS as f64 / ffi_elapsed.as_secs_f64();
+    println!(
+        "BENCH|ffi.gui_snapshot_if_changed_c_abi|iters={FFI_ITERS}|elapsed_ms={:.2}|us_per_req={:.1}|req_per_sec={:.1}|resp_bytes={ffi_resp_bytes}",
+        ffi_elapsed.as_secs_f64() * 1_000.0,
+        ffi_us,
+        ffi_rps,
+    );
+
     server_rt.block_on(server_handle.shutdown());
     responder.abort();
+    Ok(())
+}
+
+fn bench_store_snapshot() -> Result<(), Box<dyn Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let store = Store::open(temp_dir.path().join("state.db"))?;
+    let plugin_names: Vec<&'static str> = handfast_plugins::metas()
+        .iter()
+        .map(|meta| meta.name)
+        .collect();
+
+    for idx in 0..5u8 {
+        let id = format!("{idx:032x}");
+        store.upsert_device(&DeviceRecord {
+            id: id.clone(),
+            name: format!("Paired Phone {idx}"),
+            device_type: "phone".to_string(),
+            paired: true,
+            last_seen: Some(1_766_000_000 + i64::from(idx)),
+            certificate_fingerprint: Some([idx.wrapping_add(1); 32]),
+        })?;
+        store.set_plugin_enabled(&id, "ping", idx % 2 == 0)?;
+        store.set_plugin_enabled(&id, "clipboard", true)?;
+    }
+    store.set_global_plugin_enabled("findmyphone", Some(true))?;
+    store.set_global_plugin_enabled("virtualmonitor", Some(false))?;
+    store.set_setting("device_name", "Bench Workstation")?;
+    store.set_setting("incoming_dir", "C:\\Users\\bench\\Downloads\\Handfast")?;
+
+    let target_id = format!("{:032x}", 0u8);
+    for _ in 0..10 {
+        black_box(store.gui_state_snapshot()?);
+        black_box(store.effective_plugin_overrides(&target_id, &plugin_names)?);
+    }
+
+    let start = Instant::now();
+    for _ in 0..STORE_ITERS {
+        let snap = store.gui_state_snapshot()?;
+        let eff = store.effective_plugin_overrides(black_box(&target_id), &plugin_names)?;
+        black_box((snap, eff));
+    }
+    let elapsed = start.elapsed();
+    let us_per_op = elapsed.as_secs_f64() * 1_000_000.0 / STORE_ITERS as f64;
+    let ops_per_sec = STORE_ITERS as f64 / elapsed.as_secs_f64();
+    println!(
+        "BENCH|store.gui_state_snapshot_and_overrides|iters={STORE_ITERS}|elapsed_ms={:.2}|us_per_op={:.1}|ops_per_sec={:.1}",
+        elapsed.as_secs_f64() * 1_000.0,
+        us_per_op,
+        ops_per_sec,
+    );
     Ok(())
 }
 
@@ -565,5 +647,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
 
     bench_control_ipc(base_telemetry)?;
+    bench_store_snapshot()?;
     Ok(())
 }

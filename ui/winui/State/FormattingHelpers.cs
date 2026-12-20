@@ -158,18 +158,22 @@ public static class FormattingHelpers
 
     public static string FormatUptime(ulong secs)
     {
-        ulong hours = secs / 3600;
-        ulong mins = (secs % 3600) / 60;
-        ulong rem = secs % 60;
+        if (secs < 60)
+        {
+            return "< 1m";
+        }
+        ulong days = secs / 86_400;
+        ulong hours = (secs % 86_400) / 3_600;
+        ulong mins = (secs % 3_600) / 60;
+        if (days > 0)
+        {
+            return hours > 0 ? $"{days}d {hours}h" : $"{days}d";
+        }
         if (hours > 0)
         {
-            return $"{hours}h {mins}m {rem}s";
+            return $"{hours}h {mins}m";
         }
-        if (mins > 0)
-        {
-            return $"{mins}m {rem}s";
-        }
-        return $"{rem}s";
+        return $"{mins}m";
     }
 
     public static string FormatDurationMs(long ms)

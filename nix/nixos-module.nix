@@ -75,6 +75,10 @@ in
         Restart = "on-failure";
         RestartSec = 5;
         NoNewPrivileges = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
         RestrictAddressFamilies = [
           "AF_UNIX"
           "AF_INET"

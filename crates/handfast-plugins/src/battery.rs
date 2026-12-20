@@ -10,6 +10,8 @@
 //! it changes, and parses the peer's reports so a UI can show the phone's
 //! charge.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use handfast_desktop::traits::BatteryStatus;
 use handfast_proto::{types, Packet};
@@ -53,8 +55,8 @@ fn parse(packet: &Packet) -> Option<BatteryState> {
     let threshold = packet
         .body
         .get("thresholdEvent")
-        .and_then(Value::as_u64)
-        .map(|value| value.min(1) as u8);
+        .and_then(Value::as_i64)
+        .map(|value| u8::from(value > 0));
     let charge = match raw_charge {
         -1 => None,
         0..=100 => Some(raw_charge as u8),
@@ -72,6 +74,8 @@ fn parse(packet: &Packet) -> Option<BatteryState> {
 pub struct BatteryPlugin {
     last_reported: Option<BatteryStatus>,
     peer_battery: Option<BatteryTelemetry>,
+    no_battery_host: bool,
+    unchanged_ticks: u32,
 }
 
 impl BatteryPlugin {
@@ -81,6 +85,8 @@ impl BatteryPlugin {
         Self {
             last_reported: None,
             peer_battery: None,
+            no_battery_host: false,
+            unchanged_ticks: 0,
         }
     }
 
@@ -91,24 +97,27 @@ impl BatteryPlugin {
         force: bool,
     ) -> Result<Option<Packet>, PluginError> {
         let Some(battery) = ctx.desktop.battery.as_ref() else {
+            self.no_battery_host = true;
             return Ok(None);
         };
         let status = battery
             .status()
             .await
             .map_err(|error| PluginError::Backend(error.to_string()))?;
+        if status.charge < 0 {
+            // Desktop PCs without a physical battery never emit `-1%` packets
+            // and do not need periodic battery polling ticks.
+            self.last_reported = Some(status);
+            self.no_battery_host = true;
+            return Ok(None);
+        }
+        self.no_battery_host = false;
         if !force && self.last_reported == Some(status) {
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
             return Ok(None);
         }
         self.last_reported = Some(status);
-        // Official KDE Connect Android (e.g. 1.37.6) renders any received
-        // `kdeconnect.battery` packet literally, displaying `Battery: -1%` when
-        // `currentCharge` is -1. Match `kdeconnect-kde` on battery-less desktop
-        // hosts by omitting outbound battery packets when no physical battery
-        // is present, while keeping the plugin active for inbound peer reports.
-        if status.charge < 0 {
-            return Ok(None);
-        }
+        self.unchanged_ticks = 0;
         Ok(Some(battery_packet(status)))
     }
 }
@@ -124,6 +133,7 @@ impl Plugin for BatteryPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
+            self.no_battery_host = true;
             return Ok(PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "battery adapter unavailable".to_string(),
@@ -143,7 +153,15 @@ impl Plugin for BatteryPlugin {
     }
 
     fn has_tick_work(&self) -> bool {
-        true
+        !self.no_battery_host
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.no_battery_host {
+            return None;
+        }
+        let secs = if self.unchanged_ticks < 2 { 10 } else { 30 };
+        Some(Duration::from_secs(secs))
     }
 
     fn has_telemetry(&self) -> bool {
@@ -152,6 +170,7 @@ impl Plugin for BatteryPlugin {
 
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
+            self.no_battery_host = true;
             return Ok(PluginOutput::new());
         }
         match self.report(ctx, false).await {
@@ -409,5 +428,34 @@ mod tests {
         ));
         let output = BatteryPlugin::new().on_tick(&mut ctx).await.unwrap();
         assert!(output.packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_pc_without_physical_battery_disables_periodic_ticks() {
+        let mock = MockDesktop::new();
+        mock.set_battery(BatteryStatus {
+            charge: -1,
+            charging: false,
+            threshold: 0,
+        });
+        let desktop = mock.desktop();
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = BatteryPlugin::new();
+        assert!(plugin
+            .on_connect(&mut ctx)
+            .await
+            .unwrap()
+            .packets
+            .is_empty());
+        assert!(
+            !plugin.has_tick_work(),
+            "battery-less desktop PC must stop requesting ticks"
+        );
+        assert_eq!(plugin.next_tick_interval(), None);
     }
 }

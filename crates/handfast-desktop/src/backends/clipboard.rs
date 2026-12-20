@@ -3,12 +3,17 @@
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{DesktopError, Result};
 use crate::traits::Clipboard;
+
+/// Upper bound on one external clipboard command so a stalled Wayland/X11
+/// selection owner cannot hang a caller indefinitely.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Clipboard tool set selected from the session type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +141,11 @@ impl CommandRunner for TokioRunner {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let output = command.spawn()?.wait_with_output().await?;
+            let output = tokio::time::timeout(COMMAND_TIMEOUT, command.spawn()?.wait_with_output())
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
+                })??;
             return Ok(CommandOutput {
                 success: output.status.success(),
                 code: output.status.code(),
@@ -159,9 +168,13 @@ impl CommandRunner for TokioRunner {
             .stdin
             .take()
             .ok_or_else(|| io::Error::other(format!("{program} stdin was not piped")))?;
-        pipe.write_all(input).await?;
-        drop(pipe);
-        let status = child.wait().await?;
+        let status = tokio::time::timeout(COMMAND_TIMEOUT, async {
+            pipe.write_all(input).await?;
+            drop(pipe);
+            child.wait().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
         let stderr = tokio::fs::read(stderr_file.path()).await?;
         Ok(CommandOutput {
             success: status.success(),

@@ -576,8 +576,31 @@ struct CachedEndpoint {
 #[cfg(not(any(unix, windows)))]
 struct CachedEndpoint;
 
+/// Maximum framing buffer capacity retained across keep-alive requests so an
+/// occasional 30 KB full snapshot never pins excess memory permanently.
+const RETAINED_FRAME_BUF_CAP: usize = 16 * 1024;
+
+#[cfg(any(unix, windows))]
+struct ControlConnState {
+    stream: Option<ControlStream>,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+#[cfg(any(unix, windows))]
+impl ControlConnState {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            read_buf: Vec::with_capacity(512),
+            write_buf: Vec::with_capacity(512),
+        }
+    }
+}
+
 /// Synchronous local control-channel client backed by a dedicated current-thread
-/// Tokio runtime and a persistent keep-alive control stream.
+/// Tokio runtime, a persistent keep-alive control stream, and reusable frame
+/// buffers.
 ///
 /// Call from outside an active Tokio runtime (or from a blocking thread).
 pub struct ControlClient {
@@ -585,7 +608,8 @@ pub struct ControlClient {
     endpoint: CachedEndpoint,
     // Declared BEFORE `runtime` so any live keep-alive stream drops while its
     // owning Tokio reactor is still alive.
-    stream: Mutex<Option<ControlStream>>,
+    #[cfg(any(unix, windows))]
+    conn: Mutex<ControlConnState>,
     runtime: tokio::runtime::Runtime,
     request_timeout: Duration,
 }
@@ -613,7 +637,8 @@ impl ControlClient {
         Ok(Self {
             data_dir,
             endpoint,
-            stream: Mutex::new(None),
+            #[cfg(any(unix, windows))]
+            conn: Mutex::new(ControlConnState::new()),
             runtime,
             request_timeout: CONTROL_RPC_TIMEOUT,
         })
@@ -680,15 +705,20 @@ impl ControlClient {
         #[cfg(any(unix, windows))]
         {
             let keep_alive = !matches!(request, ControlRequest::Shutdown);
-            let mut slot = self
-                .stream
+            let mut state = self
+                .conn
                 .lock()
                 .map_err(|_| ControlError::Io(io::Error::other("control stream lock poisoned")))?;
+            let ControlConnState {
+                stream: slot,
+                read_buf,
+                write_buf,
+            } = &mut *state;
             let cached = slot.take();
             let result = self.runtime.block_on(async {
                 tokio::time::timeout(timeout, async {
                     if let Some(mut existing) = cached {
-                        match send_on(&mut existing, request).await {
+                        match send_on_with_bufs(&mut existing, request, write_buf, read_buf).await {
                             Ok(response) => return Ok((Some(existing), response)),
                             Err(ControlError::Io(_)) => {
                                 // Server closed idle keep-alive connection or restarted;
@@ -698,12 +728,15 @@ impl ControlClient {
                         }
                     }
                     let mut fresh = self.connect_endpoint().await?;
-                    let response = send_on(&mut fresh, request).await?;
+                    let response =
+                        send_on_with_bufs(&mut fresh, request, write_buf, read_buf).await?;
                     Ok((Some(fresh), response))
                 })
                 .await
                 .map_err(|_| ControlError::Timeout(label))?
             });
+            trim_retained_buf(read_buf);
+            trim_retained_buf(write_buf);
             match result {
                 Ok((stream, response)) => {
                     if keep_alive {
@@ -1272,7 +1305,21 @@ async fn send_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    write_frame(stream, request).await?;
+    let mut write_buf = Vec::with_capacity(256);
+    let mut read_buf = Vec::with_capacity(256);
+    send_on_with_bufs(stream, request, &mut write_buf, &mut read_buf).await
+}
+
+async fn send_on_with_bufs<S>(
+    stream: &mut S,
+    request: &ControlRequest,
+    write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+) -> Result<ControlResponse, ControlError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_frame_into(stream, request, write_buf).await?;
     // Large file shares can outlive a short RPC timeout, while control queries
     // and shutdown must never hang indefinitely.
     let reply_limit = match request {
@@ -1290,15 +1337,15 @@ where
         | ControlRequest::SaveConfig { .. }
         | ControlRequest::GetSftpCredentials { .. } => Some(CONTROL_IO_TIMEOUT),
     };
-    let body = read_frame(stream, reply_limit).await?;
-    Ok(serde_json::from_slice(&body)?)
+    read_frame_into(stream, reply_limit, read_buf).await?;
+    Ok(serde_json::from_slice(read_buf)?)
 }
 
 /// Serve one connection in a keep-alive loop until the client disconnects,
 /// sends malformed JSON, exceeds idle timeout, or the server shuts down.
 ///
-/// Fully backward-compatible with one-shot clients that close the stream after
-/// a single request/response pair.
+/// Reuses framing buffers across requests so steady-state idle polls and
+/// pointer actions allocate zero framing buffers per RPC.
 async fn serve<S>(
     mut stream: S,
     commands: mpsc::Sender<DaemonCommand>,
@@ -1307,6 +1354,8 @@ async fn serve<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut handled_any = false;
+    let mut read_buf = Vec::with_capacity(512);
+    let mut write_buf = Vec::with_capacity(512);
     loop {
         if *stop.borrow() {
             return;
@@ -1316,19 +1365,17 @@ async fn serve<S>(
         } else {
             CONTROL_IO_TIMEOUT
         };
-        let body = tokio::select! {
+        let read_res = tokio::select! {
             _ = stop.changed() => return,
-            res = read_frame(&mut stream, Some(read_limit)) => match res {
-                Ok(body) => body,
-                Err(error) => {
-                    if !handled_any {
-                        tracing::debug!(%error, "control request closed without a response");
-                    }
-                    return;
-                }
-            }
+            res = read_frame_into(&mut stream, Some(read_limit), &mut read_buf) => res,
         };
-        let request = match serde_json::from_slice::<ControlRequest>(&body) {
+        if let Err(error) = read_res {
+            if !handled_any {
+                tracing::debug!(%error, "control request closed without a response");
+            }
+            return;
+        }
+        let request = match serde_json::from_slice::<ControlRequest>(&read_buf) {
             Ok(request) => request,
             Err(error) => {
                 tracing::debug!(%error, "control request is not valid json");
@@ -1337,10 +1384,12 @@ async fn serve<S>(
         };
         let is_shutdown = matches!(request, ControlRequest::Shutdown);
         let response = dispatch(request, commands.clone()).await;
-        if let Err(error) = write_frame(&mut stream, &response).await {
+        if let Err(error) = write_frame_into(&mut stream, &response, &mut write_buf).await {
             tracing::debug!(%error, "failed to write the control response");
             return;
         }
+        trim_retained_buf(&mut read_buf);
+        trim_retained_buf(&mut write_buf);
         handled_any = true;
         if is_shutdown {
             return;
@@ -1441,8 +1490,19 @@ async fn dispatch(
     }
 }
 
-/// Read one framed body. `limit` bounds the whole frame read.
-async fn read_frame<S>(stream: &mut S, limit: Option<Duration>) -> Result<Vec<u8>, ControlError>
+fn trim_retained_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > RETAINED_FRAME_BUF_CAP {
+        buf.shrink_to(4096);
+    }
+}
+
+/// Read one framed body into `buf`, reusing its allocation when possible.
+async fn read_frame_into<S>(
+    stream: &mut S,
+    limit: Option<Duration>,
+    buf: &mut Vec<u8>,
+) -> Result<(), ControlError>
 where
     S: AsyncRead + Unpin,
 {
@@ -1450,9 +1510,9 @@ where
         let mut header = [0u8; 4];
         stream.read_exact(&mut header).await?;
         let length = frame_length(header)?;
-        let mut body = vec![0u8; length];
-        stream.read_exact(&mut body).await?;
-        Ok::<Vec<u8>, ControlError>(body)
+        buf.resize(length, 0);
+        stream.read_exact(buf).await?;
+        Ok::<(), ControlError>(())
     };
     match limit {
         Some(limit) => tokio::time::timeout(limit, read)
@@ -1462,16 +1522,30 @@ where
     }
 }
 
-/// Write one framed body in a single coalesced write syscall. The whole frame
-/// write shares one deadline.
-async fn write_frame<S, T>(stream: &mut S, value: &T) -> Result<(), ControlError>
+/// Read one framed body. `limit` bounds the whole frame read.
+#[cfg(test)]
+async fn read_frame<S>(stream: &mut S, limit: Option<Duration>) -> Result<Vec<u8>, ControlError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    read_frame_into(stream, limit, &mut body).await?;
+    Ok(body)
+}
+
+/// Write one framed body into `frame` in a single coalesced write syscall.
+async fn write_frame_into<S, T>(
+    stream: &mut S,
+    value: &T,
+    frame: &mut Vec<u8>,
+) -> Result<(), ControlError>
 where
     S: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut frame = Vec::with_capacity(4 + 256);
+    frame.clear();
     frame.extend_from_slice(&[0u8; 4]);
-    serde_json::to_writer(&mut frame, value)?;
+    serde_json::to_writer(&mut *frame, value)?;
     let body_len = frame.len() - 4;
     if body_len == 0 || body_len > MAX_FRAME {
         return Err(ControlError::Frame(format!(
@@ -1479,10 +1553,22 @@ where
         )));
     }
     frame[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
-    tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.write_all(&frame))
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.write_all(frame))
         .await
         .map_err(|_| ControlError::Timeout("write"))??;
     Ok(())
+}
+
+/// Write one framed body in a single coalesced write syscall. The whole frame
+/// write shares one deadline.
+#[cfg(test)]
+async fn write_frame<S, T>(stream: &mut S, value: &T) -> Result<(), ControlError>
+where
+    S: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let mut frame = Vec::with_capacity(4 + 256);
+    write_frame_into(stream, value, &mut frame).await
 }
 
 fn frame_length(header: [u8; 4]) -> Result<usize, ControlError> {

@@ -445,6 +445,20 @@ pub trait Plugin: Send + Sync {
         true
     }
 
+    /// Adaptive delay before this plugin next requires [`Self::on_tick`], or
+    /// `None` when the plugin is completely event-driven and can sleep until
+    /// an inbound packet or outbound action arrives.
+    ///
+    /// Plugins with queued outbound packets return `Some(Duration::ZERO)`;
+    /// polling adapters return an adaptive interval that backs off when idle.
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.has_tick_work() {
+            Some(std::time::Duration::from_secs(1))
+        } else {
+            None
+        }
+    }
+
     /// Handle an outbound user/CLI/GUI action targeting this plugin.
     ///
     /// Plugins that support outbound actions override this hook and return any
@@ -506,6 +520,12 @@ impl Registry {
         &self.factories
     }
 
+    /// Consume the registry and return its factories.
+    #[must_use]
+    pub fn into_factories(self) -> Vec<Box<dyn PluginFactory>> {
+        self.factories
+    }
+
     /// Metadata for every registered plugin.
     pub fn metas(&self) -> impl Iterator<Item = &'static PluginMeta> + '_ {
         self.factories.iter().map(|factory| factory.meta())
@@ -527,8 +547,8 @@ impl Registry {
     ///
     /// Fails if a plugin metadata table contains a malformed packet type.
     pub fn capabilities(&self, desktop: &Desktop) -> Result<Capabilities, RuntimeError> {
-        let mut incoming = Vec::new();
-        let mut outgoing = Vec::new();
+        let mut incoming = Vec::with_capacity(64);
+        let mut outgoing = Vec::with_capacity(64);
         for factory in &self.factories {
             let meta = factory.meta();
             if meta.status != PluginStatus::Implemented || !desktop_available(desktop, meta.desktop)

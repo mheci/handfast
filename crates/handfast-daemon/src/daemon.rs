@@ -277,18 +277,27 @@ pub async fn run(
     let (prompt_tx, prompt_task) =
         pairing::spawn(Arc::clone(&store), links.clone(), daemon_tx.clone());
     let (discovery_stop, mut discovery_stop_rx) = watch::channel(false);
+    let (active_links_tx, mut active_links_rx) = watch::channel(false);
     let discovery_store = Arc::clone(&store);
     let discovery_links = links.clone();
     let discovery_task = tokio::spawn(async move {
         let mut announce = tokio::time::interval(ANNOUNCE_INTERVAL);
+        announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut writes = DiscoveryWrites::default();
         loop {
+            let links_active = *active_links_rx.borrow();
             tokio::select! {
-                _ = announce.tick() => {
+                _ = announce.tick(), if !links_active => {
                     if should_announce(&discovery_links) {
                         if let Err(error) = discovery.announce_broadcast().await {
                             tracing::warn!(%error, "discovery announcement failed");
                         }
+                    }
+                }
+                changed = active_links_rx.changed() => {
+                    if changed.is_ok() && !*active_links_rx.borrow() {
+                        // Last peer disconnected: resume announcing promptly.
+                        announce.reset_immediately();
                     }
                 }
                 received = discovery.recv() => {
@@ -369,6 +378,7 @@ pub async fn run(
         connected: HashMap::new(),
         transfers: HashMap::new(),
         gui_cache: DaemonGuiCache::default(),
+        active_links: Some(active_links_tx),
         shutdown: Some(shutdown_tx),
     };
 
@@ -557,6 +567,7 @@ struct Daemon {
     connected: HashMap<DeviceId, DeviceSummary>,
     transfers: HashMap<(DeviceId, u64), TransferSummary>,
     gui_cache: DaemonGuiCache,
+    active_links: Option<watch::Sender<bool>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -942,26 +953,27 @@ impl PeerRegistry {
 
 impl Daemon {
     /// Load effective plugin enable/disable overrides (per-device override >
-    /// global default) from the store.
+    /// global default) from the store in one single read transaction.
     async fn load_plugin_overrides(&self, device_id: &DeviceId) -> Vec<(&'static str, bool)> {
         let names: Vec<&'static str> = self.registry.metas().map(|meta| meta.name).collect();
         let id = device_id.as_str().to_string();
         match Arc::clone(&self.store)
-            .run_blocking(move |store| {
-                let mut overrides = Vec::new();
-                for name in names {
-                    if let Some(enabled) = store.effective_plugin_enabled(&id, name)? {
-                        overrides.push((name, enabled));
-                    }
-                }
-                Ok(overrides)
-            })
+            .run_blocking(move |store| store.effective_plugin_overrides(&id, &names))
             .await
         {
             Ok(overrides) => overrides,
             Err(error) => {
                 tracing::warn!(%error, %device_id, "failed to load per-device plugin state");
                 Vec::new()
+            }
+        }
+    }
+
+    fn sync_active_links_signal(&self) {
+        if let Some(tx) = &self.active_links {
+            let has_links = !self.connected.is_empty();
+            if *tx.borrow() != has_links {
+                let _ = tx.send(has_links);
             }
         }
     }
@@ -1070,6 +1082,7 @@ impl Daemon {
                     );
                 }
                 self.gui_cache.invalidate_store();
+                self.sync_active_links_signal();
             }
             LinkEvent::Packet { device_id, packet } => {
                 if !self.peers.deliver_or_queue(&device_id, packet) {
@@ -1093,6 +1106,7 @@ impl Daemon {
                 self.transfers.retain(|(id, _), _| id != &device_id);
                 self.peers.remove_peer(&device_id, &reason);
                 self.gui_cache.bump();
+                self.sync_active_links_signal();
                 tracing::info!(%device_id, %reason, "device link closed");
             }
         }
@@ -2571,6 +2585,7 @@ mod tests {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             gui_cache: DaemonGuiCache::default(),
+            active_links: None,
             shutdown: Some(shutdown),
         };
 
@@ -2791,6 +2806,7 @@ mod tests {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             gui_cache: DaemonGuiCache::default(),
+            active_links: None,
             shutdown: Some(shutdown),
         };
         (daemon, links, manager_task)
@@ -3346,6 +3362,7 @@ mod tests {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             gui_cache: DaemonGuiCache::default(),
+            active_links: None,
             shutdown: Some(shutdown),
         };
 
@@ -3540,6 +3557,7 @@ mod tests {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             gui_cache: DaemonGuiCache::default(),
+            active_links: None,
             shutdown: Some(shutdown),
         };
 
@@ -3847,5 +3865,57 @@ mod tests {
         assert_eq!(compacted.sms.messages.len(), 128);
         assert_eq!(compacted.sms.messages[0].id, Some(72));
         assert!(compacted.sms.messages[0].body.chars().count() <= 1025);
+    }
+
+    #[tokio::test]
+    async fn active_links_signal_suspends_discovery_when_connected_and_resumes_on_disconnect() {
+        let directory = tempfile::tempdir().expect("create temp state dir");
+        let store = Arc::new(Store::open(directory.path().join("state.db")).expect("open store"));
+        let (mut daemon, links, manager_task) =
+            status_daemon(Arc::clone(&store), directory.path()).await;
+        let (active_tx, mut active_rx) = watch::channel(false);
+        daemon.active_links = Some(active_tx);
+
+        let peer_id = DeviceId::new("fedcba9876543210fedcba9876543210").expect("valid peer ID");
+        let peer_tls = TlsIdentity::generate(peer_id.clone()).expect("peer tls");
+        let peer_cert = PeerCertificate::parse(peer_tls.cert_der()).expect("parse peer cert");
+        let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+        let link = handfast_net::LinkHandle::from_channel(peer_id.clone(), outbound_tx);
+        let peer = Identity::new(
+            peer_id.clone(),
+            DeviceName::new("Phone"),
+            DeviceType::Phone,
+            handfast_proto::Capabilities::default(),
+            Some(1716),
+        );
+
+        assert!(!*active_rx.borrow());
+        daemon
+            .handle_link_event(LinkEvent::Connected {
+                peer,
+                certificate: peer_cert,
+                remote_addr: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1716)),
+                link,
+                paired: true,
+            })
+            .await;
+        assert!(
+            *active_rx.borrow_and_update(),
+            "connecting a peer must signal active_links=true so discovery timer suspends"
+        );
+
+        daemon
+            .handle_link_event(LinkEvent::Disconnected {
+                device_id: peer_id,
+                reason: "closed".to_string(),
+            })
+            .await;
+        assert!(
+            !*active_rx.borrow_and_update(),
+            "disconnecting the last peer must signal active_links=false so discovery resumes"
+        );
+
+        links.shutdown();
+        let _ = manager_task.await;
     }
 }

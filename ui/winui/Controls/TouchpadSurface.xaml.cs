@@ -1,9 +1,11 @@
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
+using Windows.System;
 using Windows.UI;
 
 namespace Handfast.WinUI.Controls;
@@ -290,6 +292,71 @@ public sealed partial class TouchpadSurface : UserControl
 
     private void OnPadPointerCaptureLost(object sender, PointerRoutedEventArgs e) => ResetCapture();
 
+    private void OnPadKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        bool shift = InputKeyboardSource
+            .GetKeyStateForCurrentThread(VirtualKey.Shift)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        int step = shift ? 32 : 10;
+
+        switch (e.Key)
+        {
+            case VirtualKey.Left:
+                EmitKeyboardMove(-step, 0);
+                e.Handled = true;
+                break;
+            case VirtualKey.Right:
+                EmitKeyboardMove(step, 0);
+                e.Handled = true;
+                break;
+            case VirtualKey.Up:
+                EmitKeyboardMove(0, -step);
+                e.Handled = true;
+                break;
+            case VirtualKey.Down:
+                EmitKeyboardMove(0, step);
+                e.Handled = true;
+                break;
+            case VirtualKey.PageUp when !IsPresenterMode:
+                ScrollDeltaMoved?.Invoke(this, (0, 3));
+                HudText.Text = "SCROLL dy=+3";
+                e.Handled = true;
+                break;
+            case VirtualKey.PageDown when !IsPresenterMode:
+                ScrollDeltaMoved?.Invoke(this, (0, -3));
+                HudText.Text = "SCROLL dy=-3";
+                e.Handled = true;
+                break;
+            case VirtualKey.Enter or VirtualKey.Space when !IsPresenterMode:
+                PadClicked?.Invoke(this, TouchpadClickKind.Single);
+                HudText.Text = "LEFT CLICK";
+                e.Handled = true;
+                break;
+            case VirtualKey.Application when !IsPresenterMode:
+            case VirtualKey.F10 when shift && !IsPresenterMode:
+                PadClicked?.Invoke(this, TouchpadClickKind.Right);
+                HudText.Text = "RIGHT CLICK";
+                e.Handled = true;
+                break;
+        }
+    }
+
+    private void EmitKeyboardMove(int dx, int dy)
+    {
+        if (IsPresenterMode)
+        {
+            int mx = dx * 2;
+            int my = dy * 2;
+            PresenterDeltaMoved?.Invoke(this, (mx, my));
+            HudText.Text = $"LASER {mx:+#;-#;0}, {my:+#;-#;0}";
+        }
+        else
+        {
+            PointerDeltaMoved?.Invoke(this, (dx, dy));
+            HudText.Text = $"MOVE dx={dx:+#;-#;0} dy={dy:+#;-#;0}";
+        }
+    }
+
     private void OnPadPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         if (IsPresenterMode)
@@ -362,6 +429,7 @@ public sealed partial class TouchpadSurface : UserControl
 
     private void ApplyVisuals()
     {
+        bool hc = SemanticPalette.IsHighContrast;
         bool dark = ActualTheme != ElementTheme.Light;
         bool active = _capturedPointerId.HasValue;
         StatusTone activeTone = IsPresenterMode ? StatusTone.Danger : StatusTone.Accent;
@@ -370,16 +438,22 @@ public sealed partial class TouchpadSurface : UserControl
         SolidColorBrush accentFg = SemanticPalette.Brush(accent.Foreground);
         SolidColorBrush accentBg = SemanticPalette.Brush(accent.Background);
 
-        PadBorder.Background = SemanticPalette.Brush(
-            dark ? Color.FromArgb(185, 11, 16, 26) : Color.FromArgb(210, 241, 245, 249));
+        PadBorder.Background = hc
+            ? SemanticPalette.LayerFillBrush(ActualTheme)
+            : SemanticPalette.Brush(
+                dark ? Color.FromArgb(185, 11, 16, 26) : Color.FromArgb(225, 241, 245, 249));
         PadBorder.BorderBrush = active
             ? accentFg
-            : SemanticPalette.Brush(_hovered
-                ? (dark ? Color.FromArgb(145, 148, 163, 184) : Color.FromArgb(145, 100, 116, 139))
-                : (dark ? Color.FromArgb(72, 148, 163, 184) : Color.FromArgb(80, 148, 163, 184)));
+            : (hc
+                ? SemanticPalette.CardStrokeBrush(ActualTheme)
+                : SemanticPalette.Brush(_hovered
+                    ? (dark ? Color.FromArgb(155, 148, 163, 184) : Color.FromArgb(165, 71, 85, 105))
+                    : (dark ? Color.FromArgb(78, 148, 163, 184) : Color.FromArgb(105, 100, 116, 139))));
 
-        SolidColorBrush gridBrush = SemanticPalette.Brush(
-            dark ? Color.FromArgb(30, 148, 163, 184) : Color.FromArgb(32, 100, 116, 139));
+        SolidColorBrush gridBrush = hc
+            ? SemanticPalette.CardStrokeBrush(ActualTheme)
+            : SemanticPalette.Brush(
+                dark ? Color.FromArgb(30, 148, 163, 184) : Color.FromArgb(36, 71, 85, 105));
         GridV1.BorderBrush = gridBrush;
         GridV2.BorderBrush = gridBrush;
         GridH1.BorderBrush = gridBrush;
@@ -392,11 +466,15 @@ public sealed partial class TouchpadSurface : UserControl
             ? "Emits normalized milli-deltas (-1000..1000) via kdeconnect.presenter"
             : "Tap = Left Click   •   Double-Tap = Double Click   •   Right-Click   •   Mouse Wheel = Remote Scroll";
 
-        HintTitleText.Foreground = SemanticPalette.Brush(
-            dark ? Color.FromArgb(190, 226, 232, 240) : Color.FromArgb(195, 30, 41, 59));
-        HintSubText.Foreground = SemanticPalette.Brush(
-            dark ? Color.FromArgb(145, 148, 163, 184) : Color.FromArgb(165, 100, 116, 139));
-        HintStack.Opacity = active ? 0.35 : 0.92;
+        HintTitleText.Foreground = hc
+            ? SemanticPalette.PrimaryTextBrush(ActualTheme)
+            : SemanticPalette.Brush(
+                dark ? Color.FromArgb(215, 226, 232, 240) : Color.FromArgb(240, 15, 23, 42));
+        HintSubText.Foreground = hc
+            ? SemanticPalette.SecondaryTextBrush(ActualTheme)
+            : SemanticPalette.Brush(
+                dark ? Color.FromArgb(205, 148, 163, 184) : Color.FromArgb(230, 51, 65, 85));
+        HintStack.Opacity = active ? 0.35 : 0.96;
 
         HudBadge.Background = accentBg;
         HudBadge.BorderBrush = SemanticPalette.Brush(accent.Border);
@@ -409,5 +487,11 @@ public sealed partial class TouchpadSurface : UserControl
         ReticleDot.Fill = accentFg;
         ReticleRing.Stroke = accentFg;
         ReticleRing.Fill = accentBg;
+
+        string padName = IsPresenterMode
+            ? "Presentation laser pointer surface (drag or use arrow keys to steer)"
+            : "Virtual remote touchpad (drag or use arrow keys to move, Enter to click)";
+        AutomationProperties.SetName(this, padName);
+        ToolTipService.SetToolTip(this, padName);
     }
 }

@@ -30,7 +30,10 @@ public sealed partial class MainWindow : Window
         _controller = controller;
         InitializeComponent();
 
-        ConfigureBackdrop();
+        if (!LaunchOptions.Current.StartMinimized)
+        {
+            EnsureBackdropConfigured();
+        }
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(CustomTitleBar);
 
@@ -57,13 +60,24 @@ public sealed partial class MainWindow : Window
     public void InitializeLifecycle()
     {
         SelectNavItem(NavWorkspace.Overview);
-        WorkspaceFrame.Navigate(typeof(OverviewPage), null, new SuppressNavigationTransitionInfo());
-        RefreshShellChrome();
+        if (!LaunchOptions.Current.StartMinimized || LaunchOptions.Current.SmokeViews)
+        {
+            EnsureWorkspacePageLoaded(NavWorkspace.Overview);
+            RefreshShellChrome();
+            if (!LaunchOptions.Current.SmokeViews)
+            {
+                WindowInterop.ScheduleStartupHeapCompaction();
+            }
+        }
         _ = _controller.InitializeAsync(LaunchOptions.Current.StartMinimized);
     }
 
-    private void ConfigureBackdrop()
+    private void EnsureBackdropConfigured()
     {
+        if (SystemBackdrop is not null)
+        {
+            return;
+        }
         if (MicaController.IsSupported())
         {
             SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
@@ -76,7 +90,10 @@ public sealed partial class MainWindow : Window
 
     private void ApplyElementTheme(ElementTheme theme)
     {
-        RootGrid.RequestedTheme = theme;
+        if (RootGrid.RequestedTheme != theme)
+        {
+            RootGrid.RequestedTheme = theme;
+        }
     }
 
     private void ApplyWindowVisibility(bool visible)
@@ -87,10 +104,19 @@ public sealed partial class MainWindow : Window
         }
         if (visible)
         {
+            RootGrid.Visibility = Visibility.Visible;
+            EnsureBackdropConfigured();
+            EnsureWorkspacePageLoaded(_controller.ActiveWorkspace);
+            RefreshShellChrome();
             WindowInterop.ShowAndActivate(this);
         }
         else
         {
+            // Release active page XAML visual tree and Mica/Acrylic DirectComposition controller
+            // while parked in the system tray so working set and DWM composition drop to minimum.
+            WorkspaceFrame.Content = null;
+            SystemBackdrop = null;
+            RootGrid.Visibility = Visibility.Collapsed;
             WindowInterop.HideWindow(this);
         }
     }
@@ -142,9 +168,18 @@ public sealed partial class MainWindow : Window
     private void NavigateFrameToWorkspace(NavWorkspace workspace)
     {
         SelectNavItem(workspace);
-        HeaderTitleText.Text = FormattingHelpers.WorkspaceTitle(workspace);
-        HeaderSubtitleText.Text = FormattingHelpers.WorkspaceSubtitle(workspace);
+        SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(workspace));
+        SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(workspace));
 
+        if (!_controller.WindowVisible && !LaunchOptions.Current.SmokeViews)
+        {
+            return;
+        }
+        EnsureWorkspacePageLoaded(workspace);
+    }
+
+    private void EnsureWorkspacePageLoaded(NavWorkspace workspace)
+    {
         Type targetType = workspace switch
         {
             NavWorkspace.Overview => typeof(OverviewPage),
@@ -158,7 +193,7 @@ public sealed partial class MainWindow : Window
             _ => typeof(OverviewPage),
         };
 
-        if (WorkspaceFrame.CurrentSourcePageType != targetType)
+        if (WorkspaceFrame.Content?.GetType() != targetType)
         {
             WorkspaceFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
         }
@@ -221,8 +256,13 @@ public sealed partial class MainWindow : Window
 
     private void RefreshShellChrome()
     {
-        HeaderTitleText.Text = FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace);
-        HeaderSubtitleText.Text = FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace);
+        if (!_controller.WindowVisible && !LaunchOptions.Current.SmokeViews)
+        {
+            return;
+        }
+
+        SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace));
+        SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace));
         ThemeCycleButton.Content = $"Theme: {FormattingHelpers.ThemeDisplayLabel(_controller.Prefs.Theme)}";
         AdvancedModeButton.IsChecked = _controller.AdvancedMode;
         AdvancedModeButton.Content = _controller.AdvancedMode ? "Advanced: On" : "Advanced";
@@ -233,12 +273,21 @@ public sealed partial class MainWindow : Window
         switch (_controller.ConnectionKind)
         {
             case DaemonConnectionKind.Running when snap is not null:
-                int onlineCount = snap.Status.Paired.Count(p => p.Connected);
+                int onlineCount = 0;
+                for (int i = 0; i < snap.Status.Paired.Count; i++)
+                {
+                    if (snap.Status.Paired[i].Connected)
+                    {
+                        onlineCount++;
+                    }
+                }
                 TitleDaemonPill.Text = _controller.AdvancedMode
                     ? $"Running · v{snap.Status.Version} · PID {snap.Status.Pid}"
                     : "Running";
                 TitleDaemonPill.Tone = StatusTone.Success;
-                FooterStatusLine.Text = $"{onlineCount}/{snap.Status.Paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
+                SetTextIfChanged(
+                    FooterStatusLine,
+                    $"{onlineCount}/{snap.Status.Paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}");
                 DaemonToggleButton.Content = "Stop Daemon";
                 DaemonRestartButton.Visibility = (_controller.RestartRequired || _controller.AdvancedMode)
                     ? Visibility.Visible
@@ -248,7 +297,7 @@ public sealed partial class MainWindow : Window
             case DaemonConnectionKind.Connecting:
                 TitleDaemonPill.Text = "Connecting...";
                 TitleDaemonPill.Tone = StatusTone.Neutral;
-                FooterStatusLine.Text = "Connecting to daemon...";
+                SetTextIfChanged(FooterStatusLine, "Connecting to daemon...");
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
@@ -256,7 +305,7 @@ public sealed partial class MainWindow : Window
             case DaemonConnectionKind.Unreachable:
                 TitleDaemonPill.Text = "Unreachable";
                 TitleDaemonPill.Tone = StatusTone.Danger;
-                FooterStatusLine.Text = "Daemon unreachable";
+                SetTextIfChanged(FooterStatusLine, "Daemon unreachable");
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
@@ -264,7 +313,7 @@ public sealed partial class MainWindow : Window
             default:
                 TitleDaemonPill.Text = "Stopped";
                 TitleDaemonPill.Tone = StatusTone.Warning;
-                FooterStatusLine.Text = "Daemon stopped";
+                SetTextIfChanged(FooterStatusLine, "Daemon stopped");
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
@@ -320,7 +369,17 @@ public sealed partial class MainWindow : Window
                 onlineCount++;
             }
         }
-        FooterStatusLine.Text = $"{onlineCount}/{paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
+        SetTextIfChanged(
+            FooterStatusLine,
+            $"{onlineCount}/{paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}");
+    }
+
+    private static void SetTextIfChanged(TextBlock block, string value)
+    {
+        if (!string.Equals(block.Text, value, StringComparison.Ordinal))
+        {
+            block.Text = value;
+        }
     }
 
     private void UpdateTargetDeviceCombo(GuiSnapshot? snap)

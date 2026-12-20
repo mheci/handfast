@@ -67,6 +67,12 @@ impl Handle for StdHandle {
     }
 }
 
+impl Drop for StdHandle {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 impl Spawner for StdSpawner {
     fn spawn(&self, program: &str, args: &[String]) -> io::Result<Arc<dyn Handle>> {
         let child = std::process::Command::new(program)

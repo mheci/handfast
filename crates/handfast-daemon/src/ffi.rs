@@ -39,6 +39,9 @@ use crate::service::{
 use crate::tray::{GuiSingleInstance, SingleInstanceStatus, TrayEvent, TrayHandle, TraySnapshot};
 use crate::update::{Authenticode, GitHub, Updater};
 
+/// Maximum accepted C-ABI bridge JSON request size (`4 MiB`).
+const MAX_FFI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
 /// Execute a UTF-8 JSON bridge request (`req_ptr..req_ptr + req_len`) and
 /// return a Rust-allocated UTF-8 JSON response buffer of length `*out_len`.
 ///
@@ -64,6 +67,9 @@ pub unsafe extern "C" fn handfast_ffi_call(
     }
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if req_len > MAX_FFI_REQUEST_BYTES {
+            return serialize_error("bridge request exceeds 4 MiB limit");
+        }
         if req_len > 0 && req_ptr.is_null() {
             return serialize_error("null request pointer with non-zero length");
         }
@@ -493,6 +499,9 @@ struct FfiLogEntry {
 /// `{ "ok": true, "data": { ... } }` or `{ "ok": false, "error": "..." }`.
 #[must_use]
 pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
+    if req_bytes.len() > MAX_FFI_REQUEST_BYTES {
+        return serialize_error("bridge request exceeds 4 MiB limit");
+    }
     let header: DataDirHeader = match serde_json::from_slice(req_bytes) {
         Ok(h) => h,
         Err(error) => return serialize_error(&format!("invalid JSON request: {error}")),
@@ -1657,5 +1666,69 @@ mod tests {
         let first = normalize_dir_key(dir.path());
         let second = normalize_dir_key(dir.path());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn c_abi_rejects_oversized_invalid_utf8_and_handles_concurrent_calls() {
+        // 1. Oversized req_len is rejected before reading memory.
+        let mut out_len = 0usize;
+        let ptr =
+            unsafe { handfast_ffi_call(std::ptr::null(), MAX_FFI_REQUEST_BYTES + 1, &mut out_len) };
+        assert!(!ptr.is_null());
+        let parsed: Value =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, out_len) })
+                .expect("valid error JSON");
+        assert_eq!(parsed["ok"], false);
+        assert!(parsed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("4 MiB")));
+        unsafe {
+            handfast_ffi_free(ptr, out_len);
+        }
+
+        // 2. Null req_ptr with non-zero length returns structured error.
+        let mut out_len = 0usize;
+        let ptr = unsafe { handfast_ffi_call(std::ptr::null(), 16, &mut out_len) };
+        assert!(!ptr.is_null());
+        let parsed: Value =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, out_len) })
+                .expect("valid error JSON");
+        assert_eq!(parsed["ok"], false);
+        unsafe {
+            handfast_ffi_free(ptr, out_len);
+        }
+
+        // 3. Invalid UTF-8 bytes return structured error.
+        let bad_utf8: [u8; 4] = [0xFF, 0xFE, 0xFD, 0xFC];
+        let mut out_len = 0usize;
+        let ptr = unsafe { handfast_ffi_call(bad_utf8.as_ptr(), bad_utf8.len(), &mut out_len) };
+        assert!(!ptr.is_null());
+        let parsed: Value =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, out_len) })
+                .expect("valid error JSON");
+        assert_eq!(parsed["ok"], false);
+        unsafe {
+            handfast_ffi_free(ptr, out_len);
+        }
+
+        // 4. Concurrent multi-threaded FFI calls allocate, read, and zeroize-free safely.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = data_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let resp = call_c_abi(&json!({
+                        "op": "load_gui_prefs",
+                        "data_dir": d,
+                    }));
+                    assert_eq!(resp["ok"], true);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("ffi worker thread joins");
+        }
     }
 }

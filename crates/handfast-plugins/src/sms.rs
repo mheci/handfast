@@ -18,6 +18,7 @@
 //! Log events report counts and sizes only — never phone numbers or SMS message text.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_proto::share::PayloadSize;
@@ -48,6 +49,9 @@ const MAX_RECIPIENTS: usize = 32;
 
 /// Longest accepted attachment identifier / filename, in bytes.
 const MAX_ATTACHMENT_ID_BYTES: usize = 256;
+
+/// Longest accepted conversation snippet, in bytes.
+const MAX_SNIPPET_BYTES: usize = 1024;
 
 /// Metadata for one MMS/SMS attachment reported by the phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,7 +346,11 @@ impl SmsPlugin {
                         .and_then(Value::as_str)
                         .or_else(|| item.as_str())
                 })
-                .filter(|addr| !addr.is_empty() && addr.len() <= MAX_ADDRESS_BYTES)
+                .filter(|addr| {
+                    !addr.is_empty()
+                        && addr.len() <= MAX_ADDRESS_BYTES
+                        && !addr.chars().any(char::is_control)
+                })
                 .take(MAX_RECIPIENTS)
                 .map(str::to_string)
                 .collect();
@@ -353,7 +361,11 @@ impl SmsPlugin {
         entry
             .get("address")
             .and_then(Value::as_str)
-            .filter(|addr| !addr.is_empty() && addr.len() <= MAX_ADDRESS_BYTES)
+            .filter(|addr| {
+                !addr.is_empty()
+                    && addr.len() <= MAX_ADDRESS_BYTES
+                    && !addr.chars().any(char::is_control)
+            })
             .map(|addr| vec![addr.to_string()])
             .unwrap_or_default()
     }
@@ -374,13 +386,21 @@ impl SmsPlugin {
                     let unique_identifier = obj
                         .get("unique_identifier")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.len() <= MAX_ATTACHMENT_ID_BYTES)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= MAX_ATTACHMENT_ID_BYTES
+                                && !s.chars().any(char::is_control)
+                        })
                         .map(str::to_string)
                         .unwrap_or_else(|| part_id.to_string());
                     let mime_type = obj
                         .get("mime_type")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.len() <= MAX_ATTACHMENT_ID_BYTES)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= MAX_ATTACHMENT_ID_BYTES
+                                && !s.chars().any(char::is_control)
+                        })
                         .map(str::to_string);
                     ids.push(unique_identifier.clone());
                     parts.push(SmsAttachment {
@@ -388,7 +408,11 @@ impl SmsPlugin {
                         mime_type,
                         unique_identifier,
                     });
-                } else if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                } else if let Some(s) = item.as_str().filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= MAX_ATTACHMENT_ID_BYTES
+                        && !s.chars().any(char::is_control)
+                }) {
                     ids.push(s.to_string());
                 }
             }
@@ -398,7 +422,11 @@ impl SmsPlugin {
             let ids: Vec<String> = joined
                 .split(',')
                 .map(str::trim)
-                .filter(|part| !part.is_empty())
+                .filter(|part| {
+                    !part.is_empty()
+                        && part.len() <= MAX_ATTACHMENT_ID_BYTES
+                        && !part.chars().any(char::is_control)
+                })
                 .take(MAX_ATTACHMENTS)
                 .map(str::to_string)
                 .collect();
@@ -420,10 +448,13 @@ impl SmsPlugin {
                 Some(Conversation {
                     thread_id: entry.get("thread_id")?.as_i64()?,
                     last_message_id: entry.get("last_message_id").and_then(Value::as_i64),
-                    snippet: entry
-                        .get("snippet")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    snippet: entry.get("snippet").and_then(Value::as_str).map(|s| {
+                        if s.len() <= MAX_SNIPPET_BYTES {
+                            s.to_string()
+                        } else {
+                            s.chars().take(MAX_SNIPPET_BYTES).collect()
+                        }
+                    }),
                     unread: entry.get("unread").and_then(Value::as_i64),
                 })
             })
@@ -476,7 +507,10 @@ impl SmsPlugin {
                 self.messages.push(message);
             }
         }
-        self.messages.truncate(MAX_MESSAGES);
+        if self.messages.len() > MAX_MESSAGES {
+            let excess = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..excess);
+        }
 
         if synthesize_conversations {
             let mut by_thread: BTreeMap<i64, (&Message, i64)> = BTreeMap::new();
@@ -510,6 +544,14 @@ impl Plugin for SmsPlugin {
 
     fn has_tick_work(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
     }
 
     fn has_telemetry(&self) -> bool {
@@ -670,7 +712,7 @@ impl Plugin for SmsPlugin {
                     .get("filename")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty() && s.len() <= MAX_ATTACHMENT_ID_BYTES)
-                    .map(str::to_string);
+                    .and_then(crate::share::sanitize_share_filename);
                 let mut output = PluginOutput::new();
                 if packet.has_payload() {
                     match packet.payload_offer() {
@@ -982,5 +1024,50 @@ mod tests {
             .send_sms(vec!["+1555".to_string()], "", None)
             .is_err());
         assert_eq!(plugin.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn attachment_filename_is_sanitized_and_message_cap_keeps_newest() {
+        let mut plugin = SmsPlugin::new();
+        let att = Packet::from_body(
+            types::SMS_ATTACHMENT_FILE,
+            &json!({ "filename": r"..\..\CON.jpg:Zone.Identifier" }),
+        )
+        .unwrap()
+        .with_payload(128, 1739)
+        .unwrap();
+        let out = feed_packet(&mut plugin, &att).await;
+        assert_eq!(out.transfers.len(), 1);
+        let Transfer::ReceiveFile { ref filename, .. } = out.transfers[0];
+        assert_eq!(filename.as_deref(), Some("_CON.jpg"));
+
+        // Fill MAX_MESSAGES and confirm the 513th message evicts the oldest rather than itself.
+        let batch1: Vec<Value> = (1..=MAX_MESSAGES as i64)
+            .map(|id| json!({"_id": id, "thread_id": 1, "body": format!("msg-{id}"), "addresses": [{"address": "+1555"}]}))
+            .collect();
+        feed_packet(
+            &mut plugin,
+            &Packet::from_body(types::SMS_MESSAGES, &json!({ "messages": batch1 })).unwrap(),
+        )
+        .await;
+        assert_eq!(plugin.messages().len(), MAX_MESSAGES);
+
+        let newest_id = MAX_MESSAGES as i64 + 1;
+        feed_packet(
+            &mut plugin,
+            &Packet::from_body(
+                types::SMS_MESSAGES,
+                &json!({ "messages": [{"_id": newest_id, "thread_id": 1, "body": "newest-kept", "address": "bad\naddr"}] }),
+            )
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(plugin.messages().len(), MAX_MESSAGES);
+        assert_eq!(plugin.messages().last().unwrap().body, "newest-kept");
+        assert!(
+            plugin.messages().last().unwrap().addresses.is_empty(),
+            "control-char address is filtered"
+        );
+        assert_eq!(plugin.messages().first().unwrap().id, Some(2));
     }
 }

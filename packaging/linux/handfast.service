@@ -10,7 +10,11 @@ ExecStart=/usr/bin/handfast daemon
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target

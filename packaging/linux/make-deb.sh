@@ -11,6 +11,11 @@ glibc=$2
 label=$3
 out=$4
 
+if [ ! -f target/release/handfast ]; then
+    echo "error: missing target/release/handfast; run 'cargo run -p xtask -- build' first" >&2
+    exit 1
+fi
+
 if [ "$glibc" = "auto" ]; then
     glibc=$(dpkg-query -W -f='${Version}' libc6 | sed 's/^[0-9]*://; s/-.*//')
     if [ -z "$glibc" ]; then
@@ -46,7 +51,7 @@ Architecture: ${arch}
 Depends: libc6 (>= ${glibc}), libgcc-s1, libegl1, libgl1,
  libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6,
  libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
-Recommends: wl-clipboard | xclip, libnotify-bin, playerctl, xdg-utils
+Recommends: wl-clipboard | xclip, libnotify-bin, playerctl, wireplumber, xdotool, xdg-utils
 Conflicts: handfastd
 Replaces: handfastd
 Provides: handfastd

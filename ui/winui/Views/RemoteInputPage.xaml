@@ -65,6 +65,7 @@
                             <TextBlock Text="Sensitivity" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
                             <Slider
                                 x:Name="SensitivitySlider"
+                                AutomationProperties.Name="Touchpad pointer sensitivity"
                                 Grid.Column="1"
                                 MaxWidth="240"
                                 HorizontalAlignment="Left"
@@ -126,11 +127,11 @@
                         <!-- Sticky Modifier Toggles -->
                         <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                             <TextBlock Text="Modifiers:" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" Margin="0,0,4,0" />
-                            <ToggleButton x:Name="ModCtrlBtn" Content="Ctrl" Click="OnModifierToggled" />
-                            <ToggleButton x:Name="ModAltBtn" Content="Alt" Click="OnModifierToggled" />
-                            <ToggleButton x:Name="ModShiftBtn" Content="Shift" Click="OnModifierToggled" />
-                            <ToggleButton x:Name="ModSuperBtn" Content="Win" Click="OnModifierToggled" />
-                            <Button x:Name="ResetModsBtn" Content="Reset" Visibility="Collapsed" Click="OnResetModifiersClicked" />
+                            <ToggleButton x:Name="ModCtrlBtn" Content="Ctrl" AutomationProperties.Name="Hold Control modifier" ToolTipService.ToolTip="Hold Control modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModAltBtn" Content="Alt" AutomationProperties.Name="Hold Alt modifier" ToolTipService.ToolTip="Hold Alt modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModShiftBtn" Content="Shift" AutomationProperties.Name="Hold Shift modifier" ToolTipService.ToolTip="Hold Shift modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModSuperBtn" Content="Win" AutomationProperties.Name="Hold Windows Super modifier" ToolTipService.ToolTip="Hold Windows/Super modifier for next key" Click="OnModifierToggled" />
+                            <Button x:Name="ResetModsBtn" Content="Reset" AutomationProperties.Name="Reset active modifier keys" ToolTipService.ToolTip="Clear all held modifier keys" Visibility="Collapsed" Click="OnResetModifiersClicked" />
                         </StackPanel>
 
                         <Grid ColumnSpacing="8">
@@ -140,6 +141,7 @@
                             </Grid.ColumnDefinitions>
                             <TextBox
                                 x:Name="RemoteKeyBox"
+                                AutomationProperties.Name="Remote keyboard text input"
                                 PlaceholderText="Type text or key shortcut (press Enter to send)..."
                                 TextChanged="OnRemoteKeyTextChanged"
                                 KeyDown="OnRemoteKeyBoxKeyDown" />

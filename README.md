@@ -4,11 +4,11 @@ Clean-room, Rust-native KDE Connect implementation targeting Linux and Windows
 desktops, designed for wire interoperability with the official **KDE Connect
 Android**, **iOS**, and **`kdeconnect-kde`** desktop clients.
 
-> **0.3.0 ships one binary.** `handfast` runs the daemon, controls it over a
-> same-user IPC channel, installs per-user autostart, updates itself, and opens
-> an optional `egui` desktop window (`--features gui`). `handfastd` and `hfctl`
-> are retired. See [docs/releases/0.3.0.md](docs/releases/0.3.0.md) for upgrade
-> notes.
+> **0.3.0 ships one Rust binary.** `handfast` runs the daemon, controls it over
+> a same-user IPC channel, installs per-user autostart, updates itself, and
+> launches the native desktop studio (WinUI 3 on Windows 11, `egui` on Linux
+> with `--features gui`). `handfastd` and `hfctl` are retired. See
+> [docs/releases/0.3.0.md](docs/releases/0.3.0.md) for upgrade notes.
 
 ## Scope & Platform Support
 
@@ -163,6 +163,10 @@ and exports `handfast_daemon.dll` (C-ABI JSON bridge) alongside `handfast.exe`;
 `cargo run -p xtask -- build` compiles both Rust artifacts and publishes the
 WinUI 3 desktop bundle into `target/release/winui/`.
 
+Daemon integration tests automatically set `HANDFAST_HEADLESS_DESKTOP=1` so
+running `cargo test` never opens host browser tabs, modifies your clipboard, or
+displays OS notifications.
+
 ## Desktop Studio (`handfast gui`)
 
 - **Windows**: Native **WinUI 3** Fluent desktop studio (`Handfast.WinUI.exe`,
@@ -242,16 +246,22 @@ integration degrades gracefully without extra C tray dependencies.
 
 ## Security
 
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability
+reporting process. Key guarantees:
+
 - Workspace enforces `unsafe_code = "deny"` and Clippy `unwrap_used`/`expect_used`/`panic` warnings denied in CI; OS FFI is isolated to narrow, documented `#[allow(unsafe_code)]` blocks in `handfast-desktop`, `handfast-net`, and `handfast-daemon`.
 - TLS 1.2 and TLS 1.3 with mutual self-signed certificates, CN == `deviceId`, and plaintext/cert/encrypted identity correlation (CVE-2025-66270 defense).
 - Trust is a persisted SHA-256 certificate pin; pin mismatches are refused without clearing the pin. Unpaired peers can send only `kdeconnect.pair` packets.
 - Private keys are held in `Zeroizing<Vec<u8>>`.
-- Incoming file transfers reject path traversal, reserved names, symlinks, and Windows reparse points/junctions; state directories and incoming folders get `0700`/`0600` on Unix and protected single-user DACLs on Windows.
-- Control IPC uses Unix domain sockets with peer-credential checks on Unix and per-`data_dir` named pipes with current-user DACLs on Windows.
-- `handfast update` enforces an exact GitHub HTTPS host allowlist on every redirect hop, verifies `SHA256SUMS`, and verifies Authenticode with full-chain revocation checks (`WTD_REVOKE_WHOLECHAIN`) on Windows.
+- Incoming file and attachment transfers sanitize path traversal, Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, etc.), NTFS Alternate Data Streams (`:stream`), symlinks, and Windows reparse points/junctions; state directories and incoming folders get `0700`/`0600` on Unix and protected single-user DACLs on Windows.
+- Control IPC uses Unix domain sockets with peer-credential checks on Unix and per-`data_dir` named pipes with current-user DACLs on Windows; `handfast_daemon.dll` enforces a `4 MiB` request cap and volatile-zeroizes every response buffer on free.
+- `handfast update` enforces an exact GitHub HTTPS host allowlist on every redirect hop (rejecting control chars, authority backslashes, and non-`443` ports), verifies `SHA256SUMS`, and verifies Authenticode with full-chain revocation checks (`WTD_REVOKE_WHOLECHAIN`) on Windows.
+- Packaged and installed Linux systemd user units enforce `NoNewPrivileges=yes`, `LockPersonality=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, and `SystemCallArchitectures=native`.
 - Release binaries ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) covering bundled BSL-1.0, CDLA-Permissive-2.0 (`webpki-roots`), OFL-1.1, Ubuntu-font-1.0, and MIT/Bitstream font licenses.
 
 ## Documentation
+
+- [Security Policy](SECURITY.md): threat model, hardening controls, and private vulnerability reporting.
 
 - [Architecture](docs/ARCHITECTURE.md): crate boundaries, runtime, link/pairing layer, desktop adapters, Windows ACLs, and CI.
 - [Interop](docs/INTEROP.md): official KDE Connect Android & `kdeconnect-kde` real-hardware test plan and CI verification boundary.

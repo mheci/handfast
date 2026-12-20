@@ -8,7 +8,8 @@
    Android, iOS, and `kdeconnect-kde` desktop clients.
 3. One Rust workspace, one async runtime (`tokio`), one plugin model.
 4. Rust-first test and release tooling (`handfast-testkit`, `xtask`,
-   `packaging/linux/make-deb.sh`, `packaging/windows/handfast.wxs`).
+   `packaging/linux/make-{deb,rpm,arch}.sh`, `packaging/windows/handfast.wxs`,
+   `flake.nix`).
 5. Fast, deterministic, honest CI across both Linux and Windows with explicit
    separation between automated testkit verification and manual live-device
    interoperability testing.
@@ -62,7 +63,7 @@ The wire contract is verified independently of the production codec:
 | `handfast-daemon` | `handfast` binary, `handfast_daemon.dll` C-ABI JSON bridge, daemon composition root, `ControlClient`/`ControlPool` IPC, CLI, service, updater, Linux `egui` GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
 | `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 1.6, `.NET 10`) 8-workspace Fluent desktop studio (`AppController`, `IDaemonBackend`, `IUiDispatcher`, `FluentCardBuilder`) calling `handfast_daemon.dll` | protocol internals |
 | `ui/winui-tests` | Headless `.NET 10` interface test runner exercising `AppController`, `InMemoryDaemonBackend`, `ImmediateUiDispatcher`, and `RevisionGate` | live XAML window / native DLL |
-| `xtask` | Format, lint, test, build, packaging (`.deb`, `.msi`, portable), `SHA256SUMS` | runtime |
+| `xtask` | Format, lint, test, build, version bumping (`bump-version`), packaging (`.deb`, `.rpm`, `.pkg.tar.zst`, `.msi`, portable), `SHA256SUMS` | runtime |
 | `fuzz` | Separate `cargo-fuzz` workspace (6 targets) | — |
 
 ## Runtime Model
@@ -88,28 +89,39 @@ The wire contract is verified independently of the production codec:
        +-------------------+               +-------------------+
 ```
 
-One `handfast daemon` process owns:
+One `handfast daemon` process runs on a lean single-threaded Tokio runtime
+(with a bounded blocking pool for `redb` and filesystem work) and owns:
 
 - the UDP discovery task (resilient to transient socket errors with backoff,
-  announcing every 5 s only while `active_links() == 0`; outbound broadcasts
-  pause while a link is active because official KDE Connect Android's
-  `LanLinkProvider` opens a replacement TCP/TLS connection on every received
-  UDP identity broadcast, which would tear down active sessions and in-flight
-  transfers—new peers joining the LAN still announce themselves and are dialed
-  immediately via `discovery.recv()`);
+  suspending its 5 s announce timer completely while any peer link is active via
+  an `active_links` watch channel so paired sessions incur zero discovery timer
+  wakeups; outbound broadcasts pause while a link is active because official KDE
+  Connect Android's `LanLinkProvider` opens a replacement TCP/TLS connection on
+  every received UDP identity broadcast, which would tear down active sessions
+  and in-flight transfers—new peers joining the LAN still announce themselves
+  and are dialed immediately via `discovery.recv()`, and disconnecting the last
+  peer resumes announcing immediately);
 - one `LinkManager` actor owning the TCP listener, admission policy, trust
   snapshot, duplicate resolution, and link lifecycle;
 - one cohesive `PeerRegistry` (`PeerSlot` / `PeerLinkState`) in `daemon.rs`
   keeping pending unpaired links, per-peer `PairingSession` state machines, open
   pairing prompts, and active paired `DeviceSession` (`DeviceHost` +
   `TransferRunner`) instances mutually exclusive by construction while honoring
-  persisted global and per-device plugin overrides from `Store`;
+  persisted global and per-device plugin overrides loaded in a single `redb`
+  transaction from `Store`;
 - `pairing::{pin_peer, unpin_peer}` as the sole writer of peer certificate pins
   across durable `Store` and live `LinkManagerHandle` state (with automatic
   two-phase rollback if the link manager rejects a pin);
-- the `redb` state store and host-detected `Desktop` adapters
-  (`Desktop::detect(DesktopOptions)` and live `Desktop::reconfigure_opt_in`);
-- the same-user local control server for CLI commands and `handfast gui`.
+- the `redb` state store (bounded `512 KiB` page cache, single-transaction GUI
+  and override snapshots, optional compaction) and host-detected `Desktop`
+  adapters (`Desktop::detect(DesktopOptions)`, live `Desktop::reconfigure_opt_in`,
+  and Windows `DesktopChangeWatch` pushing `WM_CLIPBOARDUPDATE` /
+  `WM_POWERBROADCAST` notifications so sessions wake in `<1 ms` on OS changes
+  instead of polling); integration tests pass `HANDFAST_HEADLESS_DESKTOP=1` so
+  test daemons never touch the host browser, clipboard, or notifications;
+- the same-user local control server (persistent keep-alive connections with
+  reusable framing buffers and revision-gated `GuiSnapshotIfChanged`) for CLI
+  commands and `handfast gui`.
 
 ### Link & Pairing Layer
 
@@ -161,6 +173,12 @@ pub trait Plugin: Send + Sync {
 - Every plugin invocation (`on_connect`, `on_packet`, `on_tick`, `on_action`,
   `on_disconnect`) runs under a 5-second timeout and `catch_unwind` panic
   isolation inside `DeviceHost`.
+- Plugins declare `has_tick_work()`, `has_telemetry()`, and
+  `next_tick_interval()`; `DeviceHost` tracks per-plugin deadlines
+  (`next_tick_delay_at` / `on_tick_scheduled`) and disarms the session timer
+  completely when no active plugin needs periodic polling, while waking
+  immediately on `DesktopChangeWatch`, inbound packets, or sub-second plugin
+  deadlines.
 - Only unrecoverable faults (`PluginPanicked`, `PluginTimedOut`,
   `UnsupportedDesktop`) permanently disable a plugin for the session; transient
   backend errors, malformed packets, and rejected user actions do not disable
@@ -222,12 +240,18 @@ tests.
   `\\.\pipe\handfast-<SID>-<sha256_hex16(normalized_data_dir)>` with a protected
   current-user SDDL DACL (`PIPE_REJECT_REMOTE_CLIENTS` /
   `first_pipe_instance(true)`).
-- **Protocol**: 4-byte big-endian length + JSON (max 4 MiB) carrying `Share`,
-  `Status`, `GuiSnapshot` (bounded per-device `DeviceTelemetry`, 31-plugin
-  roster slots, global/per-device overrides, and `DaemonConfigSnapshot`),
-  `SetGlobalPluginEnabled`, `SetDevicePluginEnabled`, `SaveConfig`,
-  `GetSftpCredentials` (on-demand only, excluded from periodic polls),
-  `Shutdown`, `PairingDecision`, `PairRequest`, `Unpair`, and `PluginAction`.
+- **Protocol**: 4-byte big-endian length + JSON (max 4 MiB) over persistent
+  keep-alive streams with reusable framing buffers, carrying `Share`, `Status`,
+  `GuiSnapshot`, `GuiSnapshotIfChanged { since_revision }` (returning a compact
+  `GuiSnapshotUnchanged` reply with zero store reads or session telemetry RPCs
+  when nothing changed), `SetGlobalPluginEnabled`, `SetDevicePluginEnabled`,
+  `SaveConfig`, `GetSftpCredentials` (on-demand only, excluded from periodic
+  polls), `Shutdown`, `PairingDecision`, `PairRequest`, `Unpair`, and
+  `PluginAction`.
+- **C-ABI Bridge (`handfast_daemon.dll`)**: `handfast_ffi_call` enforces a
+  `4 MiB` request cap (`MAX_FFI_REQUEST_BYTES`), exposes `gui_snapshot_if_changed`
+  and `Condvar`-backed `tray_wait_events` (0% idle CPU), and `handfast_ffi_free`
+  performs word-wide volatile zeroization before releasing every response buffer.
 - **Client & Seams**: `control::ControlClient` and `control::ControlPool`
   consolidate synchronous Tokio runtime ownership, per-`data_dir` warm client
   pooling, `10s` RPC vs `300s` file-transfer deadlines, and
@@ -295,12 +319,22 @@ tests.
 - Windows firewall setup uses two private-profile port-scoped `netsh` rules
   (`UDP 1716` and `TCP 1716-1764`).
 - `handfast update` enforces an exact GitHub HTTPS host allowlist on every
-  manual redirect hop (`max_redirects(0)`), verifies `SHA256SUMS`, and runs
-  Authenticode verification with `WTD_REVOKE_WHOLECHAIN` on Windows.
+  manual redirect hop (`max_redirects(0)`), rejects control characters,
+  whitespace, authority backslashes, and non-`443` ports, verifies `SHA256SUMS`,
+  and runs Authenticode verification with `WTD_REVOKE_WHOLECHAIN` on Windows.
+- Incoming share and SMS attachment filenames (`sanitize_share_filename`) strip
+  path traversal, drive prefixes, NTFS Alternate Data Streams (`:stream`),
+  control/bidi characters, and trailing dots/spaces, and neutralize Windows
+  reserved device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
+  `LPT0`–`LPT9`, etc.).
+- Packaged and installed Linux systemd user services enforce
+  `NoNewPrivileges=yes`, `LockPersonality=yes`, `RestrictRealtime=yes`,
+  `RestrictSUIDSGID=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
+  and `SystemCallArchitectures=native`.
 
 ## CI Design
 
-`.github/workflows/ci.yml` runs required gates on both Linux and Windows:
+`.github/workflows/ci.yml` runs 15 required gates across Linux, NixOS, and Windows:
 
 1. `fmt` — `cargo fmt --all -- --check`.
 2. `clippy` — `cargo clippy --workspace --all-targets -- -D warnings`.
@@ -314,12 +348,17 @@ tests.
    and `.NET 10 SDK`: `fmt`, `clippy` (workspace + `--features gui`, zero
    `eframe`), `build --all-features --locked` (producing `handfast.exe` +
    `handfast_daemon.dll`), full `cargo test --workspace --all-targets`,
-   `dotnet build ui/winui/Handfast.WinUI.csproj -c Release -p:Platform=x64`,
-   `dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64`
-   (7 headless WinUI 3 interface test suites), and all 3 `handfast-testkit`
-   self-tests (`self-test`, `tls-self-test`, `payload-self-test`).
-9. `testkit-self-test` — Linux `handfast-testkit` tests and all 3 self-tests.
-10. `fuzz` — Nightly `cargo-fuzz` smoke over all 6 targets (`frame_decode`,
+   `dotnet build ui/winui/Handfast.WinUI.csproj -c Release -p:Platform=x64 -warnaserror`,
+   `dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64`,
+   all 3 `handfast-testkit` self-tests (`self-test`, `tls-self-test`,
+   `payload-self-test`), and `xtask build` + `xtask msi`.
+9. `pkg-debian-stable` — Debian 13 (Trixie) `.deb` build and `dpkg-deb` check.
+10. `pkg-ubuntu-lts` — Ubuntu 26.04 LTS `.deb` build and `dpkg-deb` check.
+11. `pkg-fedora` — Fedora `.rpm` build and `rpm -qip`/`-qlp` check.
+12. `pkg-archlinux` — Arch Linux `.pkg.tar.zst` build check.
+13. `pkg-nix-flake` — `nix flake check` and `nix build .#handfast`.
+14. `testkit-self-test` — Linux `handfast-testkit` tests and all 3 self-tests.
+15. `fuzz` — Nightly `cargo-fuzz` smoke over all 6 targets (`frame_decode`,
     `control_frame`, `identity_json`, `identity_hello_json`,
     `discovery_announcement_json`, `share_request`).
 
@@ -328,10 +367,14 @@ tests.
 A tag matching `[workspace.package] version` triggers
 `.github/workflows/release.yml`, building `handfast` with `--features gui`:
 
-- Debian 12 amd64 (`rust:1.95-bookworm`) `.deb`
-- Ubuntu 24.04 amd64 `.deb`
+- Debian 13 Trixie (`rust:1.100-trixie`) & Debian 12 Bookworm (`rust:1.100-bookworm`) amd64 `.deb`
+- Ubuntu 26.04 LTS & Ubuntu 24.04 LTS amd64 `.deb`
+- Fedora x86_64 `.rpm`
 - Arch Linux x86_64 `.pkg.tar.zst`
-- Windows 11 x64 per-user `.msi` (WiX, static CRT; stops running service before
-  file removal, removes task only on full uninstall, registers task on install/upgrade)
-- Portable Linux (`rust:1.95-bookworm`) and signed Windows binaries +
+- NixOS Flake verification (`nix flake check` & `nix build .#handfast`)
+- Windows 11 x64 per-user `.msi` (WiX with `CompressionLevel="high"` LZX CAB,
+  static CRT, `.pdb` symbols pruned; stops running service before file removal,
+  removes task only on full uninstall, registers task & tray autostart on
+  install/upgrade)
+- Portable Linux (`rust:1.100-bookworm`) and signed Windows binaries +
   `THIRD-PARTY-NOTICES.md` + `SHA256SUMS`.

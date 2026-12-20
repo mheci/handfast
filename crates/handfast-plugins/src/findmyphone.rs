@@ -68,6 +68,14 @@ impl Plugin for FindMyPhonePlugin {
         self.pending > 0
     }
 
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.pending > 0 {
+            Some(std::time::Duration::ZERO)
+        } else {
+            None
+        }
+    }
+
     fn has_telemetry(&self) -> bool {
         false
     }

@@ -2,6 +2,7 @@ using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -340,8 +341,8 @@ public sealed partial class MediaPage : Page
         foreach (RemoteSinkTelemetry sink in sinks)
         {
             string sinkName = sink.Name;
-            TextBlock titleText = FluentCardBuilder.BodyStrongText(
-                string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description);
+            string sinkDisplay = string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description;
+            TextBlock titleText = FluentCardBuilder.BodyStrongText(sinkDisplay);
             titleText.TextWrapping = TextWrapping.Wrap;
             titleText.VerticalAlignment = VerticalAlignment.Center;
 
@@ -352,6 +353,7 @@ public sealed partial class MediaPage : Page
                 MinWidth = 0,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            AutomationProperties.SetName(muteCheck, $"Mute {sinkDisplay}");
             muteCheck.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                 deviceId,
                 PluginActions.RemoteVolumeMute(sinkName, muteCheck.IsChecked == true));
@@ -370,6 +372,7 @@ public sealed partial class MediaPage : Page
                 IsEnabled = sink.Enabled,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            AutomationProperties.SetName(slider, $"{sinkDisplay} volume");
             bool sinkDragging = false;
             slider.ValueChanged += (_, ve) => volLabel.Text = $"{(int)Math.Round(ve.NewValue)}%";
             slider.AddHandler(

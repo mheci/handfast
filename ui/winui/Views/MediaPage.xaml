@@ -73,7 +73,11 @@
                             </Grid>
 
                             <StackPanel x:Name="MprisTimelinePanel" Spacing="4">
-                                <ProgressBar x:Name="MprisProgressBar" Minimum="0" Maximum="100" />
+                                <ProgressBar
+                                    x:Name="MprisProgressBar"
+                                    AutomationProperties.Name="Media track playback progress"
+                                    Minimum="0"
+                                    Maximum="100" />
                                 <TextBlock x:Name="MprisTimeText" Style="{StaticResource MonoTextStyle}" HorizontalAlignment="Right" FontSize="11.5" />
                             </StackPanel>
 
@@ -88,18 +92,19 @@
                                 </Grid.RowDefinitions>
 
                                 <StackPanel x:Name="MprisTransportPanel" Orientation="Horizontal" Spacing="6">
-                                    <Button x:Name="MprisPrevBtn" Content="Prev" Click="OnMprisPrevClicked" />
-                                    <Button x:Name="MprisRewBtn" Content="-10s" Click="OnMprisRewClicked" />
-                                    <Button x:Name="MprisPlayPauseBtn" Content="Play" Style="{StaticResource AccentButtonStyle}" Click="OnMprisPlayPauseClicked" />
-                                    <Button x:Name="MprisStopBtn" Content="Stop" Click="OnMprisStopClicked" />
-                                    <Button x:Name="MprisFwdBtn" Content="+10s" Click="OnMprisFwdClicked" />
-                                    <Button x:Name="MprisNextBtn" Content="Next" Click="OnMprisNextClicked" />
+                                    <Button x:Name="MprisPrevBtn" Content="Prev" AutomationProperties.Name="Previous track" ToolTipService.ToolTip="Previous track" Click="OnMprisPrevClicked" />
+                                    <Button x:Name="MprisRewBtn" Content="-10s" AutomationProperties.Name="Rewind 10 seconds" ToolTipService.ToolTip="Rewind 10 seconds" Click="OnMprisRewClicked" />
+                                    <Button x:Name="MprisPlayPauseBtn" Content="Play" AutomationProperties.Name="Play or pause media" ToolTipService.ToolTip="Play or pause current track" Style="{StaticResource AccentButtonStyle}" Click="OnMprisPlayPauseClicked" />
+                                    <Button x:Name="MprisStopBtn" Content="Stop" AutomationProperties.Name="Stop playback" ToolTipService.ToolTip="Stop playback" Click="OnMprisStopClicked" />
+                                    <Button x:Name="MprisFwdBtn" Content="+10s" AutomationProperties.Name="Forward 10 seconds" ToolTipService.ToolTip="Seek forward 10 seconds" Click="OnMprisFwdClicked" />
+                                    <Button x:Name="MprisNextBtn" Content="Next" AutomationProperties.Name="Next track" ToolTipService.ToolTip="Next track" Click="OnMprisNextClicked" />
                                 </StackPanel>
 
                                 <StackPanel x:Name="MprisVolumePanel" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <TextBlock Text="Volume" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
                                     <Slider
                                         x:Name="MprisVolumeSlider"
+                                        AutomationProperties.Name="Media player volume"
                                         Width="140"
                                         Minimum="0"
                                         Maximum="100"
@@ -238,6 +243,7 @@
 
                         <TextBox
                             x:Name="ContactsSearchBox"
+                            AutomationProperties.Name="Search synced contacts"
                             PlaceholderText="Search contacts by name, phone number, or email..."
                             TextChanged="OnContactsSearchChanged" />
 

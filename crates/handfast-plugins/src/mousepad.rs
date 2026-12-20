@@ -69,7 +69,7 @@ fn number_field(body: &Map<String, Value>, field: &str) -> Result<Option<f64>, &
         None => Ok(None),
         Some(value) => value
             .as_f64()
-            .filter(|value| value.is_finite())
+            .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
             .map(Some)
             .ok_or("mousepad delta is not a number"),
     }
@@ -125,11 +125,11 @@ fn parse(packet: &Packet) -> Result<Action, &'static str> {
         if let (Some(dx_val), Some(dy_val)) = (body.get("dx"), body.get("dy")) {
             let dx = dx_val
                 .as_f64()
-                .filter(|value| value.is_finite())
+                .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
                 .ok_or("mousepad delta is not a number")?;
             let dy = dy_val
                 .as_f64()
-                .filter(|value| value.is_finite())
+                .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
                 .ok_or("mousepad delta is not a number")?;
             return Ok(Action::Pointer(PointerEvent::movement(dx, dy)));
         }

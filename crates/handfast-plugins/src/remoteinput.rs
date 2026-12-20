@@ -16,6 +16,8 @@
 //! [`RemoteKeyboardPlugin`] records the player as ready. `remotecontrol` never
 //! sets it, because the Android mouse receiver does not answer acks.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use handfast_desktop::{Modifiers, PointerAction, PointerButton, PointerEvent};
 use handfast_proto::{types, Packet};
@@ -35,6 +37,7 @@ pub const SPECIAL_KEY_MAX: u8 = 32;
 /// The README allows multi-character strings "for performance reasons", so this
 /// is far larger than one keystroke but still bounded.
 const MAX_TEXT_BYTES: usize = 1024;
+const MAX_PENDING_INPUT: usize = 256;
 
 /// Why an outbound input event was rejected before it queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,10 +95,10 @@ pub fn movement_packet(dx: f64, dy: f64) -> Result<Packet, RemoteInputError> {
     if dx == 0.0 && dy == 0.0 {
         return Err(RemoteInputError::InvalidDelta);
     }
-    wrap(Map::from_iter([
-        ("dx".to_string(), json!(dx)),
-        ("dy".to_string(), json!(dy)),
-    ]))
+    let mut body = Map::with_capacity(2);
+    body.insert("dx".to_string(), json!(dx));
+    body.insert("dy".to_string(), json!(dy));
+    wrap(body)
 }
 
 /// Build the request for one pointer event, as the mousepad receiver reads it.
@@ -110,7 +113,7 @@ pub fn pointer_packet(event: &PointerEvent) -> Result<Packet, RemoteInputError> 
             if !event.dx.is_finite() || !event.dy.is_finite() {
                 return Err(RemoteInputError::InvalidDelta);
             }
-            let mut body = Map::new();
+            let mut body = Map::with_capacity(3);
             body.insert("scroll".to_string(), Value::Bool(true));
             body.insert("dx".to_string(), json!(event.dx));
             body.insert("dy".to_string(), json!(event.dy));
@@ -123,19 +126,19 @@ pub fn pointer_packet(event: &PointerEvent) -> Result<Packet, RemoteInputError> 
                 (PointerButton::Middle, _) => "middleclick",
                 (PointerButton::Right, _) => "rightclick",
             };
-            let mut body = Map::new();
+            let mut body = Map::with_capacity(1);
             body.insert(field.to_string(), Value::Bool(true));
             wrap(body)
         }
         // The mousepad receiver only knows the left-button hold and release
         // pair; a drag with any other button cannot be expressed.
         PointerAction::Press(PointerButton::Left) => {
-            let mut body = Map::new();
+            let mut body = Map::with_capacity(1);
             body.insert("singlehold".to_string(), Value::Bool(true));
             wrap(body)
         }
         PointerAction::Release(PointerButton::Left) => {
-            let mut body = Map::new();
+            let mut body = Map::with_capacity(1);
             body.insert("singlerelease".to_string(), Value::Bool(true));
             wrap(body)
         }
@@ -167,14 +170,14 @@ pub fn key_packet(
         }
     }
     if let Some(text) = text {
-        if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
             return Err(RemoteInputError::InvalidText);
         }
     }
     if code.is_none() && text.is_none() {
         return Err(RemoteInputError::InvalidText);
     }
-    let mut body = Map::new();
+    let mut body = Map::with_capacity(7);
     if let Some(text) = text {
         body.insert("key".to_string(), Value::String(text.to_string()));
     }
@@ -221,7 +224,11 @@ impl RemoteControlPlugin {
     ///
     /// Fails for a non-finite delta or a movement of nothing.
     pub fn move_cursor(&mut self, dx: f64, dy: f64) -> Result<(), RemoteInputError> {
-        self.pending.push(movement_packet(dx, dy)?);
+        let pkt = movement_packet(dx, dy)?;
+        if self.pending.len() >= MAX_PENDING_INPUT {
+            self.pending.remove(0);
+        }
+        self.pending.push(pkt);
         Ok(())
     }
 
@@ -231,7 +238,11 @@ impl RemoteControlPlugin {
     ///
     /// Fails when the event has an unusable delta.
     pub fn send_pointer(&mut self, event: &PointerEvent) -> Result<(), RemoteInputError> {
-        self.pending.push(pointer_packet(event)?);
+        let pkt = pointer_packet(event)?;
+        if self.pending.len() >= MAX_PENDING_INPUT {
+            self.pending.remove(0);
+        }
+        self.pending.push(pkt);
         Ok(())
     }
 
@@ -250,6 +261,14 @@ impl Plugin for RemoteControlPlugin {
 
     fn has_tick_work(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
     }
 
     fn has_telemetry(&self) -> bool {
@@ -420,6 +439,14 @@ impl Plugin for RemoteKeyboardPlugin {
 
     fn has_tick_work(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
     }
 
     fn has_telemetry(&self) -> bool {

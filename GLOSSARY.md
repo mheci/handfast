@@ -66,6 +66,10 @@ _Avoid_: Toggle state, mask, inclusion flag
 A host operating-system integration—such as clipboard, notifications, media playback, volume, input injection, or file storage—through which **Plugins** interact with the local desktop.
 _Avoid_: Driver, OS hook, platform bridge
 
+**Desktop Change Watch**:
+An OS-pushed change notification stream (such as Win32 `WM_CLIPBOARDUPDATE` and `WM_POWERBROADCAST`) that wakes active **Sessions** immediately when host clipboard or power state changes so idle polling timers can sleep.
+_Avoid_: Poll hook, event pump, background listener
+
 **Control Channel**:
 The same-user local communication path through which the command-line tool and desktop studio inspect status, stream telemetry, and issue commands to the running daemon.
 _Avoid_: Admin socket, management bus, RPC pipe

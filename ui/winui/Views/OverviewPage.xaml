@@ -83,6 +83,7 @@
                     x:Name="PendingPairingBanner"
                     IsOpen="False"
                     IsClosable="False"
+                    Visibility="Collapsed"
                     Severity="Warning"
                     Title="Pairing Approval Needed"
                     Message="One or more nearby devices are waiting for verification.">

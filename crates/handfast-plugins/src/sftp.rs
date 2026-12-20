@@ -18,6 +18,8 @@
 //!   `errorMessage`. On session disconnect, any running server is stopped and
 //!   cached remote credentials are cleared.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
@@ -252,7 +254,11 @@ impl SftpPlugin {
 
     fn handle_incoming_sftp(&mut self, body: &Map<String, Value>) -> PluginOutput {
         if let Some(err) = body.get("errorMessage").and_then(Value::as_str) {
-            let clean: String = err.chars().take(MAX_ERROR_BYTES).collect();
+            let clean: String = err
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(MAX_ERROR_BYTES)
+                .collect();
             self.remote_session = None;
             self.remote_error = Some(clean.clone());
             return PluginOutput::new().with_event(PluginEvent::Log {
@@ -269,7 +275,10 @@ impl SftpPlugin {
         }
         let Some(port) = body
             .get("port")
-            .and_then(Value::as_u64)
+            .and_then(|val| {
+                val.as_u64()
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p != 0)
         else {
@@ -278,11 +287,9 @@ impl SftpPlugin {
                 message: "discarding peer SFTP response without a valid port".to_string(),
             });
         };
-        let Some(user) = body
-            .get("user")
-            .and_then(Value::as_str)
-            .filter(|u| !u.is_empty() && u.len() <= MAX_FIELD_BYTES)
-        else {
+        let Some(user) = body.get("user").and_then(Value::as_str).filter(|u| {
+            !u.is_empty() && u.len() <= MAX_FIELD_BYTES && !u.chars().any(char::is_control)
+        }) else {
             return PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "discarding peer SFTP response without a valid user".to_string(),
@@ -291,13 +298,15 @@ impl SftpPlugin {
         let password = body
             .get("password")
             .and_then(Value::as_str)
-            .filter(|p| p.len() <= MAX_FIELD_BYTES)
+            .filter(|p| p.len() <= MAX_FIELD_BYTES && !p.chars().any(char::is_control))
             .unwrap_or_default()
             .to_string();
         let ip = body
             .get("ip")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+            .filter(|s| {
+                !s.is_empty() && s.len() <= MAX_FIELD_BYTES && !s.chars().any(char::is_control)
+            })
             .map(str::to_string);
         let multi_paths: Vec<String> = body
             .get("multiPaths")
@@ -306,7 +315,11 @@ impl SftpPlugin {
                 items
                     .iter()
                     .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= MAX_FIELD_BYTES
+                            && !s.chars().any(char::is_control)
+                    })
                     .take(MAX_MULTI_PATHS)
                     .map(str::to_string)
                     .collect()
@@ -319,7 +332,11 @@ impl SftpPlugin {
                 items
                     .iter()
                     .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= MAX_FIELD_BYTES
+                            && !s.chars().any(char::is_control)
+                    })
                     .take(MAX_MULTI_PATHS)
                     .map(str::to_string)
                     .collect()
@@ -328,7 +345,9 @@ impl SftpPlugin {
         let path = body
             .get("path")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+            .filter(|s| {
+                !s.is_empty() && s.len() <= MAX_FIELD_BYTES && !s.chars().any(char::is_control)
+            })
             .map(str::to_string)
             .or_else(|| multi_paths.first().cloned())
             .unwrap_or_else(|| "/".to_string());
@@ -365,6 +384,14 @@ impl Plugin for SftpPlugin {
 
     fn has_tick_work(&self) -> bool {
         self.browse_queued
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.browse_queued {
+            Some(Duration::ZERO)
+        } else {
+            None
+        }
     }
 
     fn has_telemetry(&self) -> bool {
@@ -869,5 +896,47 @@ mod tests {
             assert_eq!(output.packets.len(), 1);
             assert!(output.packets[0].body.contains_key("serverRunning"));
         }
+    }
+
+    #[tokio::test]
+    async fn sftp_rejects_control_chars_and_accepts_numeric_string_ports() {
+        let mut plugin = SftpPlugin::new();
+        let desktop = MockDesktop::new().desktop();
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+
+        // Control chars in user or port out of range are rejected.
+        for bad in [
+            json!({ "ip": "192.168.1.2", "port": 1739, "user": "root\ninject" }),
+            json!({ "ip": "192.168.1.2", "port": 0, "user": "kdeconnect" }),
+            json!({ "ip": "192.168.1.2", "port": 70000, "user": "kdeconnect" }),
+        ] {
+            let pkt = Packet::from_body(types::SFTP, &bad).unwrap();
+            plugin.on_packet(&mut ctx, &pkt).await.unwrap();
+            assert!(plugin.remote_session().is_none());
+        }
+
+        // String-encoded valid u16 port is accepted, and control-char multiPaths are filtered.
+        let ok_pkt = Packet::from_body(
+            types::SFTP,
+            &json!({
+                "ip": "192.168.1.2",
+                "port": "1739",
+                "user": "kdeconnect",
+                "password": "pw",
+                "multiPaths": ["/storage/emulated/0", "/bad\0path"],
+                "pathNames": ["Storage", "Bad\nLabel"],
+            }),
+        )
+        .unwrap();
+        plugin.on_packet(&mut ctx, &ok_pkt).await.unwrap();
+        let sess = plugin.remote_session().expect("valid session");
+        assert_eq!(sess.port, 1739);
+        assert_eq!(sess.multi_paths, vec!["/storage/emulated/0"]);
+        assert_eq!(sess.path_names, vec!["Storage"]);
     }
 }

@@ -36,18 +36,21 @@
                     Style="{StaticResource FluentCardStyle}"
                     Padding="24,24">
                     <StackPanel HorizontalAlignment="Center" Spacing="10" MaxWidth="620">
-                        <Grid Width="44" Height="44" HorizontalAlignment="Center">
-                            <Ellipse
-                                Fill="{ThemeResource HandfastTealMutedBgBrush}"
-                                Stroke="{ThemeResource HandfastTealBorderBrush}"
-                                StrokeThickness="1.2" />
+                        <Border
+                            Width="44"
+                            Height="44"
+                            CornerRadius="22"
+                            HorizontalAlignment="Center"
+                            Background="{ThemeResource HandfastTealMutedBgBrush}"
+                            BorderBrush="{ThemeResource HandfastTealBorderBrush}"
+                            BorderThickness="1.2">
                             <FontIcon
                                 Glyph="&#xE898;"
                                 FontSize="19"
                                 Foreground="{ThemeResource HandfastTealBrush}"
                                 HorizontalAlignment="Center"
                                 VerticalAlignment="Center" />
-                        </Grid>
+                        </Border>
 
                         <TextBlock
                             x:Name="DropzoneTitleText"
@@ -113,6 +116,7 @@
 
                             <TextBox
                                 x:Name="TextPayloadBox"
+                                AutomationProperties.Name="Plain text to send to device"
                                 AcceptsReturn="True"
                                 TextWrapping="Wrap"
                                 MinHeight="96"
@@ -124,11 +128,13 @@
                                 <Button
                                     x:Name="SendTextButton"
                                     Content="Send Text"
+                                    AutomationProperties.Name="Send plain text to selected device"
                                     Style="{StaticResource AccentButtonStyle}"
                                     Click="OnSendTextClicked" />
                                 <Button
                                     x:Name="ClearTextButton"
                                     Content="Clear"
+                                    AutomationProperties.Name="Clear plain text draft"
                                     Visibility="Collapsed"
                                     Click="OnClearTextClicked" />
                             </StackPanel>
@@ -147,6 +153,7 @@
 
                             <TextBox
                                 x:Name="UrlPayloadBox"
+                                AutomationProperties.Name="Link URL to open on device"
                                 PlaceholderText="https://example.com or mailto:team@example.com"
                                 TextChanged="OnUrlPayloadChanged" />
 
@@ -162,11 +169,13 @@
                                 <Button
                                     x:Name="OpenUrlButton"
                                     Content="Open Link"
+                                    AutomationProperties.Name="Open link URL on selected device"
                                     Style="{StaticResource AccentButtonStyle}"
                                     Click="OnOpenUrlClicked" />
                                 <Button
                                     x:Name="ClearUrlButton"
                                     Content="Clear"
+                                    AutomationProperties.Name="Clear link URL draft"
                                     Visibility="Collapsed"
                                     Click="OnClearUrlClicked" />
                             </StackPanel>

@@ -71,6 +71,7 @@ impl Media for PlayerctlMedia {
     }
 
     async fn playback(&self, player: &str) -> Result<Option<PlaybackState>> {
+        validate_player(player)?;
         let status_args = ["-p", player, "status"];
         let output = checked(&status_args, self.call(&status_args).await?)?;
         let status = first_line(&output.stdout);
@@ -100,6 +101,7 @@ impl Media for PlayerctlMedia {
     }
 
     async fn control(&self, player: &str, action: MediaAction) -> Result<()> {
+        validate_player(player)?;
         let command = match action {
             MediaAction::Play => "play",
             MediaAction::Pause => "pause",
@@ -114,11 +116,25 @@ impl Media for PlayerctlMedia {
     }
 
     async fn set_volume(&self, player: &str, percent: u8) -> Result<()> {
+        validate_player(player)?;
         let level = format!("{:.2}", f64::from(percent.min(100)) / 100.0);
         let args = ["-p", player, "volume", level.as_str()];
         checked(&args, self.call(&args).await?)?;
         Ok(())
     }
+}
+
+fn validate_player(player: &str) -> Result<()> {
+    if player.is_empty()
+        || player.starts_with('-')
+        || player.len() > 256
+        || player.chars().any(char::is_control)
+    {
+        return Err(DesktopError::Backend(
+            "refusing invalid MPRIS player name".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn checked(args: &[&str], output: CommandOutput) -> Result<CommandOutput> {
@@ -469,5 +485,25 @@ mod tests {
     fn desktop_accepts_the_playerctl_backend() {
         let desktop = crate::Desktop::default().with_media(crate::backends::media());
         assert!(desktop.capabilities().media);
+    }
+
+    #[tokio::test]
+    async fn invalid_player_names_are_rejected_without_spawning() {
+        let (media, runner) = backend(vec![]);
+        for bad in ["", "--all-players", "-a", "vlc\n--help", &"a".repeat(257)] {
+            assert!(
+                media.playback(bad).await.is_err(),
+                "playback rejected {bad:?}"
+            );
+            assert!(
+                media.control(bad, MediaAction::Play).await.is_err(),
+                "control rejected {bad:?}"
+            );
+            assert!(
+                media.set_volume(bad, 50).await.is_err(),
+                "set_volume rejected {bad:?}"
+            );
+        }
+        assert!(runner.calls().is_empty());
     }
 }

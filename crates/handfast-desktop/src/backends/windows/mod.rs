@@ -5,6 +5,7 @@
 
 pub mod battery;
 pub mod clipboard;
+pub mod events;
 pub mod input;
 pub mod lock;
 pub mod notifications;

@@ -23,6 +23,11 @@ public interface IUiDispatcher
     bool HasThreadAccess { get; }
     void Enqueue(Action action);
     IUiTimer CreateRepeatingTimer(TimeSpan interval);
+    /// <summary>
+    /// Create a repeating timer for background polling that does not wake the WinUI XAML UI thread
+    /// when a poll produces no UI state changes (maps to <see cref="ManualUiTimer"/> in headless tests).
+    /// </summary>
+    IUiTimer CreateBackgroundTimer(TimeSpan interval);
 }
 
 /// <summary>
@@ -59,6 +64,9 @@ public sealed class WinUiDispatcher : IUiDispatcher
     public IUiTimer CreateRepeatingTimer(TimeSpan interval) =>
         new WinUiTimer(_queue, interval);
 
+    public IUiTimer CreateBackgroundTimer(TimeSpan interval) =>
+        new BackgroundPollTimer(interval);
+
     private sealed class WinUiTimer : IUiTimer
     {
         private readonly DispatcherQueueTimer _timer;
@@ -84,6 +92,111 @@ public sealed class WinUiDispatcher : IUiDispatcher
         public void Start() => _timer.Start();
         public void Stop() => _timer.Stop();
     }
+
+    /// <summary>
+    /// Dedicated kernel-wait background timer (<c>IsBackground = true</c>) that executes periodic
+    /// snapshot polls off the WinUI XAML UI thread and without waking .NET ThreadPool workers.
+    /// </summary>
+    private sealed class BackgroundPollTimer : IUiTimer
+    {
+        private readonly AutoResetEvent _signal = new(false);
+        private readonly object _gate = new();
+        private Thread? _thread;
+        private int _intervalMs;
+        private volatile bool _running;
+        private volatile bool _shortenedWake;
+
+        public BackgroundPollTimer(TimeSpan interval)
+        {
+            _intervalMs = ClampIntervalMs(interval);
+        }
+
+        public TimeSpan Interval
+        {
+            get => TimeSpan.FromMilliseconds(Volatile.Read(ref _intervalMs));
+            set
+            {
+                int nextMs = ClampIntervalMs(value);
+                int prevMs = Interlocked.Exchange(ref _intervalMs, nextMs);
+                if (_running && nextMs < prevMs)
+                {
+                    _shortenedWake = true;
+                    _signal.Set();
+                }
+            }
+        }
+
+        public bool IsRunning => _running;
+
+        public event Action? Tick;
+
+        public void Start()
+        {
+            lock (_gate)
+            {
+                _running = true;
+                if (_thread is null)
+                {
+                    _thread = new Thread(RunLoop)
+                    {
+                        IsBackground = true,
+                        Name = "Handfast.PollTimer",
+                    };
+                    _thread.Start();
+                }
+                _signal.Set();
+            }
+        }
+
+        public void Stop()
+        {
+            _running = false;
+            _signal.Set();
+        }
+
+        private void RunLoop()
+        {
+            while (true)
+            {
+                if (!_running)
+                {
+                    _signal.WaitOne();
+                    continue;
+                }
+
+                int waitMs = Volatile.Read(ref _intervalMs);
+                bool signaled = _signal.WaitOne(waitMs);
+                if (!_running)
+                {
+                    continue;
+                }
+                if (signaled && _shortenedWake)
+                {
+                    _shortenedWake = false;
+                    continue;
+                }
+
+                try
+                {
+                    Tick?.Invoke();
+                }
+                catch
+                {
+                    // Never terminate the background poll loop on transient observer errors.
+                }
+            }
+        }
+
+        private static int ClampIntervalMs(TimeSpan interval)
+        {
+            double ms = interval.TotalMilliseconds;
+            if (!double.IsFinite(ms) || ms < 50.0)
+            {
+                return 50;
+            }
+            return ms > 300_000.0 ? 300_000 : (int)Math.Round(ms);
+        }
+    }
 }
 
 /// <summary>
@@ -106,6 +219,9 @@ public sealed class ImmediateUiDispatcher : IUiDispatcher
         _timers.Add(timer);
         return timer;
     }
+
+    public IUiTimer CreateBackgroundTimer(TimeSpan interval) =>
+        CreateRepeatingTimer(interval);
 }
 
 /// <summary>

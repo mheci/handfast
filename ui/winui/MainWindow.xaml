@@ -13,6 +13,7 @@
         DragLeave="OnRootDragLeave"
         Drop="OnRootDrop">
         <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="F5" Invoked="OnRefreshAccelerator" />
             <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnRefreshAccelerator" />
             <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
             <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
@@ -164,6 +165,7 @@
                             <Button
                                 x:Name="ThemeCycleButton"
                                 Content="Theme: System"
+                                AutomationProperties.Name="Cycle color theme (Dark, Light, System)"
                                 HorizontalAlignment="Stretch"
                                 FontSize="11.5"
                                 Padding="8,4"
@@ -178,6 +180,7 @@
                                     x:Name="HideToTrayButton"
                                     Grid.Column="0"
                                     Content="Hide"
+                                    AutomationProperties.Name="Hide window to Windows system tray"
                                     HorizontalAlignment="Stretch"
                                     FontSize="11.5"
                                     Padding="8,4"
@@ -187,6 +190,7 @@
                                     x:Name="QuitAppButton"
                                     Grid.Column="1"
                                     Content="Quit"
+                                    AutomationProperties.Name="Exit Handfast desktop client completely"
                                     HorizontalAlignment="Stretch"
                                     FontSize="11.5"
                                     Padding="8,4"
@@ -268,6 +272,7 @@
                                     MinWidth="165"
                                     MaxWidth="240"
                                     PlaceholderText="No paired devices"
+                                    AutomationProperties.Name="Active target paired device"
                                     ToolTipService.ToolTip="Active target paired device across workspaces"
                                     SelectionChanged="OnTargetDeviceSelectionChanged" />
 
@@ -287,14 +292,16 @@
                                 <Button
                                     x:Name="RefreshButton"
                                     Content="Sync Status"
+                                    AutomationProperties.Name="Sync daemon status and telemetry (F5 or Ctrl+R)"
                                     Padding="10,5"
                                     FontSize="12.5"
-                                    ToolTipService.ToolTip="Poll latest daemon status, device telemetry, and logs (Ctrl+R)"
+                                    ToolTipService.ToolTip="Poll latest daemon status, device telemetry, and logs (F5 or Ctrl+R)"
                                     Click="OnRefreshClicked" />
 
                                 <Button
                                     x:Name="DaemonRestartButton"
                                     Content="Restart Daemon"
+                                    AutomationProperties.Name="Restart background daemon"
                                     Padding="10,5"
                                     FontSize="12.5"
                                     ToolTipService.ToolTip="Restart the background Handfast daemon process"
@@ -304,6 +311,8 @@
                                 <Button
                                     x:Name="DaemonToggleButton"
                                     Content="Start Daemon"
+                                    AutomationProperties.Name="Start or stop background daemon"
+                                    ToolTipService.ToolTip="Start or stop the background Handfast daemon process"
                                     Padding="10,5"
                                     FontSize="12.5"
                                     Click="OnDaemonToggleClicked" />
@@ -311,6 +320,7 @@
                                 <ToggleButton
                                     x:Name="AdvancedModeButton"
                                     Content="Advanced"
+                                    AutomationProperties.Name="Toggle advanced and verbose technical diagnostics"
                                     Padding="10,5"
                                     FontSize="12.5"
                                     ToolTipService.ToolTip="Toggle advanced &amp; verbose technical diagnostics across all views"
@@ -342,10 +352,12 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Scrollable Active Workspace Frame -->
+                <!-- Scrollable Active Workspace Frame (Zero Page Cache / BackStack Retention) -->
                 <Frame
                     x:Name="WorkspaceFrame"
-                    Grid.Row="2" />
+                    Grid.Row="2"
+                    IsNavigationStackEnabled="False"
+                    CacheSize="0" />
             </Grid>
         </NavigationView>
 
