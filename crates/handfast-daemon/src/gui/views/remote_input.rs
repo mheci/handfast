@@ -1,25 +1,26 @@
-//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock.
-//!
-//! Drives the remote peer's cursor and scroll wheel via [`widgets::virtual_touchpad`],
-//! dispatches direct UTF-8 keystrokes, modifier combinations, and KDE Connect
-//! `1..=32` special keys, toggles virtual laser presentation pointer mode, and
-//! locks or unlocks the remote device screen.
+//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock Ã¢â‚¬â€
+//! sub-pixel-accumulating virtual touchpad & normalized `[-1000..1000]` laser
+//! presenter canvas, pointer sensitivity slider, mouse buttons/hold/scroll,
+//! slide remote, remote keyboard with sticky `Ctrl`/`Alt`/`Shift`/`Super`
+//! modifiers & `SpecialKeysMap` (`1..=32`), BigScreen TV D-pad, and peer lock.
 
-use std::path::Path;
-
-use eframe::egui::{self, vec2, Slider, Ui};
 use handfast_proto::DeviceId;
-use handfast_runtime::{PluginAction, RemoteClickButton};
+use handfast_runtime::{DeviceTelemetry, PluginAction, RemoteClickButton};
+use rune::{col, el, row, text, El, TextEdit, Tx};
+use rune_kit::{
+    glyphs, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Slider, TextInput,
+};
 
-use crate::gui::prefs::{GuiPrefs, MAX_TOUCHPAD_SENSITIVITY, MIN_TOUCHPAD_SENSITIVITY};
-use crate::gui::theme::{self, Palette, Tone, SPACE_SM, SPACE_XS};
-use crate::gui::widgets::{self, ToastManager, TouchpadState};
-use crate::gui::worker::{DaemonState, WorkerCommand};
+use crate::gui::prefs::{MAX_TOUCHPAD_SENSITIVITY, MIN_TOUCHPAD_SENSITIVITY};
+use crate::gui::theme::{self, Tone, SPACE_MD, SPACE_SM, SPACE_XS};
+use crate::gui::widgets::{self, TouchpadEvent, TouchpadState};
+use crate::gui::worker::WorkerCommand;
+use crate::gui::HandfastApp;
 
-use super::{device_telemetry, resolve_active_device, running_snapshot};
+use super::{device_telemetry, resolve_active_device, running_snapshot, NavView, ViewJump};
 
-/// KDE Connect `SpecialKeysMap` (`1..=32`) button definitions.
-const SPECIAL_KEYS_PRIMARY: &[(&str, i32)] = &[
+/// KDE Connect `SpecialKeysMap` (`1..=32`) primary navigation/editing button definitions.
+pub const SPECIAL_KEYS_PRIMARY: &[(&str, i32)] = &[
     ("Esc", 14),
     ("Tab", 2),
     ("Backspace", 1),
@@ -35,7 +36,8 @@ const SPECIAL_KEYS_PRIMARY: &[(&str, i32)] = &[
     ("Right", 6),
 ];
 
-const SPECIAL_KEYS_FN: &[(&str, i32)] = &[
+/// KDE Connect `SpecialKeysMap` (`21..=32`) function key definitions.
+pub const SPECIAL_KEYS_FN: &[(&str, i32)] = &[
     ("F1", 21),
     ("F2", 22),
     ("F3", 23),
@@ -50,7 +52,7 @@ const SPECIAL_KEYS_FN: &[(&str, i32)] = &[
     ("F12", 32),
 ];
 
-/// Persistent UI state for the Remote Input & Presentation view.
+/// Persistent UI state for the Remote Input & Presentation workspace.
 #[derive(Debug, Default)]
 pub struct RemoteInputViewState {
     /// Sub-pixel accumulator state for the interactive touchpad canvas.
@@ -58,10 +60,8 @@ pub struct RemoteInputViewState {
     /// When `true`, dragging on the touchpad sends `PresenterPointer` laser deltas
     /// instead of `RemoteMove` cursor deltas.
     pub presenter_mode: bool,
-    /// Last normalized `(0..=1000, 0..=1000)` pad position used to compute presenter deltas.
-    pub last_presenter_pos: Option<(i32, i32)>,
     /// Direct text input buffer for `RemoteKeyPress`.
-    pub text_input: String,
+    pub text_input_edit: TextEdit,
     /// Sticky `Ctrl` modifier toggle.
     pub ctrl: bool,
     /// Sticky `Alt` modifier toggle.
@@ -72,409 +72,737 @@ pub struct RemoteInputViewState {
     pub super_key: bool,
 }
 
-/// Render View 6.
-#[allow(clippy::too_many_arguments)]
-pub fn show(
-    ui: &mut Ui,
-    daemon_state: &DaemonState,
-    selected_device: Option<&DeviceId>,
-    view_state: &mut RemoteInputViewState,
-    prefs: &mut GuiPrefs,
-    data_dir: &Path,
-    cmds: &mut Vec<WorkerCommand>,
-    toasts: &mut ToastManager,
-) {
-    let palette = Palette::for_ui(ui);
+impl RemoteInputViewState {
+    /// Reset all sticky modifier toggles.
+    pub fn reset_modifiers(&mut self) {
+        self.ctrl = false;
+        self.alt = false;
+        self.shift = false;
+        self.super_key = false;
+    }
 
-    let Some(snapshot) = running_snapshot(daemon_state) else {
-        if widgets::empty_state_card(
-            ui,
+    /// Return `true` when at least one sticky modifier toggle is engaged.
+    #[must_use]
+    pub const fn any_modifier_active(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.super_key
+    }
+
+    /// Map a [`TouchpadEvent`] into the corresponding [`PluginAction`].
+    #[must_use]
+    pub const fn map_touchpad_event(event: TouchpadEvent) -> PluginAction {
+        match event {
+            TouchpadEvent::Move { dx, dy } => PluginAction::RemoteMove { dx, dy },
+            TouchpadEvent::Presenter { dx_milli, dy_milli } => {
+                PluginAction::PresenterPointer { dx_milli, dy_milli }
+            }
+            TouchpadEvent::PrimaryClick => PluginAction::RemoteClick {
+                button: RemoteClickButton::Single,
+            },
+            TouchpadEvent::DoubleClick => PluginAction::RemoteClick {
+                button: RemoteClickButton::Double,
+            },
+            TouchpadEvent::SecondaryClick => PluginAction::RemoteClick {
+                button: RemoteClickButton::Right,
+            },
+            TouchpadEvent::MiddleClick => PluginAction::RemoteClick {
+                button: RemoteClickButton::Middle,
+            },
+        }
+    }
+}
+
+/// Render View 6.
+#[must_use]
+pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
+    let Some(snapshot) = running_snapshot(&app.state) else {
+        let start_btn = Button::new("Start Daemon")
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut HandfastApp, _tx: &mut Tx| s.send(WorkerCommand::Start))
+            .build(k)
+            .key("remote-empty-start-daemon");
+        return widgets::empty_state_card(
+            k,
             "Daemon Not Running",
             "Start the daemon to drive remote touchpad, keyboard, laser presenter, and lock controls.",
-            Some("Start Daemon"),
-        ) {
-            cmds.push(WorkerCommand::Start);
-        }
-        return;
+            Some(start_btn),
+        );
     };
 
-    let Some(device) = resolve_active_device(snapshot, selected_device).filter(|d| d.connected)
+    let Some(device) =
+        resolve_active_device(snapshot, app.selected_device.as_ref()).filter(|d| d.connected)
     else {
-        widgets::empty_state_card(
-            ui,
+        let open_devices = Button::new("Open Devices & Pairing")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
+                s.apply_jump(ViewJump::GoTo(NavView::Devices), tx);
+            })
+            .build(k)
+            .key("remote-empty-open-devices");
+        return widgets::empty_state_card(
+            k,
             "No Connected Peer Selected",
             "Connect a paired peer to send live mouse, keyboard, presentation, and lock commands.",
-            None,
+            Some(open_devices),
         );
-        return;
     };
 
-    let tel = device_telemetry(snapshot, &device.device_id);
+    let default_tel = DeviceTelemetry::default();
+    let tel = device_telemetry(snapshot, &device.device_id).unwrap_or(&default_tel);
 
-    // 1. Virtual Touchpad & Laser Presenter Studio Card
-    widgets::show_card(ui, |ui| {
-        widgets::card_header(
-            ui,
-            if view_state.presenter_mode {
-                "Laser Presentation Pointer Pad"
-            } else {
-                "Interactive Virtual Touchpad"
-            },
-            Some(if view_state.presenter_mode {
-                "Drag across the pad to steer the remote presentation laser pointer"
-            } else {
-                "Sub-pixel precision trackpad emitting RemoteMove, RemoteClick, and RemoteScroll"
-            }),
-            |ui| {
-                if view_state.presenter_mode && ui.button("Stop Laser Overlay").clicked() {
-                    cmds.push(WorkerCommand::PluginAction {
-                        device_id: device.device_id.clone(),
+    let mode_bar = render_mode_and_readiness_bar(app, k, &device.device_id, tel);
+    let touchpad_card =
+        render_touchpad_and_slides_card(app, k, &device.device_id, &device.device_name);
+    let keyboard_card = render_remote_keyboard_card(app, k, &device.device_id);
+
+    let bottom_grid = el()
+        .w_full()
+        .auto_fit_columns(300.0)
+        .gap(SPACE_MD)
+        .child(render_bigscreen_dpad_card(k, &device.device_id))
+        .child(render_screen_lock_card(
+            k,
+            &device.device_id,
+            tel.peer_locked,
+        ));
+
+    col()
+        .w_full()
+        .gap(SPACE_MD)
+        .child(mode_bar)
+        .child(touchpad_card)
+        .child(keyboard_card)
+        .child(bottom_grid)
+}
+
+fn render_mode_and_readiness_bar(
+    app: &HandfastApp,
+    k: &Kit,
+    device_id: &DeviceId,
+    tel: &DeviceTelemetry,
+) -> El {
+    let mode_idx = usize::from(app.remote_input_view.presenter_mode);
+    let mode_seg = SegmentedControl::new(&["Mouse Trackpad", "Laser Presenter"], Some(mode_idx))
+        .key("remote-mode-seg")
+        .label("Touchpad or laser presenter mode")
+        .fit()
+        .on_pick(|s: &mut HandfastApp, idx: usize, _tx: &mut Tx| {
+            s.remote_input_view.presenter_mode = idx == 1;
+            s.remote_input_view.touchpad.reset();
+        })
+        .build(k);
+
+    let mut left = row().gap(SPACE_SM).center_y().flex_wrap().child(mode_seg);
+    if app.remote_input_view.presenter_mode {
+        let dev_stop = device_id.clone();
+        left = left.child(
+            Button::new("Stop Laser Overlay")
+                .variant(ButtonVariant::Warning)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                    s.send(WorkerCommand::PluginAction {
+                        device_id: dev_stop.clone(),
                         action: PluginAction::PresenterStop,
                         quiet: false,
                     });
-                }
-                if ui
-                    .selectable_label(view_state.presenter_mode, "Laser Presenter")
-                    .clicked()
-                {
-                    view_state.presenter_mode = true;
-                    view_state.last_presenter_pos = None;
-                }
-                if ui
-                    .selectable_label(!view_state.presenter_mode, "Mouse Trackpad")
-                    .clicked()
-                {
-                    if view_state.presenter_mode {
-                        cmds.push(WorkerCommand::PluginAction {
-                            device_id: device.device_id.clone(),
-                            action: PluginAction::PresenterStop,
-                            quiet: true,
-                        });
-                    }
-                    view_state.presenter_mode = false;
-                    view_state.last_presenter_pos = None;
-                }
-            },
+                })
+                .build(k)
+                .key("remote-stop-laser"),
         );
+    }
 
-        ui.add_space(SPACE_XS);
-        ui.horizontal(|ui| {
-            ui.label(theme::secondary_text(&palette, "Pointer Sensitivity:"));
-            let slider_resp = ui.add(
-                Slider::new(
-                    &mut prefs.touchpad_sensitivity,
-                    MIN_TOUCHPAD_SENSITIVITY..=MAX_TOUCHPAD_SENSITIVITY,
-                )
-                .step_by(0.05)
-                .suffix("x"),
-            );
-            if slider_resp.drag_stopped() || (slider_resp.changed() && !slider_resp.dragged()) {
-                if let Err(err) = prefs.save(data_dir) {
-                    toasts.error(format!("Cannot save touchpad sensitivity: {err}"));
-                }
-            }
-        });
-
-        ui.add_space(SPACE_SM);
-        let pad_width = ui.available_width().max(240.0);
-        let pad_out = widgets::virtual_touchpad(
-            ui,
-            &mut view_state.touchpad,
-            vec2(pad_width, 240.0),
-            prefs.touchpad_sensitivity,
-        );
-
-        if view_state.presenter_mode {
-            if pad_out.active {
-                if let Some((mx, my)) = pad_out.normalized_milli_pos {
-                    if let Some((px, py)) = view_state.last_presenter_pos {
-                        let dx_milli = (mx - px).clamp(-1000, 1000);
-                        let dy_milli = (my - py).clamp(-1000, 1000);
-                        if dx_milli != 0 || dy_milli != 0 {
-                            cmds.push(WorkerCommand::PluginAction {
-                                device_id: device.device_id.clone(),
-                                action: PluginAction::PresenterPointer { dx_milli, dy_milli },
-                                quiet: true,
-                            });
-                        }
-                    }
-                    view_state.last_presenter_pos = Some((mx, my));
-                }
+    let mut badges = row()
+        .gap(SPACE_XS)
+        .center_y()
+        .flex_wrap()
+        .child(widgets::status_pill(
+            k,
+            if tel.remote_keyboard_ready {
+                "Keyboard Ready"
             } else {
-                view_state.last_presenter_pos = None;
-            }
-        } else {
-            if let Some((dx, dy)) = pad_out.pointer_delta {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteMove { dx, dy },
-                    quiet: true,
-                });
-            }
-            if pad_out.double_click {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteClick {
-                        button: RemoteClickButton::Double,
-                    },
-                    quiet: true,
-                });
-            } else if pad_out.primary_click {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteClick {
-                        button: RemoteClickButton::Single,
-                    },
-                    quiet: true,
-                });
-            }
-            if pad_out.secondary_click {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteClick {
-                        button: RemoteClickButton::Right,
-                    },
-                    quiet: true,
-                });
-            }
-            if pad_out.middle_click {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteClick {
-                        button: RemoteClickButton::Middle,
-                    },
-                    quiet: true,
-                });
-            }
-            if let Some((dx, dy)) = pad_out.scroll_delta {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteScroll { dx, dy },
-                    quiet: true,
-                });
-            }
-        }
-
-        ui.add_space(SPACE_SM);
-
-        // Explicit mouse click / hold / scroll / slide-navigation buttons
-        ui.horizontal_wrapped(|ui| {
-            for (label, button) in [
-                ("Left Click", RemoteClickButton::Single),
-                ("Double Click", RemoteClickButton::Double),
-                ("Middle Click", RemoteClickButton::Middle),
-                ("Right Click", RemoteClickButton::Right),
-                ("Drag Hold", RemoteClickButton::Press),
-                ("Release Hold", RemoteClickButton::Release),
-            ] {
-                if ui.button(label).clicked() {
-                    cmds.push(WorkerCommand::PluginAction {
-                        device_id: device.device_id.clone(),
-                        action: PluginAction::RemoteClick { button },
-                        quiet: true,
-                    });
-                }
-            }
-            if ui.button("Scroll Up").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteScroll { dx: 0, dy: 3 },
-                    quiet: true,
-                });
-            }
-            if ui.button("Scroll Down").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteScroll { dx: 0, dy: -3 },
-                    quiet: true,
-                });
-            }
-            if ui.button("Prev Slide").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteKeyPress {
-                        key: String::new(),
-                        special_key: Some(8), // PageUp / Prior
-                        shift: false,
-                        ctrl: false,
-                        alt: false,
-                        super_key: false,
-                    },
-                    quiet: true,
-                });
-            }
-            if widgets::primary_button(ui, "Next Slide").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteKeyPress {
-                        key: String::new(),
-                        special_key: Some(9), // PageDown / Next
-                        shift: false,
-                        ctrl: false,
-                        alt: false,
-                        super_key: false,
-                    },
-                    quiet: true,
-                });
-            }
-        });
-    });
-
-    // 2. Remote Keyboard & Special Key Deck
-    widgets::show_card(ui, |ui| {
-        widgets::card_header(
-            ui,
-            "Remote Keyboard & Shortcut Deck",
-            Some(
-                "Send typed text, modifier chords, and special keys (kdeconnect.mousepad.request)",
-            ),
-            |ui| {
-                let kb_ready = tel.is_some_and(|t| t.remote_keyboard_ready);
-                widgets::status_pill(
-                    ui,
-                    if kb_ready {
-                        "Keyboard Echo Ready"
-                    } else {
-                        "Ready to Type"
-                    },
-                    if kb_ready { Tone::Success } else { Tone::Info },
-                );
+                "Keyboard Standby"
             },
-        );
-        ui.add_space(SPACE_SM);
+            if tel.remote_keyboard_ready {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+        ));
+    if tel.input_share_granted {
+        badges = badges.child(widgets::status_pill(k, "Input Share Active", Tone::Accent));
+    }
 
-        // Sticky Modifier Toggles
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::secondary_text(&palette, "Modifiers:"));
-            ui.toggle_value(&mut view_state.ctrl, "Ctrl");
-            ui.toggle_value(&mut view_state.alt, "Alt");
-            ui.toggle_value(&mut view_state.shift, "Shift");
-            ui.toggle_value(&mut view_state.super_key, "Super / Win");
-            if (view_state.ctrl || view_state.alt || view_state.shift || view_state.super_key)
-                && ui.small_button("Reset Modifiers").clicked()
-            {
-                view_state.ctrl = false;
-                view_state.alt = false;
-                view_state.shift = false;
-                view_state.super_key = false;
-            }
-        });
+    row()
+        .w_full()
+        .gap(SPACE_SM)
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .child(left)
+        .child(badges)
+}
 
-        ui.add_space(SPACE_XS);
-        let mut send_text = false;
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut view_state.text_input)
-                    .hint_text("Type text or key chord character (press Enter to send)...")
-                    .desired_width((ui.available_width() - 104.0).max(140.0)),
-            );
-            if resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !view_state.text_input.is_empty()
-            {
-                send_text = true;
+fn render_touchpad_and_slides_card(
+    app: &HandfastApp,
+    k: &Kit,
+    device_id: &DeviceId,
+    device_name: &str,
+) -> El {
+    let sens = app
+        .prefs
+        .touchpad_sensitivity
+        .clamp(MIN_TOUCHPAD_SENSITIVITY, MAX_TOUCHPAD_SENSITIVITY);
+    let sens_slider = Slider::new("remote-sensitivity-slider", sens)
+        .range(MIN_TOUCHPAD_SENSITIVITY..=MAX_TOUCHPAD_SENSITIVITY)
+        .step(0.1)
+        .label("Touchpad pointer sensitivity")
+        .hide_label()
+        .value_text(format!("{sens:.1}x"))
+        .width(160.0)
+        .on_change(|s: &mut HandfastApp, val: f32, done: bool| {
+            s.prefs.touchpad_sensitivity = ((val * 10.0).round() / 10.0)
+                .clamp(MIN_TOUCHPAD_SENSITIVITY, MAX_TOUCHPAD_SENSITIVITY);
+            if done {
+                s.save_prefs();
             }
-            if ui
-                .add_enabled(
-                    !view_state.text_input.is_empty(),
-                    egui::Button::new("Send Text"),
-                )
-                .clicked()
-            {
-                send_text = true;
-            }
-        });
-        if send_text {
-            let payload = std::mem::take(&mut view_state.text_input);
-            cmds.push(WorkerCommand::PluginAction {
-                device_id: device.device_id.clone(),
-                action: PluginAction::RemoteKeyPress {
-                    key: payload,
-                    special_key: None,
-                    shift: view_state.shift,
-                    ctrl: view_state.ctrl,
-                    alt: view_state.alt,
-                    super_key: view_state.super_key,
-                },
+        })
+        .build(k);
+
+    let trailing = row()
+        .gap(SPACE_XS)
+        .center_y()
+        .child(
+            text(format!("Sensitivity {sens:.1}x"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(sens_slider);
+
+    let dev_pad = device_id.clone();
+    let pad = widgets::virtual_touchpad(
+        k,
+        "remote-touchpad",
+        app.remote_input_view.presenter_mode,
+        app.remote_input_view.touchpad.is_dragging(),
+        sens,
+        |s: &mut HandfastApp| &mut s.remote_input_view.touchpad,
+        move |s: &mut HandfastApp, ev: TouchpadEvent, _tx: &mut Tx| {
+            let action = RemoteInputViewState::map_touchpad_event(ev);
+            s.send(WorkerCommand::PluginAction {
+                device_id: dev_pad.clone(),
+                action,
                 quiet: true,
             });
-        }
+        },
+    );
 
-        ui.add_space(SPACE_SM);
-        ui.label(theme::muted_text(&palette, "Navigation & Editing Keys"));
-        ui.horizontal_wrapped(|ui| {
-            for &(label, code) in SPECIAL_KEYS_PRIMARY {
-                if ui.button(label).clicked() {
-                    cmds.push(WorkerCommand::PluginAction {
-                        device_id: device.device_id.clone(),
+    let mk_click = |label: &'static str, btn: RemoteClickButton, key_id: &'static str| {
+        let dev = device_id.clone();
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                s.send(WorkerCommand::PluginAction {
+                    device_id: dev.clone(),
+                    action: PluginAction::RemoteClick { button: btn },
+                    quiet: true,
+                });
+            })
+            .build(k)
+            .key(key_id)
+    };
+
+    let mk_scroll = |label: &'static str, dy: i32, key_id: &'static str| {
+        let dev = device_id.clone();
+        Button::new(label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                s.send(WorkerCommand::PluginAction {
+                    device_id: dev.clone(),
+                    action: PluginAction::RemoteScroll { dx: 0, dy },
+                    quiet: true,
+                });
+            })
+            .build(k)
+            .key(key_id)
+    };
+
+    let mk_slide =
+        |label: &'static str, special: i32, variant: ButtonVariant, key_id: &'static str| {
+            let dev = device_id.clone();
+            Button::new(label)
+                .variant(variant)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                    s.send(WorkerCommand::PluginAction {
+                        device_id: dev.clone(),
                         action: PluginAction::RemoteKeyPress {
                             key: String::new(),
-                            special_key: Some(code),
-                            shift: view_state.shift,
-                            ctrl: view_state.ctrl,
-                            alt: view_state.alt,
-                            super_key: view_state.super_key,
+                            special_key: Some(special),
+                            shift: false,
+                            ctrl: false,
+                            alt: false,
+                            super_key: false,
                         },
                         quiet: true,
                     });
-                }
-            }
-        });
+                })
+                .build(k)
+                .key(key_id)
+        };
 
-        ui.add_space(SPACE_XS);
-        ui.label(theme::muted_text(&palette, "Function Keys (F1 – F12)"));
-        ui.horizontal_wrapped(|ui| {
-            for &(label, code) in SPECIAL_KEYS_FN {
-                if ui.small_button(label).clicked() {
-                    cmds.push(WorkerCommand::PluginAction {
-                        device_id: device.device_id.clone(),
-                        action: PluginAction::RemoteKeyPress {
-                            key: String::new(),
-                            special_key: Some(code),
-                            shift: view_state.shift,
-                            ctrl: view_state.ctrl,
-                            alt: view_state.alt,
-                            super_key: view_state.super_key,
-                        },
-                        quiet: true,
-                    });
-                }
-            }
-        });
+    let controls_row = row()
+        .w_full()
+        .gap(SPACE_XS)
+        .center_y()
+        .flex_wrap()
+        .child(mk_click(
+            "Double Click",
+            RemoteClickButton::Double,
+            "pad-dbl-click",
+        ))
+        .child(mk_click(
+            "Middle Click",
+            RemoteClickButton::Middle,
+            "pad-mid-click",
+        ))
+        .child(mk_click(
+            "Hold Drag",
+            RemoteClickButton::Press,
+            "pad-hold-press",
+        ))
+        .child(mk_click(
+            "Release Drag",
+            RemoteClickButton::Release,
+            "pad-hold-release",
+        ))
+        .child(mk_scroll("Scroll Up", -3, "pad-scroll-up"))
+        .child(mk_scroll("Scroll Down", 3, "pad-scroll-down"))
+        .child(mk_slide(
+            "Prev Slide",
+            8,
+            ButtonVariant::Submit,
+            "slide-prev",
+        ))
+        .child(mk_slide(
+            "Next Slide",
+            9,
+            ButtonVariant::Submit,
+            "slide-next",
+        ))
+        .child(mk_slide(
+            "Fullscreen (F5)",
+            25,
+            ButtonVariant::Outline,
+            "slide-f5",
+        ))
+        .child(mk_slide(
+            "Exit Slides (Esc)",
+            14,
+            ButtonVariant::Ghost,
+            "slide-esc",
+        ));
+
+    widgets::section_card(
+        k,
+        if app.remote_input_view.presenter_mode {
+            "Laser Presentation Pad & Slide Remote"
+        } else {
+            "Interactive Virtual Touchpad & Slide Remote"
+        },
+        Some(&format!("Active peer: {device_name}")),
+        Some(trailing),
+        col().w_full().gap(SPACE_SM).child(pad).child(controls_row),
+    )
+}
+
+fn dispatch_remote_text(app: &mut HandfastApp, device_id: DeviceId) {
+    let typed = app.remote_input_view.text_input_edit.text.clone();
+    if typed.is_empty() {
+        return;
+    }
+    let shift = app.remote_input_view.shift;
+    let ctrl = app.remote_input_view.ctrl;
+    let alt = app.remote_input_view.alt;
+    let super_key = app.remote_input_view.super_key;
+
+    app.send(WorkerCommand::PluginAction {
+        device_id,
+        action: PluginAction::RemoteKeyPress {
+            key: typed,
+            special_key: None,
+            shift,
+            ctrl,
+            alt,
+            super_key,
+        },
+        quiet: true,
     });
+    app.remote_input_view.text_input_edit = TextEdit::default();
+    app.remote_input_view.reset_modifiers();
+}
 
-    // 3. Remote Peer Screen Lock Card
-    widgets::show_card(ui, |ui| {
-        let lock_state = tel.and_then(|t| t.peer_locked);
-        widgets::card_header(
-            ui,
-            "Remote Device Screen Lock",
-            Some("Lock or unlock the peer desktop/session via kdeconnect.lock.request"),
-            |ui| {
-                let (label, tone) = match lock_state {
-                    Some(true) => ("Peer Locked", Tone::Warning),
-                    Some(false) => ("Peer Unlocked", Tone::Success),
-                    None => ("Lock State Unknown", Tone::Neutral),
-                };
-                widgets::status_pill(ui, label, tone);
-            },
+fn dispatch_special_key(app: &mut HandfastApp, device_id: DeviceId, code: i32) {
+    let shift = app.remote_input_view.shift;
+    let ctrl = app.remote_input_view.ctrl;
+    let alt = app.remote_input_view.alt;
+    let super_key = app.remote_input_view.super_key;
+
+    app.send(WorkerCommand::PluginAction {
+        device_id,
+        action: PluginAction::RemoteKeyPress {
+            key: String::new(),
+            special_key: Some(code),
+            shift,
+            ctrl,
+            alt,
+            super_key,
+        },
+        quiet: true,
+    });
+    app.remote_input_view.reset_modifiers();
+}
+
+fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId) -> El {
+    let r = &app.remote_input_view;
+
+    let ctrl_btn = Button::new("Ctrl")
+        .variant(if r.ctrl {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Regular)
+        .pressed(r.ctrl)
+        .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
+            s.remote_input_view.ctrl = !s.remote_input_view.ctrl;
+        })
+        .build(k)
+        .key("rk-mod-ctrl");
+
+    let alt_btn = Button::new("Alt")
+        .variant(if r.alt {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Regular)
+        .pressed(r.alt)
+        .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
+            s.remote_input_view.alt = !s.remote_input_view.alt;
+        })
+        .build(k)
+        .key("rk-mod-alt");
+
+    let shift_btn = Button::new("Shift")
+        .variant(if r.shift {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Regular)
+        .pressed(r.shift)
+        .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
+            s.remote_input_view.shift = !s.remote_input_view.shift;
+        })
+        .build(k)
+        .key("rk-mod-shift");
+
+    let super_btn = Button::new("Super")
+        .variant(if r.super_key {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Regular)
+        .pressed(r.super_key)
+        .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
+            s.remote_input_view.super_key = !s.remote_input_view.super_key;
+        })
+        .build(k)
+        .key("rk-mod-super");
+
+    let reset_mods_btn = Button::new("Clear Modifiers")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .disabled(!r.any_modifier_active())
+        .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
+            s.remote_input_view.reset_modifiers();
+        })
+        .build(k)
+        .key("rk-mod-reset");
+
+    let mod_bar = row()
+        .w_full()
+        .gap(SPACE_XS)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text("Sticky Modifiers:")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(ctrl_btn)
+        .child(alt_btn)
+        .child(shift_btn)
+        .child(super_btn)
+        .child(reset_mods_btn);
+
+    let dev_submit = device_id.clone();
+    let text_input = TextInput::new(&r.text_input_edit)
+        .label("Text string to type on remote peer")
+        .placeholder("Type text or shortcut letter and press Enter to dispatchÃ¢â‚¬Â¦")
+        .width(None)
+        .leading_icon(&glyphs::KEYBOARD)
+        .on_edit(|s: &mut HandfastApp| &mut s.remote_input_view.text_input_edit)
+        .on_submit(move |s: &mut HandfastApp, _tx: &mut Tx| {
+            dispatch_remote_text(s, dev_submit.clone());
+        })
+        .build(k);
+
+    let dev_send_btn = device_id.clone();
+    let send_btn = Button::new("Send Keys")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Regular)
+        .icon(&theme::ICON_SEND)
+        .disabled(r.text_input_edit.text.is_empty())
+        .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+            dispatch_remote_text(s, dev_send_btn.clone());
+        })
+        .build(k)
+        .key("rk-send-keys");
+
+    let mut primary_keys = row().w_full().gap(SPACE_XS).center_y().flex_wrap();
+    for &(label, code) in SPECIAL_KEYS_PRIMARY {
+        let dev_k = device_id.clone();
+        primary_keys = primary_keys.child(
+            Button::new(label)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                    dispatch_special_key(s, dev_k.clone(), code);
+                })
+                .build(k)
+                .key(format!("rk-special-{code}")),
         );
-        ui.add_space(SPACE_SM);
-        ui.horizontal(|ui| {
-            if widgets::primary_button(ui, "Lock Remote Device").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteLock { lock: true },
-                    quiet: false,
+    }
+
+    let mut fn_keys = row().w_full().gap(SPACE_XS).center_y().flex_wrap();
+    for &(label, code) in SPECIAL_KEYS_FN {
+        let dev_fn = device_id.clone();
+        fn_keys = fn_keys.child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                    dispatch_special_key(s, dev_fn.clone(), code);
+                })
+                .build(k)
+                .key(format!("rk-fn-{code}")),
+        );
+    }
+
+    let body = col()
+        .w_full()
+        .gap(SPACE_SM)
+        .child(mod_bar)
+        .child(
+            row()
+                .w_full()
+                .gap(SPACE_SM)
+                .center_y()
+                .child(col().grow(1.0).shrink().min_w(0.0).child(text_input))
+                .child(send_btn),
+        )
+        .child(primary_keys)
+        .child(fn_keys);
+
+    widgets::section_card(
+        k,
+        "Remote Keyboard & Special Keys",
+        Some("Send UTF-8 text, sticky modifier combinations, navigation keys, and F1Ã¢â‚¬â€œF12"),
+        None,
+        body,
+    )
+}
+
+fn render_bigscreen_dpad_card(k: &Kit, device_id: &DeviceId) -> El {
+    let mk_dpad = |label: &'static str, code: i32, variant: ButtonVariant, key_id: &'static str| {
+        let dev = device_id.clone();
+        Button::new(label)
+            .variant(variant)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+                s.send(WorkerCommand::PluginAction {
+                    device_id: dev.clone(),
+                    action: PluginAction::RemoteKeyPress {
+                        key: String::new(),
+                        special_key: Some(code),
+                        shift: false,
+                        ctrl: false,
+                        alt: false,
+                        super_key: false,
+                    },
+                    quiet: true,
                 });
+            })
+            .build(k)
+            .key(key_id)
+    };
+
+    let dpad_layout = col()
+        .w_full()
+        .items_center()
+        .gap(SPACE_XS)
+        .child(
+            row()
+                .center()
+                .child(mk_dpad("D-Pad Up", 5, ButtonVariant::Neutral, "dpad-up")),
+        )
+        .child(
+            row()
+                .gap(SPACE_XS)
+                .center()
+                .flex_wrap()
+                .child(mk_dpad(
+                    "D-Pad Left",
+                    4,
+                    ButtonVariant::Neutral,
+                    "dpad-left",
+                ))
+                .child(mk_dpad("Select / OK", 12, ButtonVariant::Submit, "dpad-ok"))
+                .child(mk_dpad(
+                    "D-Pad Right",
+                    6,
+                    ButtonVariant::Neutral,
+                    "dpad-right",
+                )),
+        )
+        .child(row().center().child(mk_dpad(
+            "D-Pad Down",
+            7,
+            ButtonVariant::Neutral,
+            "dpad-down",
+        )))
+        .child(
+            row()
+                .pt(SPACE_XS)
+                .gap(SPACE_SM)
+                .center()
+                .flex_wrap()
+                .child(mk_dpad("TV Back", 14, ButtonVariant::Outline, "dpad-back"))
+                .child(mk_dpad("TV Home", 10, ButtonVariant::Outline, "dpad-home")),
+        );
+
+    widgets::section_card(
+        k,
+        "BigScreen & TV D-Pad",
+        Some("Directional navigation for Plasma Bigscreen and media centers"),
+        None,
+        dpad_layout,
+    )
+}
+
+fn render_screen_lock_card(k: &Kit, device_id: &DeviceId, peer_locked: Option<bool>) -> El {
+    let (pill_label, pill_tone) = match peer_locked {
+        Some(true) => ("Peer Locked", Tone::Warning),
+        Some(false) => ("Peer Unlocked", Tone::Success),
+        None => ("State Unknown", Tone::Neutral),
+    };
+
+    let dev_lock = device_id.clone();
+    let lock_btn = Button::new("Lock Remote Screen")
+        .variant(ButtonVariant::Warning)
+        .control_size(ControlSize::Regular)
+        .icon(&glyphs::LOCK)
+        .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+            s.send(WorkerCommand::PluginAction {
+                device_id: dev_lock.clone(),
+                action: PluginAction::RemoteLock { lock: true },
+                quiet: false,
+            });
+        })
+        .build(k)
+        .key("remote-lock-btn");
+
+    let dev_unlock = device_id.clone();
+    let unlock_btn = Button::new("Request Unlock")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
+            s.send(WorkerCommand::PluginAction {
+                device_id: dev_unlock.clone(),
+                action: PluginAction::RemoteLock { lock: false },
+                quiet: false,
+            });
+        })
+        .build(k)
+        .key("remote-unlock-btn");
+
+    widgets::section_card(
+        k,
+        "Remote Screen Lock",
+        Some("Lock or request unlock on the remote desktop or phone session"),
+        Some(widgets::status_pill(k, pill_label, pill_tone)),
+        row()
+            .w_full()
+            .gap(SPACE_SM)
+            .center_y()
+            .flex_wrap()
+            .child(lock_btn)
+            .child(unlock_btn),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_events_map_to_expected_plugin_actions() {
+        assert_eq!(
+            RemoteInputViewState::map_touchpad_event(TouchpadEvent::Move { dx: 12, dy: -4 }),
+            PluginAction::RemoteMove { dx: 12, dy: -4 }
+        );
+        assert_eq!(
+            RemoteInputViewState::map_touchpad_event(TouchpadEvent::Presenter {
+                dx_milli: 120,
+                dy_milli: -80
+            }),
+            PluginAction::PresenterPointer {
+                dx_milli: 120,
+                dy_milli: -80
             }
-            if ui.button("Unlock Remote Device").clicked() {
-                cmds.push(WorkerCommand::PluginAction {
-                    device_id: device.device_id.clone(),
-                    action: PluginAction::RemoteLock { lock: false },
-                    quiet: false,
-                });
+        );
+        assert_eq!(
+            RemoteInputViewState::map_touchpad_event(TouchpadEvent::PrimaryClick),
+            PluginAction::RemoteClick {
+                button: RemoteClickButton::Single
             }
-        });
-    });
+        );
+        assert_eq!(
+            RemoteInputViewState::map_touchpad_event(TouchpadEvent::SecondaryClick),
+            PluginAction::RemoteClick {
+                button: RemoteClickButton::Right
+            }
+        );
+    }
+
+    #[test]
+    fn sticky_modifiers_reset_and_special_keys_are_within_protocol_bounds() {
+        let mut state = RemoteInputViewState {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            super_key: true,
+            ..RemoteInputViewState::default()
+        };
+        assert!(state.any_modifier_active());
+        state.reset_modifiers();
+        assert!(!state.any_modifier_active());
+
+        for &(_, code) in SPECIAL_KEYS_PRIMARY.iter().chain(SPECIAL_KEYS_FN.iter()) {
+            assert!((1..=32).contains(&code), "special key {code} out of range");
+        }
+    }
 }

@@ -2,7 +2,7 @@
 //!
 //! This module has zero external dependencies so it can be shared verbatim
 //! between `build.rs` (which embeds `handfast.ico` into `handfast.exe`) and
-//! `crate::icon` (which builds runtime `egui::IconData` and Win32 `HICON`s).
+//! `crate::icon` (which builds runtime PNG/RGBA icons and Win32 `HICON`s).
 
 /// Raw straight-alpha RGBA image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,10 +43,6 @@ pub fn render_emblem(size: u32, badge: Option<BadgeSpec>) -> RgbaImage {
     // Slight feather proportional to pixel size so 16x16 stays sharp.
     let aa_edge = (1.1_f32 * inv_size).max(0.008);
 
-    // Precompute rotation (-38 deg) for the interlocking twin-link mark.
-    let angle = -0.663_225_1_f32;
-    let (sin_a, cos_a) = angle.sin_cos();
-
     for py in 0..size {
         for px in 0..size {
             let mut acc = [0.0_f32; 4]; // premultiplied RGBA accumulation
@@ -56,7 +52,7 @@ pub fn render_emblem(size: u32, badge: Option<BadgeSpec>) -> RgbaImage {
                 for sx in 0..samples {
                     let fx = (px as f32 + (sx as f32 + 0.5) / samples as f32) * inv_size;
                     let nx = fx * 2.0 - 1.0;
-                    let sample = sample_emblem(nx, ny, cos_a, sin_a, aa_edge, badge);
+                    let sample = sample_emblem(nx, ny, aa_edge, badge);
                     acc[0] += sample[0];
                     acc[1] += sample[1];
                     acc[2] += sample[2];
@@ -188,94 +184,67 @@ fn encode_dib_frame(image: &RgbaImage) -> Vec<u8> {
 
 /// Evaluate one normalized sample `(nx, ny)` in `[-1, 1]^2`, returning
 /// premultiplied RGBA in `[0.0, 1.0]`.
-fn sample_emblem(
-    nx: f32,
-    ny: f32,
-    cos_a: f32,
-    sin_a: f32,
-    aa: f32,
-    badge: Option<BadgeSpec>,
-) -> [f32; 4] {
+fn sample_emblem(nx: f32, ny: f32, aa: f32, badge: Option<BadgeSpec>) -> [f32; 4] {
     let mut color = [0.0_f32; 4];
 
-    // 1. Rounded-square obsidian shield background.
-    let shield_d = sd_rounded_box(nx, ny, 0.88, 0.88, 0.30);
+    // 1. Warm-obsidian rounded-square tile with subtle ember center glow.
+    let shield_d = sd_rounded_box(nx, ny, 0.89, 0.89, 0.36);
     let shield_cov = smoothstep(aa, -aa, shield_d);
     if shield_cov > 0.0 {
-        // Vertical + subtle radial slate-navy gradient.
-        let t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
-        let radial = (1.0 - ((nx + 0.25).hypot(ny + 0.35) * 0.65)).clamp(0.0, 1.0);
-        let bg_r = lerp(0.065, 0.035, t) + radial * 0.045;
-        let bg_g = lerp(0.125, 0.065, t) + radial * 0.075;
-        let bg_b = lerp(0.215, 0.125, t) + radial * 0.105;
+        let radial = (1.0 - (nx.hypot(ny + 0.04) * 0.92)).clamp(0.0, 1.0);
+        let ember = radial * radial;
+        let bg_r = 0.068 + ember * 0.165;
+        let bg_g = 0.052 + ember * 0.082;
+        let bg_b = 0.046 + ember * 0.036;
         color = blend_over(color, [bg_r, bg_g, bg_b, shield_cov]);
 
-        // Crisp luminous inner teal hairline border.
-        let rim_d = (shield_d + 0.032).abs() - 0.022;
+        // Subtle brushed dark-warm bevel border.
+        let rim_d = (shield_d + 0.030).abs() - 0.020;
         let rim_cov = smoothstep(aa, -aa, rim_d) * shield_cov;
         if rim_cov > 0.0 {
-            let rim_t = ((nx + ny) * 0.35 + 0.5).clamp(0.0, 1.0);
-            let rim_r = lerp(0.18, 0.06, rim_t);
-            let rim_g = lerp(0.84, 0.64, rim_t);
-            let rim_b = lerp(0.75, 0.90, rim_t);
-            color = blend_over(color, [rim_r, rim_g, rim_b, rim_cov * 0.55]);
+            let rim_t = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+            let rim_r = lerp(0.36, 0.15, rim_t);
+            let rim_g = lerp(0.30, 0.12, rim_t);
+            let rim_b = lerp(0.26, 0.10, rim_t);
+            color = blend_over(color, [rim_r, rim_g, rim_b, rim_cov * 0.85]);
         }
     }
 
-    // 2. Interlocking twin-link mark rotated by -38 deg.
-    let rx = nx * cos_a - ny * sin_a;
-    let ry = nx * sin_a + ny * cos_a;
+    // 2. Twin rotational-symmetric bright flame ribbons curving around the core.
+    let left_ribbon_d = sd_flame_ribbon(nx, ny);
+    let right_ribbon_d = sd_flame_ribbon(-nx, -ny);
 
-    // Left link centered at (-0.18, 0.0), right link centered at (+0.18, 0.0).
-    let link_left_ring = sd_capsule_ring(rx + 0.17, ry, 0.23, 0.21, 0.088);
-    let link_right_ring = sd_capsule_ring(rx - 0.17, ry, 0.23, 0.21, 0.088);
-
-    // Subtle dark cutout halo around upper crossing so the weave reads clearly.
-    let left_over = ry < 0.0;
-    let (first_d, first_rgb, second_d, second_rgb) = if left_over {
-        (
-            link_right_ring,
-            ice_white_color(nx, ny),
-            link_left_ring,
-            teal_link_color(nx, ny),
-        )
-    } else {
-        (
-            link_left_ring,
-            teal_link_color(nx, ny),
-            link_right_ring,
-            ice_white_color(nx, ny),
-        )
-    };
-
-    let first_cov = smoothstep(aa, -aa, first_d);
-    if first_cov > 0.0 {
-        color = blend_over(color, [first_rgb[0], first_rgb[1], first_rgb[2], first_cov]);
+    let left_cov = smoothstep(aa, -aa, left_ribbon_d);
+    if left_cov > 0.0 {
+        let rgb = flame_ribbon_color(nx, ny);
+        color = blend_over(color, [rgb[0], rgb[1], rgb[2], left_cov]);
     }
 
-    // Cutout shadow behind the foreground link at the weave crossing.
-    let crossing_mask = smoothstep(aa * 2.0, -aa * 2.0, first_d);
-    let halo_cov = smoothstep(aa, -aa, second_d - 0.048) * crossing_mask;
-    if halo_cov > 0.0 {
-        color = blend_over(color, [0.035, 0.068, 0.125, halo_cov * 0.92]);
+    let right_cov = smoothstep(aa, -aa, right_ribbon_d);
+    if right_cov > 0.0 {
+        let rgb = flame_ribbon_color(-nx, -ny);
+        color = blend_over(color, [rgb[0], rgb[1], rgb[2], right_cov]);
     }
 
-    let second_cov = smoothstep(aa, -aa, second_d);
-    if second_cov > 0.0 {
-        color = blend_over(
-            color,
-            [second_rgb[0], second_rgb[1], second_rgb[2], second_cov],
-        );
+    // 3. Radiant central 4-point solar spark.
+    let spark_d = sd_four_point_spark(nx, ny, 0.23);
+    let spark_cov = smoothstep(aa, -aa, spark_d);
+    if spark_cov > 0.0 {
+        let core_t = (nx.hypot(ny) / 0.23).clamp(0.0, 1.0);
+        let r = lerp(1.00, 1.00, core_t);
+        let g = lerp(0.98, 0.62, core_t * core_t);
+        let b = lerp(0.84, 0.10, core_t);
+        color = blend_over(color, [r, g, b, spark_cov]);
     }
 
-    // 3. Optional bottom-right tray status badge with dark contrast cutout ring.
+    // 4. Optional bottom-right tray status badge with dark contrast cutout ring.
     if let Some(spec) = badge {
         let bx = nx - 0.56;
         let by = ny - 0.56;
         let bd = bx.hypot(by);
         let cutout_cov = smoothstep(aa, -aa, bd - 0.41);
         if cutout_cov > 0.0 {
-            color = blend_over(color, [0.03, 0.055, 0.10, cutout_cov]);
+            color = blend_over(color, [0.06, 0.045, 0.04, cutout_cov]);
         }
         let dot_cov = smoothstep(aa, -aa, bd - 0.31);
         if dot_cov > 0.0 {
@@ -290,22 +259,56 @@ fn sample_emblem(
     color
 }
 
-fn teal_link_color(nx: f32, ny: f32) -> [f32; 3] {
-    let t = ((nx - ny) * 0.35 + 0.5).clamp(0.0, 1.0);
-    [
-        lerp(0.18, 0.06, t),
-        lerp(0.86, 0.68, t),
-        lerp(0.76, 0.94, t),
-    ]
+/// Signed distance to one sweeping flame ribbon curving from top tip `(0, -0.68)`
+/// around the left flank to the lower-left flare `(-0.18, 0.44)`.
+fn sd_flame_ribbon(nx: f32, ny: f32) -> f32 {
+    // 5-segment piecewise cubic-like spine curving around the central spark.
+    const PTS: [(f32, f32, f32); 6] = [
+        (0.00, -0.68, 0.018),
+        (-0.07, -0.44, 0.095),
+        (-0.27, -0.18, 0.125),
+        (-0.34, 0.08, 0.128),
+        (-0.25, 0.30, 0.115),
+        (-0.14, 0.41, 0.082),
+    ];
+    let mut best = f32::MAX;
+    for i in 0..(PTS.len() - 1) {
+        let (ax, ay, ar) = PTS[i];
+        let (bx, by, br) = PTS[i + 1];
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len_sq = abx * abx + aby * aby;
+        let t = (((nx - ax) * abx + (ny - ay) * aby) / len_sq).clamp(0.0, 1.0);
+        let px = ax + abx * t;
+        let py = ay + aby * t;
+        let radius = lerp(ar, br, t);
+        let d = (nx - px).hypot(ny - py) - radius;
+        if d < best {
+            best = d;
+        }
+    }
+    best
 }
 
-fn ice_white_color(_nx: f32, ny: f32) -> [f32; 3] {
-    let t = ((ny + 0.6) * 0.75).clamp(0.0, 1.0);
-    [
-        lerp(0.98, 0.80, t),
-        lerp(0.99, 0.86, t),
-        lerp(1.00, 0.93, t),
-    ]
+/// Signed distance to a crisp 4-point concave diamond spark centered at `(0, 0)`.
+fn sd_four_point_spark(nx: f32, ny: f32, radius: f32) -> f32 {
+    let ax = nx.abs();
+    let ay = ny.abs();
+    // Concave astroid-like boundary `x^0.65 + y^0.65 <= r^0.65`, normalized to approx Euclidean distance.
+    let v = (ax.powf(0.68) + ay.powf(0.68)).powf(1.0 / 0.68);
+    (v - radius) * 0.72
+}
+
+/// Luminous sunlit-gold -> vibrant flame-orange -> molten coral-red gradient.
+fn flame_ribbon_color(nx: f32, ny: f32) -> [f32; 3] {
+    // Tip & outer crest glow bright gold; inner curve glows intense flame/coral-red.
+    let tip = ((-ny - 0.15) * 0.9).clamp(0.0, 1.0);
+    let outer = ((-nx - 0.22) * 2.2).clamp(0.0, 1.0);
+    let heat = (tip * 0.70 + outer * 0.45).clamp(0.0, 1.0);
+    let r = 1.00;
+    let g = lerp(0.24, 0.87, heat);
+    let b = lerp(0.02, 0.22, heat * heat);
+    [r, g, b]
 }
 
 /// Signed distance to a rounded axis-aligned box centered at the origin.
@@ -313,13 +316,6 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, radius: f32) -> f32 {
     let qx = px.abs() - bx + radius;
     let qy = py.abs() - by + radius;
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
-}
-
-/// Signed distance to a stroked horizontal stadium/capsule ring centered at `(0, 0)`.
-fn sd_capsule_ring(px: f32, py: f32, half_len: f32, radius: f32, stroke_half: f32) -> f32 {
-    let clamped_x = px.clamp(-half_len, half_len);
-    let dist_to_segment = (px - clamped_x).hypot(py);
-    (dist_to_segment - radius).abs() - stroke_half
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {

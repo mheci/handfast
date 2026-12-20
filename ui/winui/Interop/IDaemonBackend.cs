@@ -586,10 +586,12 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
     public Task<ServiceStatusInfo> QueryServiceAsync(CancellationToken ct = default) =>
         Task.FromResult(ServiceStatus);
 
+    public List<string> InstallServiceNotes { get; set; } = ["Autostart registered."];
+
     public Task<List<string>> InstallServiceAsync(CancellationToken ct = default)
     {
         ServiceStatus = ServiceStatus with { Installed = true };
-        return Task.FromResult<List<string>>(["Autostart registered."]);
+        return Task.FromResult(new List<string>(InstallServiceNotes));
     }
 
     public Task UninstallServiceAsync(CancellationToken ct = default)

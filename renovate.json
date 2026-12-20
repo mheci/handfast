@@ -116,11 +116,11 @@
       "platformAutomerge": true
     },
     {
-      "description": "Preserve intentional MSRV 1.95.0 toolchain check in ci.yml",
+      "description": "Preserve intentional MSRV 1.99.1 toolchain check in ci.yml",
       "matchFileNames": [
         ".github/workflows/ci.yml"
       ],
-      "matchCurrentValue": "1.95.0",
+      "matchCurrentValue": "1.99.1",
       "enabled": false
     }
   ]

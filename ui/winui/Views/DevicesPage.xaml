@@ -16,7 +16,7 @@
                 x:Name="OfflineEmptyCard"
                 Glyph="&#xE8EA;"
                 Title="Daemon Not Running"
-                Description="Start the Handfast daemon to discover nearby KDE Connect devices and manage pairings."
+                Description="Start Handfast to discover nearby devices and manage pairings."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"
                 ActionClicked="OnStartDaemonClicked" />

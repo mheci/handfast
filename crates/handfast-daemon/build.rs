@@ -64,10 +64,10 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "Handfast Contributors\0"
-            VALUE "FileDescription", "Handfast KDE Connect Client\0"
+            VALUE "CompanyName", "Handfast\0"
+            VALUE "FileDescription", "Handfast\0"
             VALUE "FileVersion", "{version}\0"
-            VALUE "InternalName", "handfast\0"
+            VALUE "InternalName", "Handfast\0"
             VALUE "OriginalFilename", "handfast.exe\0"
             VALUE "ProductName", "Handfast\0"
             VALUE "ProductVersion", "{version}\0"

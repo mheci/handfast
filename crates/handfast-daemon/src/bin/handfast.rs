@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
-#[command(name = "handfast", version, about = "Handfast KDE Connect client")]
+#[command(name = "handfast", version, about = "Handfast")]
 struct Cli {
     /// State directory. Defaults to the platform data directory.
     #[arg(long, global = true)]
@@ -237,8 +237,12 @@ struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    /// Install the per-user autostart service and start it.
-    Install,
+    /// Install the per-user autostart service (and start it unless `--no-start` is passed).
+    Install {
+        /// Register autostart without immediately starting the daemon process.
+        #[arg(long)]
+        no_start: bool,
+    },
     /// Stop and remove the per-user autostart service.
     Uninstall,
     /// Start the installed service.
@@ -655,11 +659,13 @@ fn run_service(args: ServiceArgs, data_dir: PathBuf) -> ExitCode {
     };
 
     let result = match args.command {
-        ServiceCommand::Install => service.install(&control).map(|notes| {
-            for note in notes {
-                println!("{note}");
-            }
-        }),
+        ServiceCommand::Install { no_start } => service
+            .install_with_start(&control, !no_start)
+            .map(|notes| {
+                for note in notes {
+                    println!("{note}");
+                }
+            }),
         ServiceCommand::Uninstall => service.uninstall(),
         ServiceCommand::Start => service.start(&control),
         ServiceCommand::Stop => service.stop(&control),

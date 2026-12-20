@@ -81,18 +81,6 @@ pub fn app_icon_data() -> (Vec<u8>, u32, u32) {
     (image.rgba, image.width, image.height)
 }
 
-/// Return an `eframe::egui::IconData` ready for `ViewportBuilder::with_icon`.
-#[cfg(all(feature = "gui", not(windows)))]
-#[must_use]
-pub fn egui_icon_data() -> eframe::egui::IconData {
-    let (rgba, width, height) = app_icon_data();
-    eframe::egui::IconData {
-        rgba,
-        width,
-        height,
-    }
-}
-
 /// Encode a standard multi-size Windows `.ico` container for `sizes`.
 #[must_use]
 pub fn encode_ico(sizes: &[u32]) -> Vec<u8> {
@@ -348,18 +336,6 @@ mod tests {
             assert_eq!(bi_width, expected_size as i32);
             assert_eq!(bi_height, (expected_size * 2) as i32);
         }
-    }
-
-    #[cfg(all(feature = "gui", not(windows)))]
-    #[test]
-    fn egui_icon_data_matches_default_dimensions() {
-        let icon = egui_icon_data();
-        assert_eq!(icon.width, DEFAULT_APP_ICON_SIZE);
-        assert_eq!(icon.height, DEFAULT_APP_ICON_SIZE);
-        assert_eq!(
-            icon.rgba.len(),
-            (DEFAULT_APP_ICON_SIZE * DEFAULT_APP_ICON_SIZE * 4) as usize
-        );
     }
 
     #[cfg(windows)]

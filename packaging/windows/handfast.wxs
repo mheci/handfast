@@ -16,6 +16,10 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
     <MajorUpgrade AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Handfast is already installed." />
+    <!-- Force reinstall of all versioned runtime DLLs (including Windows App SDK
+         assemblies) on upgrades so CostFinalize never disallows a file that
+         RemoveExistingProducts subsequently removes. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Branding for Windows 11 Installed Apps / Add or Remove Programs
@@ -28,8 +32,7 @@
     <!-- A per-user install cannot add the firewall rule, which needs an
          administrator. The daemon cannot discover peers until the rule exists,
          so the Add or Remove Programs entry carries the command. -->
-    <Property Id="ARPCOMMENTS"
-              Value="Handfast needs a firewall rule for UDP 1716 and TCP 1716-1764. Run 'handfast service install' and follow the printed netsh command from an administrator prompt." />
+    <Property Id="ARPCOMMENTS" Value="Handfast" />
 
     <!-- Public property controlling logon autostart and immediate post-install
          daemon startup. Pass ENABLE_AUTOSTART=0 to msiexec to opt out. -->
@@ -42,24 +45,37 @@
     <util:CloseApplication Id="CloseHandfastWinUI" Target="Handfast.WinUI.exe"
                            CloseMessage="yes" PromptToContinue="no" RebootPrompt="no" />
 
-    <!-- Stop any running headless daemon before replacing or removing files
-         (CloseApplication sends WM_CLOSE, which only affects GUI windows),
-         refresh and start the scheduled task on install or upgrade when
-         ENABLE_AUTOSTART="1", and remove it only on a real uninstall (not
-         during a major upgrade). -->
-    <CustomAction Id="ServiceStop" FileKey="HandfastExe" ExeCommand="service stop"
+    <!-- Stop any running headless daemon silently (WixQuietExec64 avoids
+         flashing any console window) before replacing or removing files,
+         register autostart without spawning a pipe-inheriting child inside
+         WixQuietExec64 when ENABLE_AUTOSTART="1", remove autostart only on a
+         real uninstall (not during a major upgrade), and launch the pure-GUI
+         WinUI 3 tray app asynchronously after InstallFinalize so it starts
+         the background daemon silently without blocking msiexec. -->
+    <SetProperty Id="ServiceStop" Value="&quot;[#HandfastExe]&quot; service stop"
+                 Before="ServiceStop" Sequence="execute" />
+    <CustomAction Id="ServiceStop" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceUninstall" FileKey="HandfastExe" ExeCommand="service uninstall"
+
+    <SetProperty Id="ServiceUninstall" Value="&quot;[#HandfastExe]&quot; service uninstall"
+                 Before="ServiceUninstall" Sequence="execute" />
+    <CustomAction Id="ServiceUninstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceInstall" FileKey="HandfastExe" ExeCommand="service install"
+
+    <SetProperty Id="ServiceInstall" Value="&quot;[#HandfastExe]&quot; service install --no-start"
+                 Before="ServiceInstall" Sequence="execute" />
+    <CustomAction Id="ServiceInstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceStart" FileKey="HandfastExe" ExeCommand="service start"
-                  Execute="deferred" Impersonate="yes" Return="ignore" />
+
+    <CustomAction Id="LaunchHandfast" Directory="WINUIDIR"
+                  ExeCommand="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
+                  Execute="immediate" Return="asyncNoWait" />
+
     <InstallExecuteSequence>
       <Custom Action="ServiceStop" Before="ServiceUninstall">Installed</Custom>
       <Custom Action="ServiceUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="ServiceInstall" After="InstallFiles">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
-      <Custom Action="ServiceStart" After="ServiceInstall">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
+      <Custom Action="LaunchHandfast" After="InstallFinalize">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
     </InstallExecuteSequence>
 
     <Feature Id="ProductFeature" Title="Handfast" Level="1">
@@ -93,8 +109,8 @@
     <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder"
                Guid="B2A5B0A4-6E39-4F6B-9F0C-7A2C8B3D9E41">
       <Shortcut Id="HandfastShortcut" Name="Handfast"
-                Description="Open the Handfast desktop studio"
-                Target="[#HandfastExe]" Arguments="gui" WorkingDirectory="INSTALLFOLDER"
+                Description="Handfast"
+                Target="[WINUIDIR]Handfast.exe" WorkingDirectory="WINUIDIR"
                 Icon="HandfastIcon.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Handfast" />
       </Shortcut>
@@ -111,7 +127,7 @@
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Handfast"
                      Type="string"
-                     Value="&quot;[WINUIDIR]Handfast.WinUI.exe&quot; --minimized"
+                     Value="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
                      KeyPath="yes" />
       <RemoveRegistryValue Root="HKCU"
                            Key="Software\Microsoft\Windows\CurrentVersion\Run"

@@ -214,7 +214,6 @@ public sealed partial class SettingsPage : Page
 
         PrefCloseToTrayCheck.IsChecked = p.CloseToTray;
         PrefStartMinimizedCheck.IsChecked = p.StartMinimized;
-        PrefAutoStartDaemonCheck.IsChecked = p.AutoStartDaemon;
         PrefDesktopAlertsCheck.IsChecked = p.DesktopAlerts;
         PrefAdvancedModeSwitch.IsOn = p.AdvancedMode;
 
@@ -790,7 +789,7 @@ public sealed partial class SettingsPage : Page
         }
         catch (Exception ex)
         {
-            _controller.PushErrorToast("Executable Picker Failed", ex.Message);
+            _controller.PushErrorToast("Couldn't Pick File", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't open the file picker."));
         }
         finally
         {
@@ -819,7 +818,7 @@ public sealed partial class SettingsPage : Page
         }
         catch (Exception ex)
         {
-            _controller.PushErrorToast("Folder Picker Failed", ex.Message);
+            _controller.PushErrorToast("Couldn't Pick Folder", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't open the folder picker."));
             return null;
         }
         finally
@@ -895,7 +894,7 @@ public sealed partial class SettingsPage : Page
         {
             CloseToTray = PrefCloseToTrayCheck.IsChecked == true,
             StartMinimized = PrefStartMinimizedCheck.IsChecked == true,
-            AutoStartDaemon = PrefAutoStartDaemonCheck.IsChecked == true,
+            AutoStartDaemon = true,
             DesktopAlerts = PrefDesktopAlertsCheck.IsChecked == true,
         };
         _ = _controller.UpdatePrefsAsync(next);
@@ -976,11 +975,11 @@ public sealed partial class SettingsPage : Page
     {
         if (_visibleLogRawLines.Count == 0)
         {
-            _controller.PushWarningToast("No Visible Logs", "No log lines match the current filter.");
+            _controller.PushWarningToast("No Logs", "No log lines match your filter.");
             return;
         }
         string text = string.Join(Environment.NewLine, _visibleLogRawLines);
-        _controller.CopyToClipboard(text, $"Copied {_visibleLogRawLines.Count} visible log line(s) to clipboard.");
+        _controller.CopyToClipboard(text, $"Copied {_visibleLogRawLines.Count} log lines.");
     }
 
     private void OnOpenDataFolderClicked(object sender, RoutedEventArgs e)
@@ -995,7 +994,7 @@ public sealed partial class SettingsPage : Page
         }
         if (!WindowInterop.OpenFolderInExplorer(_controller.DataDir))
         {
-            _controller.PushErrorToast("Cannot Open Folder", $"Unable to open {_controller.DataDir}");
+            _controller.PushErrorToast("Couldn't Open Folder", "Unable to open the Handfast data folder.");
         }
     }
 

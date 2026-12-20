@@ -2,8 +2,8 @@
 Type=Application
 Version=1.5
 Name=Handfast
-GenericName=Device Sync & Control
-Comment=Clean-room KDE Connect client for sharing files, notifications, SMS, media, and input
+GenericName=Handfast
+Comment=Share files, notifications, clipboard, and controls across your devices
 Exec=handfast gui
 TryExec=handfast
 Icon=handfast

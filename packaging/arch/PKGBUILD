@@ -4,8 +4,8 @@ pkgrel=1
 pkgdesc="Clean-room KDE Connect client (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/mheci/handfast"
-license=('MIT' 'BSL-1.0' 'CDLA-Permissive-2.0' 'OFL-1.1' 'Ubuntu-font-1.0')
-depends=('glibc' 'gcc-libs' 'libx11' 'libxkbcommon' 'wayland' 'libglvnd')
+license=('MIT' 'CDLA-Permissive-2.0' 'OFL-1.1' 'BSD-3-Clause')
+depends=('glibc' 'gcc-libs' 'vulkan-icd-loader' 'wayland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11')
 optdepends=(
     'wl-clipboard: clipboard sync on Wayland'
     'xclip: clipboard sync on X11'

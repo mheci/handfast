@@ -452,9 +452,8 @@ impl TrayHandle {
 
     /// Spawn the system tray backend and return `(TrayHandle, Receiver<TrayEvent>)`.
     ///
-    /// `on_wake` is called whenever a [`TrayEvent`] is queued so the GUI event
-    /// loop (e.g. `egui::Context::request_repaint`) wakes promptly even while
-    /// minimized or hidden.
+    /// `on_wake` is called whenever a [`TrayEvent`] is queued so the host GUI
+    /// event loop wakes promptly even while minimized or hidden.
     pub fn spawn(
         initial: TraySnapshot,
         on_wake: Arc<dyn Fn() + Send + Sync>,

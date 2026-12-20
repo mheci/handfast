@@ -754,7 +754,7 @@ public sealed record GuiPrefs
     [JsonPropertyName("theme")] public string Theme { get; set; } = "system";
     [JsonPropertyName("close_to_tray")] public bool CloseToTray { get; set; } = true;
     [JsonPropertyName("start_minimized")] public bool StartMinimized { get; set; } = false;
-    [JsonPropertyName("auto_start_daemon")] public bool AutoStartDaemon { get; set; } = false;
+    [JsonPropertyName("auto_start_daemon")] public bool AutoStartDaemon { get; set; } = true;
     [JsonPropertyName("desktop_alerts")] public bool DesktopAlerts { get; set; } = true;
     [JsonPropertyName("poll_ms_visible")] public ulong PollMsVisible { get; set; } = 1000;
     [JsonPropertyName("poll_ms_hidden")] public ulong PollMsHidden { get; set; } = 3000;

@@ -4,14 +4,11 @@
   pkg-config,
   makeWrapper,
   aws-lc,
-  libGL,
+  vulkan-loader,
   wayland,
   libxkbcommon,
   xorg,
-  libX11 ? xorg.libX11,
-  libXcursor ? xorg.libXcursor,
-  libXi ? xorg.libXi,
-  libXrandr ? xorg.libXrandr,
+  libxcb ? xorg.libxcb,
   # Workspace `[profile.release]` enables `lto = "fat"` and `codegen-units = 1`;
   # unit tests run in dedicated CI jobs, while `installCheckPhase` verifies the
   # wrapped binary inside the Nix sandbox. Callers may override `doCheck = true`.
@@ -20,13 +17,10 @@
 let
   cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   runtimeLibs = [
-    libGL
+    vulkan-loader
     wayland
     libxkbcommon
-    libX11
-    libXcursor
-    libXi
-    libXrandr
+    libxcb
   ];
 in
 rustPlatform.buildRustPackage {
@@ -41,6 +35,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock = {
     lockFile = ../Cargo.lock;
+    allowBuiltinFetchGit = true;
   };
 
   cargoBuildFlags = [
@@ -108,8 +103,8 @@ rustPlatform.buildRustPackage {
     homepage = "https://github.com/mheci/handfast";
     license = with lib.licenses; [
       mit
-      boost
       ofl
+      bsd3
     ];
     mainProgram = "handfast";
     platforms = lib.platforms.linux;

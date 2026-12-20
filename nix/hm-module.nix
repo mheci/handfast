@@ -88,7 +88,7 @@ let
 in
 {
   options.services.handfast = {
-    enable = lib.mkEnableOption "Handfast KDE Connect user daemon and optional desktop autostart";
+    enable = lib.mkEnableOption "Handfast";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -164,7 +164,7 @@ in
 
     systemd.user.services.handfast = lib.mkIf cfg.autostartDaemon {
       Unit = {
-        Description = "Handfast KDE Connect daemon";
+        Description = "Handfast";
         Documentation = "https://github.com/mheci/handfast";
         After = [ "graphical-session.target" ];
         PartOf = [ "graphical-session.target" ];

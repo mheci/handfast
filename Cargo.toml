@@ -16,7 +16,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/mheci/handfast"
 
@@ -53,6 +53,11 @@ unsafe_code = "deny"
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
+
+# Keep debuginfo lightweight on external/Rune crates so Linux CI `gui` test
+# builds stay well within 7 GB runner memory limits.
+[profile.dev.package."*"]
+debug = 0
 
 [profile.release]
 opt-level = 3

@@ -2160,7 +2160,7 @@ fn unix_now() -> Option<i64> {
 fn device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "Handfast desktop".to_string())
+        .unwrap_or_else(|_| "Handfast".to_string())
 }
 
 /// Bound per-device telemetry collections and preview strings so a serialized

@@ -560,4 +560,174 @@ public static class FormattingHelpers
             ? DroppedTextKind.Url
             : DroppedTextKind.PlainText;
     }
+
+    public const int MaxToastTitleLength = 48;
+    public const int MaxToastMessageLength = 110;
+
+    /// <summary>
+    /// Collapse whitespace and bound a toast heading to a short, single-line title.
+    /// </summary>
+    public static string SanitizeToastTitle(string? raw)
+    {
+        string flat = CollapseSingleLine(raw);
+        if (flat.Length <= MaxToastTitleLength)
+        {
+            return flat;
+        }
+        return TruncateOnWordBoundary(flat, MaxToastTitleLength);
+    }
+
+    /// <summary>
+    /// Ensure every user-facing toast body is concise, single-line, and free of raw CLI dumps,
+    /// exception/XAML internals, OS error codes, or raw filesystem paths.
+    /// </summary>
+    public static string SanitizeToastMessage(string? raw, string fallback = "Something went wrong. Please try again.")
+    {
+        string flat = CollapseSingleLine(raw);
+        if (flat.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        string lower = flat.ToLowerInvariant();
+
+        if (ContainsAny(lower, "netsh ", "advfirewall", "ufw ", "firewall-cmd", "systemctl ", "schtasks ", "reg add"))
+        {
+            if (lower.Contains("firewall", StringComparison.Ordinal))
+            {
+                return "Allow Handfast in your firewall in Settings if devices can't connect.";
+            }
+            return "Check Settings to finish setup.";
+        }
+
+        if (ContainsAny(lower, "microsoft.ui.xaml", "failed to assign to property", "hresult", "0x800", "[line:", "system.runtime.interopservices", "winrt"))
+        {
+            return "Something went wrong. Please try again.";
+        }
+
+        if (ContainsAny(lower, "not running", "control pipe", "named pipe", @"\\.\pipe\", "connection refused"))
+        {
+            return "Handfast isn't running yet.";
+        }
+
+        if (ContainsAny(lower, "timed out", "timeout"))
+        {
+            return "Request timed out. Make sure the device is nearby.";
+        }
+
+        if (ContainsAny(lower, "access is denied", "permission denied", "unauthorized"))
+        {
+            return "Permission denied.";
+        }
+
+        if (ContainsAny(lower, "not connected", "disconnected", "broken pipe", "reset by peer", "unreachable", "offline"))
+        {
+            return "Device isn't connected.";
+        }
+
+        if (ContainsAny(lower, "invalid json", "invalid bridge", "deserialize", "serde"))
+        {
+            return "Something went wrong. Please try again.";
+        }
+
+        // Strip trailing OS error codes like "(os error 10054)".
+        int osErrIdx = lower.IndexOf("(os error", StringComparison.Ordinal);
+        if (osErrIdx >= 0)
+        {
+            flat = flat[..osErrIdx].Trim().TrimEnd(':', ';', ',');
+            if (flat.Length == 0)
+            {
+                return fallback;
+            }
+        }
+
+        // Avoid dumping raw local file paths into floating toasts.
+        if (ContainsRawPath(flat))
+        {
+            return fallback;
+        }
+
+        return flat.Length <= MaxToastMessageLength
+            ? flat
+            : TruncateOnWordBoundary(flat, MaxToastMessageLength);
+    }
+
+    /// <summary>
+    /// Convert an arbitrary exception into a short, friendly user-facing sentence.
+    /// </summary>
+    public static string FriendlyErrorMessage(Exception ex, string fallback = "Something went wrong. Please try again.") =>
+        SanitizeToastMessage(ex?.Message, fallback);
+
+    private static bool ContainsAny(string haystack, params string[] needles)
+    {
+        for (int i = 0; i < needles.Length; i++)
+        {
+            if (haystack.Contains(needles[i], StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsRawPath(string text)
+    {
+        if (text.Contains(@":\", StringComparison.Ordinal)
+            || text.Contains(@"\\", StringComparison.Ordinal)
+            || text.Contains("/home/", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("/Users/", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("/var/", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("/tmp/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static string CollapseSingleLine(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+        var sb = new System.Text.StringBuilder(Math.Min(raw.Length, 256));
+        bool prevSpace = true;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char ch = raw[i];
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                prevSpace = false;
+            }
+        }
+        if (sb.Length > 0 && sb[^1] == ' ')
+        {
+            sb.Length--;
+        }
+        return sb.ToString();
+    }
+
+    private static string TruncateOnWordBoundary(string text, int maxLen)
+    {
+        if (text.Length <= maxLen)
+        {
+            return text;
+        }
+        int cut = Math.Max(1, maxLen - 1);
+        int lastSpace = text.LastIndexOf(' ', cut);
+        if (lastSpace >= maxLen / 2)
+        {
+            cut = lastSpace;
+        }
+        return text[..cut].TrimEnd(' ', ',', ';', ':') + "…";
+    }
 }

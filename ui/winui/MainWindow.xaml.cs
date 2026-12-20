@@ -47,6 +47,9 @@ public sealed partial class MainWindow : Window
 
         _appWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
+        RootGrid.ActualThemeChanged += OnRootActualThemeChanged;
+        RootGrid.Loaded += OnRootLoaded;
+        SyncTitleBarTheme();
 
         _controller.StateChanged += RefreshShellChrome;
         _controller.UptimeChanged += RefreshUptimeOnly;
@@ -77,6 +80,7 @@ public sealed partial class MainWindow : Window
         ApplyElementTheme(FormattingHelpers.ThemeToElementTheme(_controller.Prefs.Theme));
         RootGrid.Visibility = Visibility.Visible;
         EnsureBackdropConfigured();
+        SyncTitleBarTheme();
         SelectNavItem(_controller.ActiveWorkspace);
         SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace));
         SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace));
@@ -108,6 +112,17 @@ public sealed partial class MainWindow : Window
         {
             RootGrid.RequestedTheme = theme;
         }
+        SyncTitleBarTheme(theme);
+    }
+
+    private void OnRootLoaded(object sender, RoutedEventArgs e) => SyncTitleBarTheme();
+
+    private void OnRootActualThemeChanged(FrameworkElement sender, object args) => SyncTitleBarTheme();
+
+    private void SyncTitleBarTheme(ElementTheme? requestedOverride = null)
+    {
+        ElementTheme requested = requestedOverride ?? RootGrid.RequestedTheme;
+        WindowInterop.ApplyTitleBarTheme(this, requested, RootGrid.ActualTheme);
     }
 
     private void ApplyWindowVisibility(bool visible)
@@ -120,6 +135,7 @@ public sealed partial class MainWindow : Window
         {
             RootGrid.Visibility = Visibility.Visible;
             EnsureBackdropConfigured();
+            SyncTitleBarTheme();
             EnsureWorkspacePageLoaded(_controller.ActiveWorkspace);
             RefreshShellChrome();
             WindowInterop.ShowAndActivate(this);
@@ -152,6 +168,8 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        RootGrid.ActualThemeChanged -= OnRootActualThemeChanged;
+        RootGrid.Loaded -= OnRootLoaded;
         _controller.StateChanged -= RefreshShellChrome;
         _controller.UptimeChanged -= RefreshUptimeOnly;
         _controller.ToastsChanged -= RebuildToastStack;
@@ -530,7 +548,6 @@ public sealed partial class MainWindow : Window
     private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
     {
         double w = e.NewSize.Width;
-        TitleSubtitleText.Visibility = w >= 760 ? Visibility.Visible : Visibility.Collapsed;
         CustomTitleBar.Padding = w < 720
             ? new Thickness(48, 0, 148, 0)
             : new Thickness(14, 0, 152, 0);
@@ -759,8 +776,8 @@ public sealed partial class MainWindow : Window
                 if (target is null)
                 {
                     _controller.PushWarningToast(
-                        "No Connected Peer",
-                        "Connect and select a paired peer before dropping files onto the window.");
+                        "No Device Connected",
+                        "Connect a paired device before dropping files.");
                     return;
                 }
 
@@ -775,7 +792,7 @@ public sealed partial class MainWindow : Window
                 string url = uri?.ToString() ?? string.Empty;
                 if (!AppController.IsAllowedShareUrl(url))
                 {
-                    _controller.PushWarningToast("Unsupported Link", "Only https://, http://, and mailto: links can be opened on peers.");
+                    _controller.PushWarningToast("Unsupported Link", "Only web and email links can be opened on your device.");
                     return;
                 }
 
@@ -783,7 +800,7 @@ public sealed partial class MainWindow : Window
                 _controller.NavigateTo(NavWorkspace.Share);
                 if (target is null)
                 {
-                    _controller.PushWarningToast("Link Staged", "Connect a paired peer to open the dropped link.");
+                    _controller.PushWarningToast("No Device Connected", "Connect a paired device to open this link.");
                     return;
                 }
                 await _controller.ExecutePluginActionAsync(
@@ -809,7 +826,7 @@ public sealed partial class MainWindow : Window
                     _controller.ShareUrlDraft = trimmedUrl;
                     if (target is null)
                     {
-                        _controller.PushWarningToast("Link Staged", "Connect a paired peer to open the dropped link.");
+                        _controller.PushWarningToast("No Device Connected", "Connect a paired device to open this link.");
                         return;
                     }
                     await _controller.ExecutePluginActionAsync(
@@ -822,19 +839,19 @@ public sealed partial class MainWindow : Window
                     _controller.ShareTextDraft = droppedText;
                     if (target is null)
                     {
-                        _controller.PushWarningToast("Text Staged", "Connect a paired peer to send the dropped text.");
+                        _controller.PushWarningToast("No Device Connected", "Connect a paired device to send this text.");
                         return;
                     }
                     await _controller.ExecutePluginActionAsync(
                         target.DeviceId,
                         PluginActions.ShareText(droppedText),
-                        $"Sent text snippet to {target.DeviceName}.");
+                        $"Sent text to {target.DeviceName}.");
                 }
             }
         }
         catch (Exception ex)
         {
-            _controller.PushErrorToast("Drop Failed", ex.Message);
+            _controller.PushErrorToast("Couldn't Send", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't read the dropped item."));
         }
     }
 }

@@ -43,7 +43,11 @@ public sealed class AppController
     private readonly Action _dispatchLogsChanged;
 
     private int _pollInFlightFlag;
+    private int _autoStartInFlightFlag;
+    private int _consecutiveAutoStartFailures;
+    private long _nextAutoStartAllowedTickMs;
     private int _consecutiveUnchangedPolls;
+    private bool _daemonSupervisionActive;
     private bool _logRefreshInFlight;
     private bool _hasLoadedLogs;
     private bool _hasShutDown;
@@ -105,6 +109,20 @@ public sealed class AppController
     public GuiSnapshot? Snapshot { get; private set; }
     public GuiPrefs Prefs { get; private set; } = new();
     public bool AdvancedMode => Prefs.AdvancedMode;
+
+    /// <summary>
+    /// <see langword="true"/> only after the user explicitly stops the daemon from the UI or system tray;
+    /// while <see langword="false"/>, the app keeps the background daemon running automatically.
+    /// </summary>
+    public bool DaemonExplicitlyStopped { get; private set; }
+
+    public static TimeSpan ComputeAutoStartRetryDelay(int consecutiveFailures) =>
+        consecutiveFailures switch
+        {
+            <= 0 => TimeSpan.FromSeconds(3),
+            1 => TimeSpan.FromSeconds(10),
+            _ => TimeSpan.FromSeconds(30),
+        };
 
     public bool TraySupported { get; private set; }
     public bool WindowVisible { get; private set; } = true;
@@ -428,7 +446,7 @@ public sealed class AppController
         catch (Exception ex)
         {
             Prefs = new GuiPrefs();
-            PushWarningToast("Preferences Fallback", ex.Message);
+            PushWarningToast("Default Settings Loaded", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't read saved preferences, using defaults."));
         }
 
         RaiseOnUi(ThemeRequested, FormattingHelpers.ThemeToElementTheme(Prefs.Theme));
@@ -437,10 +455,10 @@ public sealed class AppController
         {
             TraySupported = _backend.TrayStart(BuildTraySnapshot());
         }
-        catch (Exception ex)
+        catch
         {
             TraySupported = false;
-            PushWarningToast("System Tray Unavailable", ex.Message);
+            PushWarningToast("System Tray Unavailable", "Window controls will be used instead of the tray icon.");
         }
 
         bool startHidden = (cliMinimized || Prefs.StartMinimized) && TraySupported;
@@ -466,9 +484,10 @@ public sealed class AppController
             _ = RefreshServiceStatusAsync();
         }
 
-        if (Prefs.AutoStartDaemon && ConnectionKind == DaemonConnectionKind.Stopped)
+        _daemonSupervisionActive = true;
+        if (!DaemonExplicitlyStopped && ConnectionKind == DaemonConnectionKind.Stopped)
         {
-            await StartDaemonAsync();
+            await EnsureDaemonRunningAsync();
         }
     }
 
@@ -725,7 +744,7 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            PushErrorToast("Clipboard Error", ex.Message);
+            PushErrorToast("Clipboard Error", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't copy to clipboard."));
         }
     }
 
@@ -739,12 +758,12 @@ public sealed class AppController
                 string text = await view.GetTextAsync();
                 return text;
             }
-            PushWarningToast("Clipboard Empty", "Local clipboard does not contain plain text.");
+            PushWarningToast("Clipboard Empty", "Nothing to paste from your clipboard.");
             return null;
         }
         catch (Exception ex)
         {
-            PushErrorToast("Clipboard Read Failed", ex.Message);
+            PushErrorToast("Clipboard Error", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't read your clipboard."));
             return null;
         }
     }
@@ -832,7 +851,7 @@ public sealed class AppController
                 string? dir = Snapshot?.Status.IncomingDir;
                 if (!WindowInterop.OpenFolderInExplorer(dir))
                 {
-                    PushWarningToast("Incoming Folder", "Start the daemon or verify the incoming folder exists.");
+                    PushWarningToast("Folder Not Ready", "Downloads folder hasn't been created yet.");
                 }
                 break;
             case "accept_pairing":
@@ -1000,6 +1019,8 @@ public sealed class AppController
                 ConnectionKind = DaemonConnectionKind.Running;
                 ConnectionError = null;
                 Snapshot = res.Snapshot;
+                Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+                Volatile.Write(ref _nextAutoStartAllowedTickMs, 0);
                 ulong effectiveRev = res.Revision > 0 ? res.Revision : res.Snapshot.Revision;
                 _lastDaemonRevision = effectiveRev > 0 ? effectiveRev : null;
 
@@ -1097,6 +1118,10 @@ public sealed class AppController
         {
             RaiseStateChanged();
         }
+        if (_daemonSupervisionActive && !DaemonExplicitlyStopped && !IsQuitting && !_hasShutDown)
+        {
+            _ = EnsureDaemonRunningAsync();
+        }
     }
 
     private void DetectNewPairingAlerts(List<PairingSummary> pending)
@@ -1121,7 +1146,7 @@ public sealed class AppController
                 string sas = string.IsNullOrWhiteSpace(item.VerificationKey) ? "--------" : item.VerificationKey;
                 PushWarningToast(
                     "Incoming Pairing Request",
-                    $"{item.DeviceName} requests pairing (SAS key: {sas}).");
+                    $"{item.DeviceName} wants to pair (code {sas}).");
             }
         }
         _seenPairingPrompts.IntersectWith(activeKeys);
@@ -1272,46 +1297,114 @@ public sealed class AppController
     // Daemon Lifecycle, Pairing, Actions, Transfers, Plugins & Settings Mutations
     // -----------------------------------------------------------------------
 
+    private async Task EnsureDaemonRunningAsync()
+    {
+        if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        long allowedAt = Volatile.Read(ref _nextAutoStartAllowedTickMs);
+        if (allowedAt != 0 && now < allowedAt)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _autoStartInFlightFlag, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+            {
+                return;
+            }
+
+            Volatile.Write(
+                ref _nextAutoStartAllowedTickMs,
+                Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
+            await _backend.StartDaemonAsync(_shutdownCts.Token).ConfigureAwait(false);
+            Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+            await RefreshSnapshotAsync(forceFull: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down.
+        }
+        catch (Exception ex)
+        {
+            int failures = Interlocked.Increment(ref _consecutiveAutoStartFailures);
+            TimeSpan delay = ComputeAutoStartRetryDelay(failures);
+            Volatile.Write(
+                ref _nextAutoStartAllowedTickMs,
+                Environment.TickCount64 + (long)delay.TotalMilliseconds);
+            if (failures == 1)
+            {
+                PushErrorToast("Couldn't Start", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't start the background service."));
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _autoStartInFlightFlag, 0);
+        }
+    }
+
     public async Task StartDaemonAsync()
     {
+        DaemonExplicitlyStopped = false;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(
+            ref _nextAutoStartAllowedTickMs,
+            Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
         try
         {
             await _backend.StartDaemonAsync();
-            PushSuccessToast("Daemon Started", "Handfast background daemon is running.");
+            PushSuccessToast("Handfast Started", "Running in the background.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Cannot Start Daemon", ex.Message);
+            PushErrorToast("Couldn't Start", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't start the background service."));
         }
     }
 
     public async Task StopDaemonAsync()
     {
+        DaemonExplicitlyStopped = true;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(ref _nextAutoStartAllowedTickMs, 0);
         try
         {
             await _backend.StopDaemonAsync();
-            PushInfoToast("Daemon Stopped", "Handfast daemon shut down cleanly.");
+            PushInfoToast("Handfast Stopped", "Background service stopped.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Cannot Stop Daemon", ex.Message);
+            PushErrorToast("Couldn't Stop", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't stop the background service."));
         }
     }
 
     public async Task RestartDaemonAsync()
     {
+        DaemonExplicitlyStopped = false;
+        Volatile.Write(ref _consecutiveAutoStartFailures, 0);
+        Volatile.Write(
+            ref _nextAutoStartAllowedTickMs,
+            Environment.TickCount64 + (long)ComputeAutoStartRetryDelay(0).TotalMilliseconds);
         try
         {
             await _backend.RestartDaemonAsync();
             RestartRequired = false;
-            PushSuccessToast("Daemon Restarted", "Handfast daemon restarted with updated settings.");
+            PushSuccessToast("Handfast Restarted", "Background service is running.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Cannot Restart Daemon", ex.Message);
+            PushErrorToast("Couldn't Restart", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't restart the background service."));
         }
     }
 
@@ -1324,13 +1417,13 @@ public sealed class AppController
             {
                 OutboundSasKeys[deviceId] = sasKey;
             }
-            PushInfoToast("Pairing Requested", $"Compare SAS key {sasKey} on {deviceName}.");
+            PushInfoToast("Pairing Requested", $"Confirm code {sasKey} on {deviceName}.");
             RaiseStateChanged();
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Pairing Request Failed", ex.Message);
+            PushErrorToast("Pairing Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't send pairing request."));
         }
     }
 
@@ -1340,13 +1433,13 @@ public sealed class AppController
         {
             await _backend.PairingDecisionAsync(deviceId, accept, fingerprint);
             PushSuccessToast(
-                accept ? "Device Paired" : "Pairing Rejected",
-                accept ? "TLS 1.3 certificate pinned to trust store." : "Rejected incoming pairing prompt.");
+                accept ? "Device Paired" : "Pairing Declined",
+                accept ? "This device is now trusted." : "Pairing request declined.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Pairing Decision Failed", ex.Message);
+            PushErrorToast("Pairing Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't complete pairing."));
         }
     }
 
@@ -1354,16 +1447,17 @@ public sealed class AppController
     {
         try
         {
+            string label = FormattingHelpers.ResolvePeerDisplayName(Snapshot, deviceId);
             await _backend.UnpairAsync(deviceId);
             ConfirmUnpairDeviceId = null;
             OutboundSasKeys.Remove(deviceId);
             PruneStaleSftpCredentials();
-            PushInfoToast("Device Unpaired", $"Removed trusted certificate pin for {deviceId}.");
+            PushInfoToast("Device Unpaired", $"Removed {label}.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Unpair Failed", ex.Message);
+            PushErrorToast("Unpair Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't unpair device."));
         }
     }
 
@@ -1378,7 +1472,7 @@ public sealed class AppController
             await _backend.PluginActionAsync(deviceId, action);
             if (!string.IsNullOrWhiteSpace(successToast))
             {
-                PushSuccessToast("Action Sent", successToast);
+                PushSuccessToast("Done", successToast);
             }
             if (refreshAfter)
             {
@@ -1387,7 +1481,7 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            PushErrorToast("Action Failed", ex.Message);
+            PushErrorToast("Action Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't send that action."));
         }
     }
 
@@ -1463,7 +1557,7 @@ public sealed class AppController
         if (cts is not null && !cts.IsCancellationRequested)
         {
             cts.Cancel();
-            PushInfoToast("Batch Cancelled", "Stopping remaining queued file transfers.");
+            PushInfoToast("Cancelled", "Stopped remaining file transfers.");
             RaiseStateChanged();
         }
     }
@@ -1473,13 +1567,13 @@ public sealed class AppController
         try
         {
             await _backend.CancelTransferAsync(deviceId, transferId);
-            string label = string.IsNullOrWhiteSpace(fileName) ? $"transfer #{transferId}" : fileName;
+            string label = string.IsNullOrWhiteSpace(fileName) ? "transfer" : fileName;
             PushInfoToast("Transfer Cancelled", $"Cancelled {label}.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Cancel Transfer Failed", ex.Message);
+            PushErrorToast("Couldn't Cancel", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't cancel that transfer."));
         }
     }
 
@@ -1494,7 +1588,8 @@ public sealed class AppController
         CancellationTokenSource? prevCts = Interlocked.Exchange(ref _shareBatchCts, batchCts);
         CancellationToken batchCt = batchCts.Token;
 
-        PushInfoToast("Streaming Files", $"Sending {filePaths.Count} file(s) to peer over TLS 1.3...");
+        string noun = filePaths.Count == 1 ? "file" : "files";
+        PushInfoToast("Sending Files", $"Sending {filePaths.Count} {noun}...");
         ActiveOutboundShares += filePaths.Count;
         RaiseStateChanged();
 
@@ -1530,7 +1625,7 @@ public sealed class AppController
                 catch (Exception ex)
                 {
                     RecordTransferHistory(deviceId, fileName, null, ex.Message);
-                    PushErrorToast($"Failed: {fileName}", ex.Message);
+                    PushErrorToast("Transfer Failed", $"Couldn't send {fileName}.");
                 }
                 finally
                 {
@@ -1591,7 +1686,8 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            PushErrorToast($"Plugin Update Failed ({pluginName})", ex.Message);
+            string title = FormattingHelpers.FriendlyPluginTitle(pluginName);
+            PushErrorToast("Update Failed", FormattingHelpers.FriendlyErrorMessage(ex, $"Couldn't update {title}."));
         }
     }
 
@@ -1622,12 +1718,12 @@ public sealed class AppController
                     }
                 }
             }
-            PushSuccessToast("Plugins Enabled", "Enabled all host-supported default plugins.");
+            PushSuccessToast("Features Enabled", "Turned on all available features.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Bulk Enable Failed", ex.Message);
+            PushErrorToast("Update Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't enable all features."));
         }
     }
 
@@ -1645,7 +1741,7 @@ public sealed class AppController
                 {
                     await _backend.SetGlobalPluginEnabledAsync(ov.First, null);
                 }
-                PushInfoToast("Global Overrides Reset", "Restored default plugin inclusions.");
+                PushInfoToast("Defaults Restored", "Using default feature settings.");
             }
             else
             {
@@ -1658,13 +1754,13 @@ public sealed class AppController
                         await _backend.SetDevicePluginEnabledAsync(scopeDeviceId, ov.First, null);
                     }
                 }
-                PushInfoToast("Device Overrides Reset", "Device now inherits global plugin defaults.");
+                PushInfoToast("Defaults Restored", "Device now uses your default settings.");
             }
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Reset Overrides Failed", ex.Message);
+            PushErrorToast("Reset Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't restore defaults."));
         }
     }
 
@@ -1685,15 +1781,15 @@ public sealed class AppController
                 RestartRequired = true;
             }
             PushSuccessToast(
-                "Configuration Saved",
+                "Settings Saved",
                 restartNeeded
-                    ? "Saved plugins.toml. Restart the daemon to apply identity or folder changes."
-                    : "Saved and hot-applied daemon configuration.");
+                    ? "Restart Handfast to apply all changes."
+                    : "Your changes are active.");
             await RefreshSnapshotAsync();
         }
         catch (Exception ex)
         {
-            PushErrorToast("Configuration Validation Failed", ex.Message);
+            PushErrorToast("Couldn't Save", FormattingHelpers.FriendlyErrorMessage(ex, "Please check your settings and try again."));
             RaiseStateChanged();
         }
     }
@@ -1706,7 +1802,7 @@ public sealed class AppController
             if (creds is null)
             {
                 ClearCachedSftpSecret();
-                PushWarningToast("SFTP Inactive", "Peer has not reported active SFTP session credentials yet. Click 'Start SFTP Browse' first.");
+                PushWarningToast("File Access Not Ready", "Start file browsing on the device first.");
                 return;
             }
             CachedSftpDeviceId = deviceId;
@@ -1715,13 +1811,13 @@ public sealed class AppController
             PruneStaleSftpCredentials();
             if (CachedSftpCredentials is not null)
             {
-                PushSuccessToast("SFTP Credentials Loaded", "On-demand ephemeral SFTP credentials retrieved.");
+                PushSuccessToast("File Access Ready", "Connection details loaded.");
             }
             RaiseStateChanged();
         }
         catch (Exception ex)
         {
-            PushErrorToast("SFTP Credentials Error", ex.Message);
+            PushErrorToast("File Access Error", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't load file access details."));
         }
     }
 
@@ -1751,7 +1847,7 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            PushErrorToast("Cannot Save gui.toml", ex.Message);
+            PushErrorToast("Couldn't Save Settings", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't save your preferences."));
         }
     }
 
@@ -1776,7 +1872,7 @@ public sealed class AppController
         }
         catch (Exception ex)
         {
-            ServiceError = ex.Message;
+            ServiceError = FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't check startup status.");
         }
         RaiseStateChanged();
     }
@@ -1786,16 +1882,19 @@ public sealed class AppController
         try
         {
             List<string> notes = await _backend.InstallServiceAsync();
-            string msg = notes.Count > 0
-                ? string.Join(" ", notes)
-                : "Registered Handfast logon autostart task.";
-            PushSuccessToast("Autostart Installed", msg);
+            bool firewallMissing = notes.Any(n =>
+                n.Contains("firewall", StringComparison.OrdinalIgnoreCase));
+            string msg = firewallMissing
+                ? "Handfast will start when you sign in. Allow Handfast in your firewall if devices can't connect."
+                : "Handfast will start automatically when you sign in.";
+            PushSuccessToast("Autostart Enabled", msg);
             await RefreshServiceStatusAsync();
         }
         catch (Exception ex)
         {
-            ServiceError = ex.Message;
-            PushErrorToast("Autostart Install Failed", ex.Message);
+            string friendly = FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't enable autostart.");
+            ServiceError = friendly;
+            PushErrorToast("Autostart Failed", friendly);
             RaiseStateChanged();
         }
     }
@@ -1805,13 +1904,14 @@ public sealed class AppController
         try
         {
             await _backend.UninstallServiceAsync();
-            PushInfoToast("Autostart Removed", "Removed Handfast logon autostart registration.");
+            PushInfoToast("Autostart Off", "Handfast will no longer start on sign-in.");
             await RefreshServiceStatusAsync();
         }
         catch (Exception ex)
         {
-            ServiceError = ex.Message;
-            PushErrorToast("Autostart Removal Failed", ex.Message);
+            string friendly = FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't turn off autostart.");
+            ServiceError = friendly;
+            PushErrorToast("Autostart Failed", friendly);
             RaiseStateChanged();
         }
     }
@@ -1833,17 +1933,18 @@ public sealed class AppController
             {
                 PushWarningToast(
                     "Update Available",
-                    $"Handfast v{LastUpdateCheck.Latest} ({LastUpdateCheck.Asset}) is available.");
+                    $"Handfast v{LastUpdateCheck.Latest} is ready to install.");
             }
             else
             {
-                PushSuccessToast("Up to Date", $"Installed Handfast v{LastUpdateCheck.Current} is current.");
+                PushSuccessToast("Up to Date", $"You have the latest version (v{LastUpdateCheck.Current}).");
             }
         }
         catch (Exception ex)
         {
-            UpdateCheckError = ex.Message;
-            PushErrorToast("Update Check Failed", ex.Message);
+            string friendly = FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't check for updates right now.");
+            UpdateCheckError = friendly;
+            PushErrorToast("Update Check Failed", friendly);
         }
         finally
         {
@@ -1865,12 +1966,16 @@ public sealed class AppController
         try
         {
             LastUpdateApplied = await _backend.ApplyUpdateAsync();
-            PushSuccessToast("Update Installed", LastUpdateApplied.Summary);
+            string ver = !string.IsNullOrWhiteSpace(LastUpdateApplied.Version)
+                ? $"Updated to Handfast v{LastUpdateApplied.Version}."
+                : "Update installed.";
+            PushSuccessToast("Update Installed", ver);
         }
         catch (Exception ex)
         {
-            UpdateApplyError = ex.Message;
-            PushErrorToast("Update Install Failed", ex.Message);
+            string friendly = FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't install the update.");
+            UpdateApplyError = friendly;
+            PushErrorToast("Update Failed", friendly);
         }
         finally
         {
@@ -1939,11 +2044,11 @@ public sealed class AppController
         try
         {
             string markdown = await BuildRedactedDiagnosticsAsync();
-            CopyToClipboard(markdown, "Copied privacy-redacted diagnostics report to clipboard.");
+            CopyToClipboard(markdown, "Diagnostics report copied.");
         }
         catch (Exception ex)
         {
-            PushErrorToast("Diagnostics Failed", ex.Message);
+            PushErrorToast("Diagnostics Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't create diagnostics report."));
         }
     }
 
@@ -1965,6 +2070,8 @@ public sealed class AppController
 
     public void PushToast(ToastSeverity severity, string title, string message, TimeSpan ttl)
     {
+        string cleanTitle = FormattingHelpers.SanitizeToastTitle(title);
+        string cleanMessage = FormattingHelpers.SanitizeToastMessage(message);
         _dispatcher.Enqueue(() =>
         {
             _nextToastId++;
@@ -1975,8 +2082,8 @@ public sealed class AppController
             _toasts.Add(new ToastNotification(
                 _nextToastId,
                 severity,
-                title ?? string.Empty,
-                message ?? string.Empty,
+                cleanTitle,
+                cleanMessage,
                 DateTimeOffset.UtcNow + ttl));
             if (!_hasShutDown && !_toastTimer.IsRunning)
             {

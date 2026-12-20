@@ -1,42 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="shieldBg" x1="15%" y1="5%" x2="85%" y2="95%">
-      <stop offset="0%" stop-color="#193354" />
-      <stop offset="55%" stop-color="#0f2038" />
-      <stop offset="100%" stop-color="#091222" />
+    <radialGradient id="tileGlow" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#362015" />
+      <stop offset="55%" stop-color="#1a120e" />
+      <stop offset="100%" stop-color="#0f0c0a" />
+    </radialGradient>
+    <linearGradient id="tileRim" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#5c4b42" stop-opacity="0.9" />
+      <stop offset="50%" stop-color="#3a2a22" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#221915" stop-opacity="0.9" />
     </linearGradient>
-    <linearGradient id="shieldRim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2dd6bf" stop-opacity="0.65" />
-      <stop offset="100%" stop-color="#149ee6" stop-opacity="0.45" />
+    <linearGradient id="flameOuter" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#ffe047" />
+      <stop offset="40%" stop-color="#ff8c1a" />
+      <stop offset="100%" stop-color="#ff3b00" />
     </linearGradient>
-    <linearGradient id="tealLink" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3bf0d5" />
-      <stop offset="100%" stop-color="#0ea5e9" />
+    <linearGradient id="flameInner" x1="85%" y1="100%" x2="15%" y2="0%">
+      <stop offset="0%" stop-color="#ffe866" />
+      <stop offset="45%" stop-color="#ff7a00" />
+      <stop offset="100%" stop-color="#e62800" />
     </linearGradient>
-    <linearGradient id="iceLink" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f8fafc" />
-      <stop offset="100%" stop-color="#cbd5e1" />
-    </linearGradient>
-    <clipPath id="upperWeave">
-      <rect x="-140" y="-120" width="280" height="120" />
-    </clipPath>
+    <radialGradient id="sparkCore" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fffce0" />
+      <stop offset="45%" stop-color="#ffd23f" />
+      <stop offset="100%" stop-color="#ff7a00" />
+    </radialGradient>
   </defs>
 
-  <!-- Obsidian rounded-square shield -->
-  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#shieldBg)" />
-  <rect x="20" y="20" width="216" height="216" rx="48" fill="none" stroke="url(#shieldRim)" stroke-width="4" />
+  <!-- Warm-obsidian rounded-square app tile -->
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#tileGlow)" />
+  <rect x="17" y="17" width="222" height="222" rx="51" fill="none" stroke="url(#tileRim)" stroke-width="4" />
 
-  <!-- Interlocking twin-link emblem rotated -38 deg -->
-  <g transform="translate(128 128) rotate(-38)">
-    <!-- Base left teal capsule ring -->
-    <rect x="-82" y="-36" width="120" height="72" rx="36" fill="none" stroke="url(#tealLink)" stroke-width="22" />
-    <!-- Right ice-white capsule ring -->
-    <rect x="-38" y="-36" width="120" height="72" rx="36" fill="none" stroke="#091222" stroke-width="30" />
-    <rect x="-38" y="-36" width="120" height="72" rx="36" fill="none" stroke="url(#iceLink)" stroke-width="22" />
-    <!-- Upper-half over-weave of left teal link for authentic handfast knot -->
-    <g clip-path="url(#upperWeave)">
-      <rect x="-82" y="-36" width="120" height="72" rx="36" fill="none" stroke="#091222" stroke-width="30" />
-      <rect x="-82" y="-36" width="120" height="72" rx="36" fill="none" stroke="url(#tealLink)" stroke-width="22" />
-    </g>
-  </g>
+  <!-- Upper-left bright flame ribbon -->
+  <path
+    d="M128 42 C136 66 130 84 114 98 C98 112 94 128 102 146 C108 159 116 167 124 173 L106 189 C84 173 72 150 74 123 C76 96 95 80 111 65 C119 57 124 50 128 42 Z"
+    fill="url(#flameOuter)" />
+  <!-- Bright gold crest highlight on left ribbon -->
+  <path
+    d="M128 42 C132 58 126 74 112 87 C95 103 82 117 83 139 C84 152 89 164 98 175 C83 161 75 142 77 122 C79 98 96 82 112 66 C120 58 124 50 128 42 Z"
+    fill="#ffd94a"
+    fill-opacity="0.55" />
+
+  <!-- Lower-right bright flame ribbon (180-deg rotational twin) -->
+  <path
+    d="M128 214 C120 190 126 172 142 158 C158 144 162 128 154 110 C148 97 140 89 132 83 L150 67 C172 83 184 106 182 133 C180 160 161 176 145 191 C137 199 132 206 128 214 Z"
+    fill="url(#flameInner)" />
+  <!-- Bright gold crest highlight on right ribbon -->
+  <path
+    d="M128 214 C124 198 130 182 144 169 C161 153 174 139 173 117 C172 104 167 92 158 81 C173 95 181 114 179 134 C177 158 160 174 144 190 C136 198 132 206 128 214 Z"
+    fill="#ffd94a"
+    fill-opacity="0.55" />
+
+  <!-- Radiant central 4-point solar spark -->
+  <path
+    d="M128 100 C131 118 138 125 156 128 C138 131 131 138 128 156 C125 138 118 131 100 128 C118 125 125 118 128 100 Z"
+    fill="url(#sparkCore)" />
 </svg>

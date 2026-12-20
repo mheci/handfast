@@ -349,7 +349,7 @@ public sealed partial class SharePage : Page
         }
         catch (Exception ex)
         {
-            _controller.PushErrorToast("File Picker Failed", ex.Message);
+            _controller.PushErrorToast("Couldn't Pick Files", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't open the file picker."));
         }
         finally
         {
@@ -374,7 +374,7 @@ public sealed partial class SharePage : Page
         string? dir = _controller.Snapshot?.Status.IncomingDir;
         if (!WindowInterop.OpenFolderInExplorer(dir))
         {
-            _controller.PushWarningToast("Cannot Open Folder", "Incoming downloads folder does not exist yet.");
+            _controller.PushWarningToast("Folder Not Ready", "Downloads folder hasn't been created yet.");
         }
     }
 
@@ -385,7 +385,7 @@ public sealed partial class SharePage : Page
         {
             _controller.ShareTextDraft = clip;
             TextPayloadBox.Text = clip;
-            _controller.PushInfoToast("Clipboard Pasted", "Loaded plain text from your clipboard.");
+            _controller.PushInfoToast("Pasted", "Loaded text from your clipboard.");
         }
     }
 
@@ -488,7 +488,7 @@ public sealed partial class SharePage : Page
     {
         if (_controller.ConnectedActiveDevice is not { } dev)
         {
-            _controller.PushWarningToast("No Connected Peer", "Connect and select a paired peer before sharing from clipboard.");
+            _controller.PushWarningToast("No Device Connected", "Connect a paired device before sharing from your clipboard.");
             return;
         }
 
@@ -577,11 +577,11 @@ public sealed partial class SharePage : Page
                 }
             }
 
-            _controller.PushInfoToast("Clipboard Empty", "No shareable files, links, or text found on the clipboard.");
+            _controller.PushInfoToast("Clipboard Empty", "Nothing shareable on your clipboard.");
         }
         catch (Exception ex)
         {
-            _controller.PushErrorToast("Clipboard Share Failed", ex.Message);
+            _controller.PushErrorToast("Share Failed", FormattingHelpers.FriendlyErrorMessage(ex, "Couldn't share from your clipboard."));
         }
     }
 }
