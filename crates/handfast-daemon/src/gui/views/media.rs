@@ -1,4 +1,4 @@
-//! View 5: MPRIS Media, System Volume, Remote Commands, SFTP & Contacts —
+//! View 5: MPRIS Media, System Volume, Remote Commands, SFTP & Contacts â€”
 //! interactive MPRIS media deck with `can_seek`-gated position slider, loop &
 //! shuffle controls, per-sink remote system volume sliders & mute switches,
 //! one-click remote commands, zeroized on-demand SFTP credentials, and a
@@ -278,7 +278,7 @@ fn render_mpris_card(
     let sync_player_name = active_player.map(|p| p.player.clone());
     let sync_btn = Button::new("Sync Track")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -327,7 +327,7 @@ fn render_mpris_card(
                     } else {
                         ButtonVariant::Outline
                     })
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .pressed(is_sel)
                     .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                         s.media_view.selected_player = Some(p_name.clone());
@@ -355,7 +355,7 @@ fn render_mpris_card(
         player.artist.as_deref().filter(|s| !s.trim().is_empty()),
         player.album.as_deref().filter(|s| !s.trim().is_empty()),
     ) {
-        (Some(ar), Some(al)) => format!("{ar}  •  {al}"),
+        (Some(ar), Some(al)) => format!("{ar}  â€¢  {al}"),
         (Some(ar), None) => ar.to_owned(),
         (None, Some(al)) => al.to_owned(),
         (None, None) => format!("Player: {}", player.player),
@@ -549,7 +549,7 @@ fn build_mpris_transport_row(k: &Kit, device_id: &DeviceId, player: &RemotePlaye
         let p_name = player.player.clone();
         Button::new(label)
             .variant(variant)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .disabled(!enabled)
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PluginAction {
@@ -569,7 +569,7 @@ fn build_mpris_transport_row(k: &Kit, device_id: &DeviceId, player: &RemotePlaye
     let p_rew = player.player.clone();
     let rew_btn = Button::new("-10s")
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!player.can_seek)
         .help("Rewind 10 seconds")
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -589,7 +589,7 @@ fn build_mpris_transport_row(k: &Kit, device_id: &DeviceId, player: &RemotePlaye
     let p_fwd = player.player.clone();
     let fwd_btn = Button::new("+10s")
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!player.can_seek)
         .help("Fast-forward 10 seconds")
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -622,7 +622,7 @@ fn build_mpris_transport_row(k: &Kit, device_id: &DeviceId, player: &RemotePlaye
     } else {
         ButtonVariant::Outline
     })
-    .control_size(ControlSize::Small)
+    .control_size(ControlSize::Regular)
     .pressed(shuffle_on)
     .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
         s.send(WorkerCommand::mpris_set_shuffle(
@@ -645,7 +645,7 @@ fn build_mpris_transport_row(k: &Kit, device_id: &DeviceId, player: &RemotePlaye
         } else {
             ButtonVariant::Outline
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::mpris_set_loop_status(
                 dev_loop.clone(),
@@ -704,7 +704,7 @@ fn render_volume_card(
     let dev_req = device_id.clone();
     let req_btn = Button::new("Request Sinks")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -752,7 +752,7 @@ fn render_volume_card(
             .key(format!("sink-mute-{}", sink.name))
             .label(format!("Mute {title}"))
             .hide_label()
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .disabled(!sink.enabled)
             .on_toggle(move |s: &mut HandfastApp| {
                 s.send(WorkerCommand::PluginAction {
@@ -857,7 +857,7 @@ fn render_commands_card(k: &Kit, device_id: &DeviceId, commands: &[RemoteCommand
     let dev_req = device_id.clone();
     let refresh_btn = Button::new("Refresh")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -871,7 +871,7 @@ fn render_commands_card(k: &Kit, device_id: &DeviceId, commands: &[RemoteCommand
 
     let edit_local_btn = Button::new("Configure Host Commands")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SETTINGS)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.apply_jump(ViewJump::GoTo(NavView::Settings), tx);
@@ -905,7 +905,7 @@ fn render_commands_card(k: &Kit, device_id: &DeviceId, commands: &[RemoteCommand
         let key_run = cmd.key.clone();
         let run_btn = Button::new("Run")
             .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(&theme::ICON_SEND)
             .help(format!("Execute {} on remote peer", cmd.name))
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -979,7 +979,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
     let dev_start = device_id.clone();
     let start_btn = Button::new("Start SFTP Browse")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -994,7 +994,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
     let dev_creds = device_id.clone();
     let load_creds_btn = Button::new("Load Session Credentials")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!sftp.running)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::GetSftpCredentials {
@@ -1038,7 +1038,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
             .show_label(true)
             .label("Copy SFTP URI")
             .copied_label("Copied URI")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .build(k);
 
         body = body.child(
@@ -1064,7 +1064,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
                 let open_uri = path_uri.clone();
                 let mount_btn = Button::new("Open in File Manager")
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .icon(&glyphs::FOLDER_OPEN)
                     .help(format!("Open {display_name} via GIO/KIO SFTP"))
                     .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -1118,7 +1118,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
             let pw_display = if revealed {
                 creds.password.clone()
             } else {
-                "••••••••••••••••".to_string()
+                "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢".to_string()
             };
             let pw_copy = creds.password.clone();
 
@@ -1128,7 +1128,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
                 "Reveal Password"
             })
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(if revealed {
                 &glyphs::EYE_OFF
             } else {
@@ -1142,7 +1142,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
 
             let copy_pw_btn = Button::new("Copy Password")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&glyphs::COPY)
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                     tx.copy(pw_copy.clone());
@@ -1154,7 +1154,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
 
             let wipe_btn = Button::new("Clear Secret")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                     s.media_view.wipe_sftp_secret();
                 })
@@ -1170,7 +1170,7 @@ fn render_sftp_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId, tel: &Devi
                     .justify_between()
                     .flex_wrap()
                     .child(
-                        text(format!("User: {}  •  Password: {pw_display}", creds.user))
+                        text(format!("User: {}  â€¢  Password: {pw_display}", creds.user))
                             .font(k.ty.mono)
                             .color(k.c.text_base)
                             .selectable(revealed),
@@ -1245,10 +1245,10 @@ fn render_virtual_contact_row(app: &HandfastApp, is_dark: bool, idx: usize) -> E
 
     let mut details = Vec::new();
     if !contact.phones.is_empty() {
-        details.push(contact.phones.join(" • "));
+        details.push(contact.phones.join(" â€¢ "));
     }
     if !contact.emails.is_empty() {
-        details.push(contact.emails.join(" • "));
+        details.push(contact.emails.join(" â€¢ "));
     }
     let subtitle = if details.is_empty() {
         format!("UID: {}", contact.uid)
@@ -1264,7 +1264,7 @@ fn render_virtual_contact_row(app: &HandfastApp, is_dark: bool, idx: usize) -> E
         let phone_copy = primary_phone.clone();
         let copy_btn = Button::new("Copy Phone")
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Copy phone for {}", contact.full_name))
             .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                 tx.copy(phone_copy.clone());
@@ -1275,7 +1275,7 @@ fn render_virtual_contact_row(app: &HandfastApp, is_dark: bool, idx: usize) -> E
 
         let sms_btn = Button::new("Send SMS")
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Compose SMS to {}", contact.full_name))
             .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                 s.apply_jump(
@@ -1293,7 +1293,7 @@ fn render_virtual_contact_row(app: &HandfastApp, is_dark: bool, idx: usize) -> E
     } else if let Some(primary_email) = contact.emails.first().cloned() {
         let copy_email = Button::new("Copy Email")
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Copy email for {}", contact.full_name))
             .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                 tx.copy(primary_email.clone());
@@ -1320,7 +1320,7 @@ fn render_contacts_card(
     let dev_sync = device_id.clone();
     let sync_btn = Button::new("Sync Contacts")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -1344,7 +1344,7 @@ fn render_contacts_card(
 
     let search = TextInput::new(&app.media_view.contacts_search_edit)
         .label("Search synchronized contacts by name, phone, or email")
-        .placeholder("Filter contacts by name, phone number, or email…")
+        .placeholder("Filter contacts by name, phone number, or emailâ€¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
         .clear_button()

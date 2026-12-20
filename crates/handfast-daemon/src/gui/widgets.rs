@@ -15,7 +15,7 @@ use rune::{
     col, el, icon, row, svg_rgba_with_options, text, Align, Cursor, Drag, El, Phase, Pixels,
     PointerPress, SurfaceFit, SvgRasterOptions, Tx,
 };
-use rune_kit::{Callout, Kit, Toast as KitToast, ToastRegion};
+use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, ToastRegion};
 
 use crate::icon::{self, RgbaImage};
 
@@ -819,15 +819,58 @@ impl ToastManager {
                 "status"
             };
             let lead_dot = el().size(8.0, 8.0).radius(4.0).fill(sc.icon).a11y_hidden();
-            let toast_el = KitToast::new(format!("hf-toast-{id}"), heading)
-                .description(item.message.clone())
-                .wrap_title(true)
-                .lead(lead_dot)
+            let close_btn = IconButton::new(&theme::ICON_CLOSE)
+                .label("Dismiss notification")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut S, _tx: &mut Tx| on_dismiss(s, id))
+                .build(k)
+                .key(format!("hf-toast-close-{id}"));
+            let frac = item.remaining_fraction(now).clamp(0.0, 1.0);
+            let progress_bar = el()
+                .w_full()
+                .h(2.0)
+                .radius(1.0)
+                .fill(k.c.border_muted)
+                .a11y_hidden()
+                .child(el().w(frac * 320.0).h_full().radius(1.0).fill(sc.fg));
+            let toast_el = col()
+                .key(format!("hf-toast-{id}"))
                 .role(role)
-                .progress(item.remaining_fraction(now))
-                .progress_color(sc.fg)
-                .on_close(move |s: &mut S| on_dismiss(s, id))
-                .build(k);
+                .w(340.0)
+                .padding(12.0)
+                .gap(SPACE_XS)
+                .radius(CARD_RADIUS)
+                .fill(k.c.layer_02)
+                .border(1.0, sc.border)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(SPACE_SM)
+                        .center_y()
+                        .child(lead_dot)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(heading)
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .wrap(),
+                                )
+                                .child(
+                                    text(item.message.clone())
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_muted)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(close_btn),
+                )
+                .child(progress_bar);
             region = region.toast(toast_el);
         }
         Some(region.build(k))

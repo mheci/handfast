@@ -1,4 +1,4 @@
-//! View 4: Mirrored Phone Notifications & SMS Studio — active notification
+//! View 4: Mirrored Phone Notifications & SMS Studio â€” active notification
 //! stream with remote action buttons, dismiss, and inline replies, plus a
 //! two-pane SMS/MMS studio with `resolve_contact_display_name` resolution,
 //! virtualized conversation threads (`El::virtual_rows`), MMS attachment
@@ -223,7 +223,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     let sync_notifs_id = device.device_id.clone();
     let sync_notifs_btn = Button::new("Sync Notifications")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -238,7 +238,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     let sync_sms_id = device.device_id.clone();
     let sync_sms_btn = Button::new("Sync SMS Threads")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -252,7 +252,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
 
     let open_incoming_btn = Button::new("Open Downloads")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.open_incoming_folder(tx);
@@ -311,7 +311,7 @@ fn render_notifications_tab(
 
     let search_input = TextInput::new(&app.messaging_view.notif_search_edit)
         .label("Filter mirrored phone notifications")
-        .placeholder("Filter notifications by app, sender, or body text…")
+        .placeholder("Filter notifications by app, sender, or body textâ€¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
         .clear_button()
@@ -403,7 +403,7 @@ fn render_notification_card(
         top_right = top_right.child(
             Button::new("Dismiss")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Dismiss {} notification", notif.app_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.send(WorkerCommand::PluginAction {
@@ -472,7 +472,7 @@ fn render_notification_card(
             act_row = act_row.child(
                 Button::new(act_label.clone())
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                         s.send(WorkerCommand::PluginAction {
                             device_id: dev_act.clone(),
@@ -506,7 +506,7 @@ fn render_notification_card(
 
         let reply_input = TextInput::new(current_edit)
             .label(format!("Inline reply to {}", notif.title))
-            .placeholder(format!("Reply to {}…", notif.title))
+            .placeholder(format!("Reply to {}â€¦", notif.title))
             .width(None)
             .on_edit(move |s: &mut HandfastApp| {
                 s.messaging_view
@@ -529,7 +529,7 @@ fn render_notification_card(
         let tok_for_btn = reply_token.clone();
         let reply_btn = Button::new("Reply")
             .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(&theme::ICON_SEND)
             .disabled(!can_send)
             .help(format!("Send reply to {}", notif.title))
@@ -636,7 +636,7 @@ fn render_sms_composer_card(app: &HandfastApp, k: &Kit) -> El {
 
     let addr_input = TextInput::new(&app.messaging_view.compose_addresses_edit)
         .label("SMS recipient phone numbers")
-        .placeholder("Recipient phone number(s), comma-separated (e.g. +15550109999)…")
+        .placeholder("Recipient phone number(s), comma-separated (e.g. +15550109999)â€¦")
         .width(None)
         .clear_button()
         .clear_button_label("Clear SMS recipients")
@@ -653,7 +653,7 @@ fn render_sms_composer_card(app: &HandfastApp, k: &Kit) -> El {
 
     let body_area = TextArea::new(&app.messaging_view.compose_body_edit)
         .label("SMS message body")
-        .placeholder("Write SMS message (Ctrl+Enter to send)…")
+        .placeholder("Write SMS message (Ctrl+Enter to send)â€¦")
         .width(None)
         .rows(3)
         .return_inserts_newline(true)
@@ -666,7 +666,7 @@ fn render_sms_composer_card(app: &HandfastApp, k: &Kit) -> El {
 
     let send_btn = Button::new("Send SMS")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SEND)
         .disabled(!can_send)
         .help("Send SMS via paired phone (Ctrl+Enter)")
@@ -810,7 +810,7 @@ fn render_threads_pane(
 ) -> El {
     let search = TextInput::new(&app.messaging_view.sms_search_edit)
         .label("Search SMS threads by contact name, phone number, or snippet")
-        .placeholder("Filter threads by contact name, number, or text…")
+        .placeholder("Filter threads by contact name, number, or textâ€¦")
         .width(None)
         .leading_icon(&glyphs::SEARCH)
         .clear_button()
@@ -914,7 +914,7 @@ fn render_timeline_pane(
     let dev_fetch = device_id.clone();
     let fetch_btn = Button::new("Load Latest 50")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -1063,7 +1063,7 @@ fn render_sms_message_bubble(
             att_row = att_row.child(
                 Button::new(label)
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .icon(&theme::ICON_SHARE)
                     .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                         s.send(WorkerCommand::PluginAction {

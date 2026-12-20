@@ -1,4 +1,4 @@
-//! View 3: Share & Drag-and-Drop Transfers — external file/folder/text/URL dropzone,
+//! View 3: Share & Drag-and-Drop Transfers â€” external file/folder/text/URL dropzone,
 //! native XDG portal file & folder pickers, `Ctrl+V` quick-share clipboard, text &
 //! validated URL push cards, active in-flight transfer progress with per-transfer
 //! `CancelTransfer` & multi-file batch `Cancel Remaining`, and bounded 50-item history.
@@ -108,7 +108,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     if active_connected.is_none() {
         let open_devices = Button::new("Open Devices & Pairing")
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                 s.apply_jump(ViewJump::GoTo(NavView::Devices), tx);
             })
@@ -161,7 +161,7 @@ fn dropzone_and_pickers_card(
     let drop_title = if hovering {
         match target_name {
             Some(peer) => format!("Release to Stream {count} Item(s) to {peer}"),
-            None => format!("Drop {count} Item(s) — Connect a Peer First"),
+            None => format!("Drop {count} Item(s) â€” Connect a Peer First"),
         }
     } else {
         match target_name {
@@ -190,7 +190,7 @@ fn dropzone_and_pickers_card(
         )
         .child(
             text(
-                "Encrypted TLS 1.3 payload streaming  •  Press Ctrl+V outside text fields to quick-share clipboard",
+                "Encrypted TLS 1.3 payload streaming  â€¢  Press Ctrl+V outside text fields to quick-share clipboard",
             )
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
@@ -199,9 +199,9 @@ fn dropzone_and_pickers_card(
         );
 
     let id_files = target_id.clone();
-    let pick_files_btn = Button::new("Choose Files…")
+    let pick_files_btn = Button::new("Choose Filesâ€¦")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SHARE)
         .disabled(!has_target || app.share_view.dialog_open)
         .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -213,9 +213,9 @@ fn dropzone_and_pickers_card(
         .key("share-choose-files");
 
     let id_folder = target_id;
-    let pick_folder_btn = Button::new("Choose Folder…")
+    let pick_folder_btn = Button::new("Choose Folderâ€¦")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .disabled(!has_target || app.share_view.dialog_open)
         .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -228,7 +228,7 @@ fn dropzone_and_pickers_card(
 
     let quick_clip_btn = Button::new("Quick-Share Clipboard")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .help("Share clipboard files, URL, or text immediately (Ctrl+V)")
         .disabled(!has_target)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
@@ -239,7 +239,7 @@ fn dropzone_and_pickers_card(
 
     let open_incoming_btn = Button::new("Open Incoming Folder")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.open_incoming_folder(tx);
@@ -269,7 +269,7 @@ fn dropzone_and_pickers_card(
             .build(k);
         let cancel_batch_btn = Button::new("Cancel Remaining")
             .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::CancelRemainingBatch);
             })
@@ -339,7 +339,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let text_area = TextArea::new(&app.share_view.text_edit)
         .label("Text payload to send to peer")
-        .placeholder("Type or paste text snippet (Ctrl+Enter to send to peer)…")
+        .placeholder("Type or paste text snippet (Ctrl+Enter to send to peer)â€¦")
         .width(None)
         .rows(4)
         .return_inserts_newline(true)
@@ -352,7 +352,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let load_clip_btn = Button::new("Use Local Clipboard")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::ReadLocalClipboard);
         })
@@ -361,7 +361,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let send_text_btn = Button::new("Send Text")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SEND)
         .disabled(!has_target || !text_non_empty)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
@@ -372,7 +372,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let clear_text_btn = Button::new("Clear")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(app.share_view.text_edit.text.is_empty())
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.share_view.clear_text_payload();
@@ -416,7 +416,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let open_url_btn = Button::new("Open URL on Peer")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SEND)
         .disabled(!has_target || !url_valid)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
@@ -427,7 +427,7 @@ fn text_and_url_grid(app: &HandfastApp, k: &Kit, target_id: Option<DeviceId>) ->
 
     let clear_url_btn = Button::new("Clear URL")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(app.share_view.url_edit.text.is_empty())
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.share_view.clear_url_payload();
@@ -550,7 +550,7 @@ fn render_transfer_row(k: &Kit, snapshot: &GuiSnapshot, tr: &TransferSummary) ->
     let cancel_id = tr.transfer_id;
     let cancel_btn = Button::new("Cancel")
         .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .help(format!("Cancel transfer {file_title}"))
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::CancelTransfer {
@@ -591,7 +591,7 @@ fn render_transfer_row(k: &Kit, snapshot: &GuiSnapshot, tr: &TransferSummary) ->
                                 .truncate(),
                         )
                         .child(
-                            text(format!("• {peer_name}"))
+                            text(format!("â€¢ {peer_name}"))
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted)
                                 .truncate(),
@@ -610,7 +610,7 @@ fn history_card(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -> El {
         Some(
             Button::new("Clear History")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                     s.share_view.history.clear();
                 })
@@ -668,7 +668,7 @@ fn history_card(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -> El {
                                     .truncate(),
                             )
                             .child(
-                                text(format!("→ {peer_name}"))
+                                text(format!("â†’ {peer_name}"))
                                     .font(k.ty.text_xsmall)
                                     .color(k.c.text_muted)
                                     .truncate(),

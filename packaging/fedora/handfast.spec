@@ -14,7 +14,7 @@ Conflicts:      handfastd
 
 # Runtime libraries loaded via dlopen() by Rune on Wayland, X11, and Vulkan.
 Requires:       vulkan-loader
-Requires:       wayland-libs-client
+Requires:       libwayland-client
 Requires:       libxcb
 Requires:       libxkbcommon
 Requires:       libxkbcommon-x11

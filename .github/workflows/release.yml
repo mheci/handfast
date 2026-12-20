@@ -179,7 +179,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Install build and RPM packaging dependencies
-        run: dnf install -y git cargo rust gcc vulkan-loader wayland-libs-client libxcb libxkbcommon libxkbcommon-x11 rpm-build
+        run: dnf install -y git cargo rust gcc vulkan-loader libwayland-client libxcb libxkbcommon libxkbcommon-x11 rpm-build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.tag || '' }}

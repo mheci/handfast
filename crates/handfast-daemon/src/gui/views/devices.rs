@@ -1,4 +1,4 @@
-//! View 2: Devices & Pairing Management — incoming & outbound SAS verification,
+//! View 2: Devices & Pairing Management â€” incoming & outbound SAS verification,
 //! paired TLS certificate directory with two-step unpair, custom ping & ring,
 //! search/filter, nearby discovered LAN peers, and `advanced_mode` diagnostics.
 
@@ -111,7 +111,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
 fn search_and_ping_bar(app: &HandfastApp, k: &Kit) -> El {
     let refresh_btn = Button::new("Rescan LAN")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::Refresh);
@@ -128,7 +128,7 @@ fn search_and_ping_bar(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&app.devices_view.search_edit)
                     .label("Filter paired and nearby devices")
-                    .placeholder("Search devices by name, form factor, or Device ID…")
+                    .placeholder("Search devices by name, form factor, or Device IDâ€¦")
                     .width(None)
                     .leading_icon(&glyphs::SEARCH)
                     .clear_button()
@@ -141,7 +141,7 @@ fn search_and_ping_bar(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&app.devices_view.custom_ping_edit)
                     .label("Optional custom ping message")
-                    .placeholder("Optional custom message sent with Ping…")
+                    .placeholder("Optional custom message sent with Pingâ€¦")
                     .width(None)
                     .clear_button()
                     .clear_button_label("Clear custom ping message")
@@ -172,7 +172,7 @@ fn outbound_sas_section(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -> E
 
         let cancel_btn = Button::new("Cancel Request")
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.devices_view.outbound_sas_keys.remove(&key_cancel);
                 if let Ok(parsed) = DeviceId::new(&key_cancel) {
@@ -257,7 +257,7 @@ fn pending_pairings_section(app: &HandfastApp, k: &Kit, pending: &[PairingSummar
 
         let accept_btn = Button::new("Accept & Pin TLS Cert")
             .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Accept pairing from {}", req.device_name))
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PairingDecision {
@@ -271,7 +271,7 @@ fn pending_pairings_section(app: &HandfastApp, k: &Kit, pending: &[PairingSummar
 
         let reject_btn = Button::new("Reject")
             .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Reject pairing from {}", req.device_name))
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PairingDecision {
@@ -343,7 +343,7 @@ fn pending_pairings_section(app: &HandfastApp, k: &Kit, pending: &[PairingSummar
             let fp_copy = req.fingerprint.clone();
             let copy_fp_btn = Button::new("Copy SHA-256")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Copy TLS fingerprint for {}", req.device_name))
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                     tx.copy(fp_copy.clone());
@@ -361,7 +361,7 @@ fn pending_pairings_section(app: &HandfastApp, k: &Kit, pending: &[PairingSummar
                     .flex_wrap()
                     .child(
                         text(format!(
-                            "ID: {}  •  SHA-256: {}",
+                            "ID: {}  â€¢  SHA-256: {}",
                             req.device_id, req.fingerprint
                         ))
                         .font(k.ty.mono)
@@ -476,7 +476,11 @@ fn render_paired_device_row(
         badges = badges.child(widgets::status_pill(k, "Active Target", Tone::Accent));
     }
     if advanced_mode {
-        badges = badges.child(widgets::status_pill(k, "Protocol v8 • TLS 1.3", Tone::Info));
+        badges = badges.child(widgets::status_pill(
+            k,
+            "Protocol v8 â€¢ TLS 1.3",
+            Tone::Info,
+        ));
     }
 
     let mut telemetry_row = row().gap(SPACE_MD).center_y().flex_wrap();
@@ -497,7 +501,7 @@ fn render_paired_device_row(
         }
     } else {
         telemetry_row = telemetry_row.child(
-            text("Certificate pinned • Waiting for LAN reconnection")
+            text("Certificate pinned â€¢ Waiting for LAN reconnection")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         );
@@ -515,7 +519,7 @@ fn render_paired_device_row(
         actions = actions.child(
             Button::new("Set Target")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Select {} as active target", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.select_device(Some(id_target.clone()));
@@ -528,7 +532,7 @@ fn render_paired_device_row(
         .child(
             Button::new("Ping")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(!dev.connected)
                 .help(format!("Send ping to {}", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -545,7 +549,7 @@ fn render_paired_device_row(
         .child(
             Button::new("Ring")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(!dev.connected)
                 .help(format!("Ring {}", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -561,7 +565,7 @@ fn render_paired_device_row(
         .child(
             Button::new("Share Files")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(!dev.connected)
                 .help(format!("Share files with {}", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -573,7 +577,7 @@ fn render_paired_device_row(
         .child(
             Button::new("Plugins")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Configure 31 plugins for {}", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                     s.apply_jump(ViewJump::PluginsFor(id_plugins.clone()), tx);
@@ -588,7 +592,7 @@ fn render_paired_device_row(
             .child(
                 Button::new("Confirm Unpair")
                     .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .help(format!(
                         "Remove trusted TLS certificate pin for {}",
                         dev.device_name
@@ -605,7 +609,7 @@ fn render_paired_device_row(
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                         s.devices_view.confirm_unpair = None;
                     })
@@ -617,7 +621,7 @@ fn render_paired_device_row(
         actions = actions.child(
             Button::new("Unpair")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Unpair {}", dev.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.devices_view.confirm_unpair = Some(id_arm.clone());
@@ -671,7 +675,7 @@ fn render_paired_device_row(
         let id_copy = id_str.clone();
         let copy_id_btn = Button::new("Copy Device ID")
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Copy Device ID for {}", dev.device_name))
             .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                 tx.copy(id_copy.clone());
@@ -735,7 +739,7 @@ fn nearby_unpaired_section(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -
 
     if unpaired.is_empty() {
         let hint = if app.prefs.advanced_mode {
-            "No unpaired peers currently connected on UDP 1716 / TCP 1716–1764. Ensure both devices share the same subnet and UDP/TCP 1716–1764 are permitted in Settings -> Firewall."
+            "No unpaired peers currently connected on UDP 1716 / TCP 1716â€“1764. Ensure both devices share the same subnet and UDP/TCP 1716â€“1764 are permitted in Settings -> Firewall."
         } else {
             "No unpaired KDE Connect devices currently discovered on your LAN. Open the KDE Connect app on your phone on the same Wi-Fi network."
         };
@@ -763,7 +767,7 @@ fn nearby_unpaired_section(app: &HandfastApp, k: &Kit, snapshot: &GuiSnapshot) -
             "Request Pairing"
         })
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(already_requested)
         .help(format!(
             "Send protocol v8 pairing request to {}",

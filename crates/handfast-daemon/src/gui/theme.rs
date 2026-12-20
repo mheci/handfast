@@ -125,6 +125,13 @@ pub const ICON_SEND: Icon = Icon {
     body: r#"<path d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Monochrome inline SVG icon: Close / dismiss cross.
+pub const ICON_CLOSE: Icon = Icon {
+    name: "hf-close",
+    view: 24.0,
+    body: r#"<path d="M18 6 6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Convert [`ThemeMode`] into Rune's window/application [`ColorScheme`].
 #[must_use]
 pub const fn to_color_scheme(mode: ThemeMode) -> ColorScheme {

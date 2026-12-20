@@ -1,7 +1,7 @@
-//! View 7: All-31-Plugins Feature Inclusions & Wire Capability Inspector —
+//! View 7: All-31-Plugins Feature Inclusions & Wire Capability Inspector â€”
 //! global defaults vs per-paired-device override scope, bulk `Enable All Supported`
 //! & `Reset Scope Overrides`, 6 functional category tabs, 5 status filters,
-//! visual-restraint semantic badges (warnings/faults/overrides only — zero
+//! visual-restraint semantic badges (warnings/faults/overrides only â€” zero
 //! redundant green pill clutter), hot-toggled switches, and `advanced_mode`
 //! wire packet drawers.
 
@@ -534,7 +534,7 @@ fn render_scope_and_bulk_card(
     let scope_for_enable = app.plugins_view.scope.clone();
     let enable_all_btn = Button::new("Enable All Supported")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(to_enable.is_empty())
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             let cmds: Vec<WorkerCommand> = to_enable
@@ -564,7 +564,7 @@ fn render_scope_and_bulk_card(
     let scope_for_reset = app.plugins_view.scope.clone();
     let reset_all_btn = Button::new("Reset Scope Overrides")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(overridden_names.is_empty())
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             let cmds: Vec<WorkerCommand> = overridden_names
@@ -590,7 +590,7 @@ fn render_scope_and_bulk_card(
         k,
         if override_count > 0 {
             format!(
-                "{active_count} / {} Enabled • {override_count} Overridden",
+                "{active_count} / {} Enabled â€¢ {override_count} Overridden",
                 all_rows.len()
             )
         } else {
@@ -635,7 +635,7 @@ fn render_filters_card(app: &HandfastApp, k: &Kit) -> El {
     let search = TextInput::new(&app.plugins_view.search_edit)
         .label("Search 31 KDE Connect plugins by name, feature, adapter, or wire packet")
         .placeholder(
-            "Filter plugins by feature, canonical name, OS adapter, or kdeconnect.* packet…",
+            "Filter plugins by feature, canonical name, OS adapter, or kdeconnect.* packetâ€¦",
         )
         .width(None)
         .leading_icon(&glyphs::SEARCH)
@@ -722,7 +722,7 @@ fn render_plugin_row_card(
         right_controls = right_controls.child(
             Button::new("Reset")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Clear override for {title}"))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     let cmd = match &reset_scope {
@@ -754,7 +754,7 @@ fn render_plugin_row_card(
                 "Wire Packets"
             })
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .pressed(packets_expanded)
             .help(format!("Inspect wire packets for {title}"))
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -774,7 +774,7 @@ fn render_plugin_row_card(
         .key(format!("plugin-sw-{}", slot.name))
         .label(format!("Enable {title}"))
         .hide_label()
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!slot.desktop_supported)
         .on_toggle(move |s: &mut HandfastApp| {
             let cmd = match &sw_scope {
@@ -870,7 +870,7 @@ fn render_plugin_row_card(
                 .gap(2.0)
                 .child(
                     text(format!(
-                        "id: {}  •  adapter: {}  •  category: {}",
+                        "id: {}  â€¢  adapter: {}  â€¢  category: {}",
                         slot.name,
                         slot.requirement,
                         PluginCategory::classify(&slot.name).label()

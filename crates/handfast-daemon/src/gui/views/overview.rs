@@ -1,4 +1,4 @@
-//! View 1: Overview Dashboard — operational KPIs, quick peer actions, local TLS
+//! View 1: Overview Dashboard â€” operational KPIs, quick peer actions, local TLS
 //! identity, connected paired device telemetry cards, recent transfers & mirrored
 //! notifications, and `advanced_mode`-gated 31-plugin OS adapter coverage.
 
@@ -90,7 +90,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
         let (title, desc) = match &app.state {
             DaemonState::Unknown => (
                 "Connecting to Handfast",
-                "Querying the local control channel for status and live telemetry…",
+                "Querying the local control channel for status and live telemetryâ€¦",
             ),
             DaemonState::Stopped => (
                 "Handfast is Stopped",
@@ -126,7 +126,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
             .collect();
         let review_btn = Button::new("Review SAS Prompts")
             .variant(ButtonVariant::Warning)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                 s.apply_jump(ViewJump::GoTo(NavView::Devices), tx);
             })
@@ -176,7 +176,7 @@ fn kpi_grid(k: &Kit, status: &DaemonStatus) -> El {
             "Daemon Engine",
             "Running",
             Some(&format!(
-                "v{}  •  PID {}  •  up {}",
+                "v{}  â€¢  PID {}  â€¢  up {}",
                 status.version,
                 status.pid,
                 format_uptime(status.uptime_secs)
@@ -242,7 +242,7 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
     let ping_id = target_id.clone();
     let ping_btn = Button::new("Ping Peer")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SEND)
         .disabled(!has_peer)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -260,7 +260,7 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
     let ring_id = target_id.clone();
     let ring_btn = Button::new("Ring Phone")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!has_peer)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             if let Some(id) = &ring_id {
@@ -275,9 +275,9 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
         .key("overview-quick-ring");
 
     let files_id = target_id.clone();
-    let share_files_btn = Button::new("Share Files…")
+    let share_files_btn = Button::new("Share Filesâ€¦")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SHARE)
         .disabled(!has_peer)
         .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -289,9 +289,9 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
         .key("overview-quick-share-files");
 
     let folder_id = target_id;
-    let share_folder_btn = Button::new("Share Folder…")
+    let share_folder_btn = Button::new("Share Folderâ€¦")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .disabled(!has_peer)
         .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
@@ -304,7 +304,7 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
 
     let clip_btn = Button::new("Share Clipboard")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .help("Push local clipboard files, URL, or text to target peer (Ctrl+V)")
         .disabled(!has_peer)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
@@ -315,7 +315,7 @@ fn quick_actions_card(k: &Kit, active_connected: Option<&PairedDevice>) -> El {
 
     let refresh_btn = Button::new("Refresh Snapshot")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::Refresh);
@@ -342,7 +342,7 @@ fn this_device_card(app: &HandfastApp, k: &Kit, status: &DaemonStatus) -> El {
     let id_summary = &status.identity;
     let open_incoming = Button::new("Open Incoming Folder")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.open_incoming_folder(tx);
@@ -357,7 +357,7 @@ fn this_device_card(app: &HandfastApp, k: &Kit, status: &DaemonStatus) -> El {
         .item("Form Factor", id_summary.device_type.clone())
         .item_mono(
             "Protocol & Port",
-            format!("KDE Connect v8  •  TCP {}", id_summary.tcp_port),
+            format!("KDE Connect v8  â€¢  TCP {}", id_summary.tcp_port),
         )
         .item_mono("Incoming Folder", status.incoming_dir.display().to_string())
         .dividers(true)
@@ -376,7 +376,7 @@ fn this_device_card(app: &HandfastApp, k: &Kit, status: &DaemonStatus) -> El {
             .show_label(true)
             .label("Copy Device ID")
             .copied_label("Copied ID")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .build(k);
 
         let copy_fp = CopyButton::new(fp_str.clone())
@@ -386,7 +386,7 @@ fn this_device_card(app: &HandfastApp, k: &Kit, status: &DaemonStatus) -> El {
             .show_label(true)
             .label("Copy Fingerprint")
             .copied_label("Copied SHA-256")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .build(k);
 
         let crypto_well = widgets::code_well(
@@ -451,7 +451,7 @@ fn connected_peers_card(k: &Kit, snapshot: &GuiSnapshot, selected_device: Option
 
     let manage_btn = Button::new("Manage Devices")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_DEVICES)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.apply_jump(ViewJump::GoTo(NavView::Devices), tx);
@@ -553,7 +553,7 @@ fn render_connected_peer_tile(
         actions = actions.child(
             Button::new("Set Target")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Target {}", peer.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.select_device(Some(id_for_select.clone()));
@@ -566,7 +566,7 @@ fn render_connected_peer_tile(
         .child(
             Button::new("Ping")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Send ping to {}", peer.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.send(WorkerCommand::PluginAction {
@@ -581,7 +581,7 @@ fn render_connected_peer_tile(
         .child(
             Button::new("Ring")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Ring {}", peer.device_name))
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.send(WorkerCommand::PluginAction {
@@ -596,7 +596,7 @@ fn render_connected_peer_tile(
         .child(
             Button::new("Share")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Send files to {}", peer.device_name))
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                     s.apply_jump(ViewJump::ShareFilesFor(id_for_share.clone()), tx);
@@ -607,7 +607,7 @@ fn render_connected_peer_tile(
         .child(
             Button::new("Plugins")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help(format!("Configure 31 plugins for {}", peer.device_name))
                 .on_press(move |s: &mut HandfastApp, tx: &mut Tx| {
                     s.apply_jump(ViewJump::PluginsFor(id_for_plugins.clone()), tx);
@@ -674,7 +674,7 @@ fn recent_activity_grid(
 fn build_recent_transfers_card(k: &Kit, transfers: &[TransferSummary]) -> El {
     let open_share = Button::new("Open Transfers")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.apply_jump(ViewJump::GoTo(NavView::Share), tx);
         })
@@ -745,7 +745,7 @@ fn build_recent_notifications_card(
 ) -> El {
     let open_messaging = Button::new("Open Notifications")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.apply_jump(ViewJump::GoTo(NavView::Messaging), tx);
         })
@@ -798,7 +798,7 @@ fn adapter_coverage_card(k: &Kit, slots: &[PluginSlotStatus]) -> El {
 
     let inspect_btn = Button::new("Inspect All 31 Plugins")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_PLUGINS)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.apply_jump(ViewJump::GoTo(NavView::Plugins), tx);

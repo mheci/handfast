@@ -437,7 +437,7 @@ impl LogViewer {
 
         let refresh_btn = Button::new("Refresh")
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(&theme::ICON_REFRESH)
             .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                 s.log_viewer.request_refresh(true);
@@ -451,13 +451,13 @@ impl LogViewer {
             .show_label(true)
             .label("Copy Visible")
             .copied_label("Copied")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .disabled(visible_count == 0)
             .build(k);
 
         let open_folder_btn = Button::new("Open Data Folder")
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(&glyphs::FOLDER_OPEN)
             .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                 s.open_data_folder(tx);
@@ -467,7 +467,7 @@ impl LogViewer {
         let auto_scroll_switch = Switch::new(viewer.auto_scroll)
             .key("log-auto-scroll-switch")
             .label("Auto-scroll")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_toggle(|s: &mut HandfastApp| {
                 s.log_viewer.auto_scroll = !s.log_viewer.auto_scroll;
             })
@@ -502,7 +502,7 @@ impl LogViewer {
                 col().grow(1.0).min_w(200.0).child(
                     TextInput::new(&viewer.search_edit)
                         .label("Filter daemon logs")
-                        .placeholder("Filter log lines by keyword, plugin, or event…")
+                        .placeholder("Filter log lines by keyword, plugin, or eventâ€¦")
                         .width(None)
                         .leading_icon(&glyphs::SEARCH)
                         .clear_button()
@@ -676,7 +676,7 @@ mod tests {
                 _ => "ERROR",
             };
             big.push_str(&format!(
-                "2026-12-19T20:27:02.000000Z {lvl:>5} line-{idx:04} device=Pixel•αβγ payload=ok\n"
+                "2026-12-19T20:27:02.000000Z {lvl:>5} line-{idx:04} device=Pixelâ€¢Î±Î²Î³ payload=ok\n"
             ));
         }
         std::fs::write(&path, big.as_bytes()).expect("write large log");

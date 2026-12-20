@@ -1,4 +1,4 @@
-//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock —
+//! View 6: Remote Input, Virtual Touchpad, Keyboard, Laser Presenter & Lock â€”
 //! sub-pixel-accumulating virtual touchpad & normalized `[-1000..1000]` laser
 //! presenter canvas, pointer sensitivity slider, mouse buttons/hold/scroll,
 //! slide remote, remote keyboard with sticky `Ctrl`/`Alt`/`Shift`/`Super`
@@ -197,7 +197,7 @@ fn render_mode_and_readiness_bar(
         left = left.child(
             Button::new("Stop Laser Overlay")
                 .variant(ButtonVariant::Warning)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.send(WorkerCommand::PluginAction {
                         device_id: dev_stop.clone(),
@@ -299,7 +299,7 @@ fn render_touchpad_and_slides_card(
         let dev = device_id.clone();
         Button::new(label)
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PluginAction {
                     device_id: dev.clone(),
@@ -315,7 +315,7 @@ fn render_touchpad_and_slides_card(
         let dev = device_id.clone();
         Button::new(label)
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PluginAction {
                     device_id: dev.clone(),
@@ -332,7 +332,7 @@ fn render_touchpad_and_slides_card(
             let dev = device_id.clone();
             Button::new(label)
                 .variant(variant)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     s.send(WorkerCommand::PluginAction {
                         device_id: dev.clone(),
@@ -472,7 +472,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         } else {
             ButtonVariant::Outline
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .pressed(r.ctrl)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.remote_input_view.ctrl = !s.remote_input_view.ctrl;
@@ -486,7 +486,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         } else {
             ButtonVariant::Outline
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .pressed(r.alt)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.remote_input_view.alt = !s.remote_input_view.alt;
@@ -500,7 +500,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         } else {
             ButtonVariant::Outline
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .pressed(r.shift)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.remote_input_view.shift = !s.remote_input_view.shift;
@@ -514,7 +514,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         } else {
             ButtonVariant::Outline
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .pressed(r.super_key)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.remote_input_view.super_key = !s.remote_input_view.super_key;
@@ -524,7 +524,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
 
     let reset_mods_btn = Button::new("Clear Modifiers")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!r.any_modifier_active())
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.remote_input_view.reset_modifiers();
@@ -551,7 +551,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
     let dev_submit = device_id.clone();
     let text_input = TextInput::new(&r.text_input_edit)
         .label("Text string to type on remote peer")
-        .placeholder("Type text or shortcut letter and press Enter to dispatch…")
+        .placeholder("Type text or shortcut letter and press Enter to dispatchâ€¦")
         .width(None)
         .leading_icon(&glyphs::KEYBOARD)
         .clear_button()
@@ -565,7 +565,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
     let dev_send_btn = device_id.clone();
     let send_btn = Button::new("Send Keys")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_SEND)
         .disabled(r.text_input_edit.text.is_empty())
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
@@ -580,7 +580,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         primary_keys = primary_keys.child(
             Button::new(label)
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     dispatch_special_key(s, dev_k.clone(), code);
                 })
@@ -595,7 +595,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
         fn_keys = fn_keys.child(
             Button::new(label)
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                     dispatch_special_key(s, dev_fn.clone(), code);
                 })
@@ -622,7 +622,7 @@ fn render_remote_keyboard_card(app: &HandfastApp, k: &Kit, device_id: &DeviceId)
     widgets::section_card(
         k,
         "Remote Keyboard & Special Keys",
-        Some("Send UTF-8 text, sticky modifier combinations, navigation keys, and F1–F12"),
+        Some("Send UTF-8 text, sticky modifier combinations, navigation keys, and F1â€“F12"),
         None,
         body,
     )
@@ -633,7 +633,7 @@ fn render_bigscreen_dpad_card(k: &Kit, device_id: &DeviceId) -> El {
         let dev = device_id.clone();
         Button::new(label)
             .variant(variant)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.send(WorkerCommand::PluginAction {
                     device_id: dev.clone(),
@@ -715,7 +715,7 @@ fn render_screen_lock_card(k: &Kit, device_id: &DeviceId, peer_locked: Option<bo
     let dev_lock = device_id.clone();
     let lock_btn = Button::new("Lock Remote Screen")
         .variant(ButtonVariant::Warning)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::LOCK)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
@@ -730,7 +730,7 @@ fn render_screen_lock_card(k: &Kit, device_id: &DeviceId, peer_locked: Option<bo
     let dev_unlock = device_id.clone();
     let unlock_btn = Button::new("Request Unlock")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::PluginAction {
                 device_id: dev_unlock.clone(),

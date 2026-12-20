@@ -348,7 +348,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     if app.settings_view.restart_required {
         let restart_btn = Button::new("Restart Daemon Now")
             .variant(ButtonVariant::Warning)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                 s.settings_view.restart_required = false;
                 s.send(WorkerCommand::Restart);
@@ -376,7 +376,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     } else {
         let enable_logs_btn = Button::new("Enable Advanced Logs")
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                 s.toggle_advanced_mode();
             })
@@ -402,7 +402,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
     let Some(snapshot) = running_snapshot(&app.state) else {
         let start_btn = Button::new("Start Daemon")
             .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut HandfastApp, _tx: &mut Tx| s.send(WorkerCommand::Start))
             .build(k)
             .key("settings-cfg-start-daemon");
@@ -428,7 +428,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
     let snap_cfg = snapshot.config.clone();
     let revert_btn = Button::new("Revert")
         .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!draft.dirty)
         .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
             s.settings_view.draft.load_from(&snap_cfg);
@@ -438,7 +438,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
 
     let save_btn = Button::new("Save & Apply")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(!draft.dirty)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             let config = s.settings_view.draft.to_save_request();
@@ -485,9 +485,9 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             ),
         )
         .child(
-            Button::new("Browse Downloads…")
+            Button::new("Browse Downloadsâ€¦")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&glyphs::FOLDER_OPEN)
                 .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                     s.pick_settings_folder(false, tx);
@@ -498,7 +498,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
         .child(
             Button::new("Open Downloads")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                     s.open_incoming_folder(tx);
                 })
@@ -515,7 +515,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             col().grow(1.0).min_w(220.0).child(
                 TextInput::new(&draft.contacts_directory_edit)
                     .label("Contacts vCard directory")
-                    .placeholder("Optional local .vcf folder for [contacts] export…")
+                    .placeholder("Optional local .vcf folder for [contacts] exportâ€¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| {
                         &mut s.settings_view.draft.contacts_directory_edit
@@ -527,9 +527,9 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
             ),
         )
         .child(
-            Button::new("Browse vCard Folder…")
+            Button::new("Browse vCard Folderâ€¦")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&glyphs::FOLDER_OPEN)
                 .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                     s.pick_settings_folder(true, tx);
@@ -540,7 +540,7 @@ fn render_daemon_config_card(app: &HandfastApp, k: &Kit) -> El {
         .child(
             Button::new("Clear vCard Path")
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .disabled(draft.contacts_directory_edit.text.trim().is_empty())
                 .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                     s.settings_view.draft.set_contacts_dir_path(None);
@@ -649,7 +649,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
 
         let remove_btn = Button::new("Remove")
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .help(format!("Remove command {}", row_edit.name_edit.text))
             .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                 s.settings_view.draft.remove_run_command(idx);
@@ -679,7 +679,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().w(120.0).child(
                 TextInput::new(&draft.new_cmd_key_edit)
                     .label("New RunCommand key")
-                    .placeholder("New key…")
+                    .placeholder("New keyâ€¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_key_edit)
                     .build(k),
@@ -689,7 +689,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(1.0).min_w(150.0).child(
                 TextInput::new(&draft.new_cmd_name_edit)
                     .label("New RunCommand display name")
-                    .placeholder("Display name…")
+                    .placeholder("Display nameâ€¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_name_edit)
                     .build(k),
@@ -699,16 +699,16 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(2.0).min_w(200.0).child(
                 TextInput::new(&draft.new_cmd_command_edit)
                     .label("New RunCommand executable and args")
-                    .placeholder("Direct executable + args (no shell)…")
+                    .placeholder("Direct executable + args (no shell)â€¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_cmd_command_edit)
                     .build(k),
             ),
         )
         .child(
-            Button::new("Pick Exe…")
+            Button::new("Pick Exeâ€¦")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
                     s.pick_run_command_executable(tx);
                 })
@@ -718,7 +718,7 @@ fn render_run_commands_editor(k: &Kit, draft: &ConfigDraft) -> El {
         .child(
             Button::new("Add Command")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                     if let Err(msg) = s.settings_view.draft.commit_new_run_command() {
                         s.toasts.warning(msg);
@@ -750,7 +750,7 @@ fn render_send_notifications_editor(k: &Kit, draft: &ConfigDraft) -> El {
             chips = chips.child(
                 Button::new(format!("Remove {app_name}"))
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut HandfastApp, _tx: &mut Tx| {
                         s.settings_view.draft.remove_notification_app(idx);
                     })
@@ -769,7 +769,7 @@ fn render_send_notifications_editor(k: &Kit, draft: &ConfigDraft) -> El {
             col().grow(1.0).min_w(200.0).child(
                 TextInput::new(&draft.new_notif_app_edit)
                     .label("Desktop app name to allowlist for notification forwarding")
-                    .placeholder("Add desktop app name (e.g. Firefox, Slack, Thunderbird)…")
+                    .placeholder("Add desktop app name (e.g. Firefox, Slack, Thunderbird)â€¦")
                     .width(None)
                     .on_edit(|s: &mut HandfastApp| &mut s.settings_view.draft.new_notif_app_edit)
                     .on_submit(|s: &mut HandfastApp, _tx: &mut Tx| {
@@ -781,7 +781,7 @@ fn render_send_notifications_editor(k: &Kit, draft: &ConfigDraft) -> El {
         .child(
             Button::new("Allowlist App")
                 .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
                     let _ = s.settings_view.draft.add_notification_app();
                 })
@@ -823,7 +823,7 @@ fn render_gui_prefs_card(app: &HandfastApp, k: &Kit) -> El {
 
     let open_data_btn = Button::new("Open Data Folder")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::FOLDER_OPEN)
         .on_press(|s: &mut HandfastApp, tx: &mut Tx| {
             s.open_data_folder(tx);
@@ -990,7 +990,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
         None => ("Not Queried", Tone::Neutral),
     };
     let (fw_label, fw_tone) = match info.firewall_present {
-        Some(true) => ("Ports 1716–1764 Open", Tone::Success),
+        Some(true) => ("Ports 1716â€“1764 Open", Tone::Success),
         Some(false) => ("Firewall Rules Missing", Tone::Warning),
         None => ("Firewall Unmanaged", Tone::Neutral),
     };
@@ -1004,7 +1004,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
 
     let refresh_btn = Button::new("Check Service & Firewall")
         .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&theme::ICON_REFRESH)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::QueryService);
@@ -1014,7 +1014,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
 
     let install_btn = Button::new("Install User Service")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::InstallService);
         })
@@ -1023,7 +1023,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
 
     let uninstall_btn = Button::new("Remove User Service")
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
             s.send(WorkerCommand::UninstallService);
         })
@@ -1060,7 +1060,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
             .show_label(true)
             .label("Copy Firewall Commands")
             .copied_label("Copied Commands")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .build(k);
 
         body = body.child(widgets::code_well(
@@ -1086,7 +1086,7 @@ fn render_service_and_firewall_card(app: &HandfastApp, k: &Kit) -> El {
     widgets::section_card(
         k,
         "Session Autostart & Linux Firewall",
-        Some("Manage ~/.config/systemd/user/handfast.service and UDP/TCP 1716–1764 rules"),
+        Some("Manage ~/.config/systemd/user/handfast.service and UDP/TCP 1716â€“1764 rules"),
         Some(badges),
         body,
     )
@@ -1104,12 +1104,12 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
         && !sv.applying_update;
 
     let check_btn = Button::new(if sv.checking_updates {
-        "Checking Releases…"
+        "Checking Releasesâ€¦"
     } else {
         "Check for Updates"
     })
     .variant(ButtonVariant::Neutral)
-    .control_size(ControlSize::Small)
+    .control_size(ControlSize::Regular)
     .disabled(sv.checking_updates || sv.applying_update)
     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
         s.settings_view.checking_updates = true;
@@ -1119,12 +1119,12 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
     .key("settings-check-updates");
 
     let apply_btn = Button::new(if sv.applying_update {
-        "Verifying SHA-256 & Applying…"
+        "Verifying SHA-256 & Applyingâ€¦"
     } else {
         "Download, Verify & Install"
     })
     .variant(ButtonVariant::Submit)
-    .control_size(ControlSize::Small)
+    .control_size(ControlSize::Regular)
     .disabled(!can_apply)
     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
         s.settings_view.applying_update = true;
@@ -1225,12 +1225,12 @@ fn render_doctor_card(app: &HandfastApp, k: &Kit) -> El {
     });
 
     let run_btn = Button::new(if sv.running_doctor {
-        "Running Doctor…"
+        "Running Doctorâ€¦"
     } else {
         "Run Doctor"
     })
     .variant(ButtonVariant::Neutral)
-    .control_size(ControlSize::Small)
+    .control_size(ControlSize::Regular)
     .disabled(sv.running_doctor)
     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
         s.request_redacted_diagnostics(false, false);
@@ -1240,7 +1240,7 @@ fn render_doctor_card(app: &HandfastApp, k: &Kit) -> El {
 
     let copy_diag_btn = Button::new("Copy Redacted Diagnostics")
         .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(&glyphs::COPY)
         .disabled(sv.running_doctor)
         .help("Run doctor and copy PII-scrubbed Markdown report (redacts IPs, IDs, SHA-256, SFTP secrets, phones, and $HOME)")
@@ -1252,7 +1252,7 @@ fn render_doctor_card(app: &HandfastApp, k: &Kit) -> El {
 
     let compact_btn = Button::new("Compact Store (Offline)")
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .disabled(sv.running_doctor || daemon_running)
         .help(if daemon_running {
             "Stop the daemon before compacting state.db"
@@ -1282,7 +1282,7 @@ fn render_doctor_card(app: &HandfastApp, k: &Kit) -> El {
             .show_label(true)
             .label("Copy Last Report")
             .copied_label("Copied Markdown")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .build(k);
         actions = actions.child(copy_cached);
     }
@@ -1385,7 +1385,7 @@ fn setting_toggle_row(
         .key(key)
         .label(title.to_owned())
         .hide_label()
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .on_toggle(on_toggle)
         .build(k);
 

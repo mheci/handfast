@@ -1494,7 +1494,7 @@ impl HandfastApp {
         let has_incoming = running_status(&self.state).is_some();
         let open_incoming_btn = Button::new("Open Incoming Downloads")
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .icon(&glyphs::FOLDER_OPEN)
             .disabled(!has_incoming)
             .on_press(|app: &mut Self, tx: &mut Tx| {
@@ -1532,7 +1532,7 @@ impl HandfastApp {
             leading = leading.child(
                 Button::new("Start Daemon")
                     .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .on_press(|app: &mut Self, _tx: &mut Tx| app.request_start_daemon())
                     .build(k)
                     .key("toolbar-start-daemon"),
@@ -1542,7 +1542,7 @@ impl HandfastApp {
                 .child(
                     Button::new("Stop")
                         .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .on_press(|app: &mut Self, _tx: &mut Tx| app.request_stop_daemon())
                         .build(k)
                         .key("toolbar-stop-daemon"),
@@ -1550,7 +1550,7 @@ impl HandfastApp {
                 .child(
                     Button::new("Restart")
                         .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .on_press(|app: &mut Self, _tx: &mut Tx| app.request_restart_daemon())
                         .build(k)
                         .key("toolbar-restart-daemon"),
@@ -1562,7 +1562,7 @@ impl HandfastApp {
                 .label("Refresh daemon snapshot")
                 .help("Refresh daemon snapshot (Ctrl+R / F5)")
                 .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|app: &mut Self, _tx: &mut Tx| {
                     app.send(WorkerCommand::Refresh);
                     app.log_viewer.request_refresh(true);
@@ -1583,7 +1583,7 @@ impl HandfastApp {
                     let bat = device_telemetry(snapshot, &dev.device_id)
                         .and_then(|t| t.battery.as_ref())
                         .and_then(|b| b.charge)
-                        .map_or_else(String::new, |pct| format!(" • {pct}%"));
+                        .map_or_else(String::new, |pct| format!(" â€¢ {pct}%"));
                     let state_word = if dev.connected { "online" } else { "offline" };
                     option_storage.push((
                         dev.device_id.to_string(),
@@ -1598,7 +1598,7 @@ impl HandfastApp {
 
                 let sel = Select::options("toolbar-target-peer", &opts)
                     .current(active_id)
-                    .placeholder("Select peer…")
+                    .placeholder("Select peerâ€¦")
                     .label("Target paired device")
                     .width(230.0)
                     .open_state(&self.peer_select_state, |app: &mut Self| {
@@ -1623,7 +1623,7 @@ impl HandfastApp {
         let adv_switch = Switch::new(self.prefs.advanced_mode)
             .key("toolbar-advanced-switch")
             .label("Advanced")
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_toggle(|app: &mut Self| {
                 app.toggle_advanced_mode();
             })
@@ -1658,7 +1658,7 @@ impl HandfastApp {
             trailing = trailing.child(
                 Button::new("Hide")
                     .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .help("Minimize window into the system tray")
                     .on_press(|app: &mut Self, _tx: &mut Tx| {
                         app.set_window_visible(false);
@@ -1671,7 +1671,7 @@ impl HandfastApp {
         trailing = trailing.child(
             Button::new("Quit")
                 .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .help("Quit Handfast")
                 .on_press(|app: &mut Self, tx: &mut Tx| {
                     app.request_quit(Some(tx));
@@ -1973,6 +1973,7 @@ mod tests {
     };
     use rune::Env;
 
+    use self::views::media::MediaSection;
     use self::views::messaging::MessagingTab;
     use self::worker::{daemon_command, reduce_snapshot, reduce_status, snapshot_from_status};
 
@@ -2814,7 +2815,7 @@ mod tests {
             ThemeMode::Dark,
             true,
         )
-        .headless_runtime((1180.0, 780.0), Env::new(true, 1.0));
+        .headless_runtime((1180.0, 2800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         while cmd_rx.try_recv().is_ok() {}
 
@@ -2988,6 +2989,8 @@ mod tests {
                 quiet: false,
             })
         );
+        rt.state.media_view.section = MediaSection::Sftp;
+        rt.frame(0.016);
         rt.click("sftp-load-creds");
         assert_eq!(
             cmd_rx.try_recv(),
@@ -2995,6 +2998,8 @@ mod tests {
                 device_id: dev.clone(),
             })
         );
+        rt.state.media_view.section = MediaSection::Contacts;
+        rt.frame(0.016);
         rt.click("contacts-sync-btn");
         assert_eq!(
             cmd_rx.try_recv(),
