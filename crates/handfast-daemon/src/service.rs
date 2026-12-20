@@ -470,7 +470,7 @@ impl<'a> Service<'a> {
         self.succeeds("schtasks", &["/Query", "/TN", TASK_NAME])
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     fn installed_windows(&self) -> bool {
         self.succeeds("reg.exe", &["query", RUN_REGISTRY_KEY, "/v", TASK_NAME])
             || self.task_installed_windows()

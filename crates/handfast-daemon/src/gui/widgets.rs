@@ -1,294 +1,437 @@
-//! Reusable enterprise UI components for the Handfast desktop client.
+//! Reusable Rune + `rune_kit` UI components for the Handfast Linux desktop client.
 //!
-//! Includes styled card containers, semantic status pills, battery charge gauges
-//! with charging indicators, cellular signal-strength bars, an auto-expiring
-//! toast notification stack, a search/filter input with clear button, empty-state
-//! placeholder cards, and an interactive sub-pixel-accumulating Virtual Touchpad
-//! canvas for remote pointer and scroll control.
+//! Includes the flame brand emblem (`flame_brand_mark`) and pure-Rust RGBA8 PNG
+//! encoder (`encode_rgba_png`) for native Wayland/X11 window icons, semantic
+//! status pills, KPI metric cards, section cards, tinted callouts, accessible
+//! vector battery gauges and cellular signal bars, empty-state cards, an
+//! auto-expiring `ToastManager` backed by `rune_kit::ToastRegion`, and an
+//! interactive sub-pixel-accumulating `virtual_touchpad` for remote input and
+//! laser presentation pointer steering.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, InnerResponse, Layout,
-    Margin, Order, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle,
-    Ui, Vec2,
+use rune::{
+    col, el, icon, row, svg_rgba_with_options, text, Align, Cursor, Drag, El, Phase, Pixels,
+    PointerPress, SurfaceFit, SvgRasterOptions, Tx,
 };
+use rune_kit::{Callout, Kit, Toast as KitToast, ToastRegion};
+
+use crate::icon::{self, RgbaImage};
 
 use super::theme::{
-    self, Palette, Tone, CARD_CORNER_RADIUS, CARD_PADDING, COMPACT_CARD_PADDING,
-    CONTROL_CORNER_RADIUS, PILL_CORNER_RADIUS, SPACE_MD, SPACE_SM, SPACE_XS,
-    TOUCHPAD_CORNER_RADIUS,
+    self, Tone, CARD_RADIUS, CONTROL_RADIUS, PILL_RADIUS, SPACE_MD, SPACE_SM, SPACE_XS,
+    TOUCHPAD_RADIUS,
 };
 
 /// Maximum number of simultaneous toasts kept on screen.
 pub const MAX_TOASTS: usize = 5;
 
-/// Standard enterprise card [`Frame`] (`1px` subtle hairline border, rounded corners).
-pub fn card_frame(palette: &Palette) -> Frame {
-    Frame::new()
-        .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
-        .corner_radius(CornerRadius::same(CARD_CORNER_RADIUS))
-        .inner_margin(Margin::same(CARD_PADDING))
+/// Embedded Handfast flame brand SVG (`packaging/linux/handfast.svg`).
+const HANDFAST_FLAME_SVG: &[u8] = include_bytes!("../../../../packaging/linux/handfast.svg");
+
+/// Rasterize the Handfast flame brand SVG into GPU/CPU-ready [`Pixels`], falling
+/// back to the procedural supersampled renderer if SVG decoding ever fails.
+#[must_use]
+pub fn load_flame_brand_pixels(size: u32) -> Pixels {
+    let target = size.max(16);
+    if let Ok((w, h, rgba)) =
+        svg_rgba_with_options(HANDFAST_FLAME_SVG, &SvgRasterOptions::new(target))
+    {
+        if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+            return Pixels::from_rgba(w, h, rgba);
+        }
+    }
+    let fallback = icon::render_app_icon(target);
+    Pixels::from_rgba(fallback.width, fallback.height, fallback.rgba)
 }
 
-/// Compact card [`Frame`] for KPI tiles and dense list items.
-pub fn compact_card_frame(palette: &Palette) -> Frame {
-    Frame::new()
-        .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
-        .corner_radius(CornerRadius::same(CARD_CORNER_RADIUS))
-        .inner_margin(Margin::same(COMPACT_CARD_PADDING))
+/// Render the Handfast flame brand emblem at `size x size` logical points.
+#[must_use]
+pub fn flame_brand_mark(logo: &Pixels, size: f32) -> El {
+    el().size(size, size)
+        .pixels_fit(logo, SurfaceFit::Fit)
+        .a11y_hidden()
 }
 
-/// Semantic callout / alert card [`Frame`] tinted with `tone`.
-pub fn tinted_card_frame(palette: &Palette, tone: Tone) -> Frame {
-    let token = palette.token(tone);
-    Frame::new()
-        .fill(token.bg)
-        .stroke(Stroke::new(1.0, token.border))
-        .corner_radius(CornerRadius::same(CARD_CORNER_RADIUS))
-        .inner_margin(Margin::same(CARD_PADDING))
+/// Encode a straight-alpha [`RgbaImage`] into a valid, standards-compliant RGBA8
+/// PNG container using stored DEFLATE blocks (zero external dependencies, zero `unsafe`),
+/// suitable for `rune::set_app_icon` on Wayland (`xdg-toplevel-icon-v1`) and X11 (`_NET_WM_ICON`).
+#[must_use]
+pub fn encode_rgba_png(img: &RgbaImage) -> Vec<u8> {
+    let width = img.width;
+    let height = img.height;
+    let row_bytes = (width as usize).saturating_mul(4);
+    let expected_len = row_bytes.saturating_mul(height as usize);
+    if width == 0 || height == 0 || img.rgba.len() != expected_len {
+        return Vec::new();
+    }
+
+    // Raw PNG scanlines: 1 filter-type byte (0 = None) + width * 4 RGBA bytes per row.
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0u8);
+        let start = y * row_bytes;
+        raw.extend_from_slice(&img.rgba[start..start + row_bytes]);
+    }
+
+    // Wrap raw scanlines in a zlib stream (CMF=0x78, FLG=0x01) with stored DEFLATE blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 2) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let chunks: Vec<&[u8]> = if raw.is_empty() {
+        vec![&[]]
+    } else {
+        raw.chunks(65_535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(u8::from(is_last));
+        let len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
+        let nlen = !len;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth = 8
+    ihdr[9] = 6; // color type = 6 (RGBA)
+    ihdr[10] = 0; // compression = deflate
+    ihdr[11] = 0; // filter = adaptive
+    ihdr[12] = 0; // interlace = none
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &zlib);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    png
 }
 
-/// Render `add_contents` inside a standard enterprise card container.
-pub fn show_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-    let palette = Palette::for_ui(ui);
-    card_frame(&palette).show(ui, add_contents)
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
-/// Render `add_contents` inside a semantically tinted callout card container.
-pub fn show_tinted_card<R>(
-    ui: &mut Ui,
-    tone: Tone,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> InnerResponse<R> {
-    let palette = Palette::for_ui(ui);
-    tinted_card_frame(&palette, tone).show(ui, add_contents)
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
 }
 
-/// Render a card title row with optional subtitle on the left and actions/badges on the right.
-pub fn card_header(
-    ui: &mut Ui,
-    title: &str,
-    subtitle: Option<&str>,
-    right_ui: impl FnOnce(&mut Ui),
-) {
-    let palette = Palette::for_ui(ui);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(theme::card_title(&palette, title));
-            if let Some(sub) = subtitle {
-                ui.label(theme::muted_text(&palette, sub));
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), right_ui);
-    });
-}
-
-/// Render a compact KPI metric card for dashboard summaries.
-pub fn metric_card(ui: &mut Ui, label: &str, value: &str, detail: Option<&str>, tone: Tone) {
-    let palette = Palette::for_ui(ui);
-    let token = palette.token(tone);
-    compact_card_frame(&palette).show(ui, |ui| {
-        ui.set_min_width(136.0);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.5, token.fg);
-                ui.label(theme::muted_text(&palette, label));
-            });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(value)
-                    .size(18.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            if let Some(extra) = detail {
-                ui.label(theme::muted_text(&palette, extra));
-            }
-        });
-    });
-}
-
-/// High-emphasis primary action button filled with the brand teal accent.
-pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
-    let palette = Palette::for_ui(ui);
-    let button = egui::Button::new(RichText::new(label).strong().color(palette.on_accent))
-        .fill(palette.accent_button_fill)
-        .stroke(Stroke::new(1.0, palette.border_focus))
-        .corner_radius(CornerRadius::same(CONTROL_CORNER_RADIUS));
-    ui.add(button)
-}
-
-/// Destructive / danger action button styled with rose semantic tokens.
-pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    let palette = Palette::for_ui(ui);
-    let button = egui::Button::new(RichText::new(label).strong().color(palette.danger.fg))
-        .fill(palette.danger.bg)
-        .stroke(Stroke::new(1.0, palette.danger.border))
-        .corner_radius(CornerRadius::same(CONTROL_CORNER_RADIUS));
-    ui.add(button)
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Render a capsule status badge/pill with a semantic status dot and strong label.
-pub fn status_pill(ui: &mut Ui, label: &str, tone: Tone) -> Response {
-    let palette = Palette::for_ui(ui);
-    let token = palette.token(tone);
-    Frame::new()
-        .fill(token.bg)
-        .stroke(Stroke::new(1.0, token.border))
-        .corner_radius(CornerRadius::same(PILL_CORNER_RADIUS))
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.0, token.fg);
-                ui.label(
-                    RichText::new(label)
-                        .text_style(TextStyle::Small)
-                        .strong()
-                        .color(token.fg),
-                );
-            });
-        })
-        .response
+#[must_use]
+pub fn status_pill(k: &Kit, label: impl Into<String>, tone: Tone) -> El {
+    let sc = theme::tone_colors(k, tone);
+    row()
+        .h(22.0)
+        .px(9.0)
+        .gap(6.0)
+        .center_y()
+        .radius(PILL_RADIUS)
+        .fill(sc.bg)
+        .border(1.0, sc.border)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(sc.icon).a11y_hidden())
+        .child(text(label.into()).font(k.ty.small_medium).color(sc.fg))
 }
 
-/// Render a vector battery gauge bar (`0..=100%` or unknown) with a charging bolt indicator.
-pub fn battery_gauge(ui: &mut Ui, charge: Option<i32>, charging: bool) -> Response {
-    let palette = Palette::for_ui(ui);
+/// Render a responsive KPI metric card for dashboard summaries.
+#[must_use]
+pub fn kpi_card(
+    k: &Kit,
+    label: &str,
+    value: impl Into<String>,
+    detail: Option<&str>,
+    tone: Tone,
+) -> El {
+    let sc = theme::tone_colors(k, tone);
+    let mut card = col()
+        .min_w(168.0)
+        .padding(14.0)
+        .gap(4.0)
+        .radius(CARD_RADIUS)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(7.0, 7.0).radius(3.5).fill(sc.icon).a11y_hidden())
+                .child(
+                    text(label.to_owned())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(
+            text(value.into())
+                .font(theme::heading_lg(k))
+                .color(k.c.text_base),
+        );
+
+    if let Some(extra) = detail {
+        card = card.child(
+            text(extra.to_owned())
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    card
+}
+
+/// Render a standard elevated section card with a header row (title, optional subtitle,
+/// optional trailing action/badge row) and body content.
+#[must_use]
+pub fn section_card(
+    k: &Kit,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<El>,
+    body: El,
+) -> El {
+    let mut heading = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+        text(title.to_owned())
+            .font(theme::card_title_style(k))
+            .color(k.c.text_base)
+            .wrap(),
+    );
+    if let Some(sub) = subtitle {
+        heading = heading.child(
+            text(sub.to_owned())
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    let mut header = row().w_full().gap(SPACE_MD).items_center().child(heading);
+    if let Some(right) = trailing {
+        header = header.child(right);
+    }
+
+    col()
+        .w_full()
+        .padding(16.0)
+        .gap(SPACE_MD)
+        .radius(CARD_RADIUS)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(header)
+        .child(body)
+}
+
+/// Render a semantically tinted callout banner (`Success`, `Warning`, `Danger`, `Info`, `Neutral`, `Accent`).
+#[must_use]
+pub fn tinted_callout(
+    k: &Kit,
+    tone: Tone,
+    title: &str,
+    description: &str,
+    action: Option<El>,
+) -> El {
+    let mut callout = match tone {
+        Tone::Success => Callout::success(),
+        Tone::Warning => Callout::warning(),
+        Tone::Danger => Callout::danger(),
+        Tone::Info | Tone::Accent => Callout::info(),
+        Tone::Neutral => Callout::neutral(),
+    }
+    .title(title.to_owned())
+    .description(description.to_owned())
+    .role(if tone == Tone::Danger {
+        "alert"
+    } else {
+        "status"
+    });
+
+    if let Some(act) = action {
+        callout = callout.action(act);
+    }
+    callout.build(k)
+}
+
+/// Render an accessible vector battery gauge (`0..=100%` or unknown) with a charging indicator.
+#[must_use]
+pub fn battery_gauge(k: &Kit, charge: Option<i32>, charging: bool) -> El {
     let clamped = charge.map(|pct| pct.clamp(0, 100));
     let tone = theme::battery_tone(clamped, charging);
-    let token = palette.token(tone);
+    let sc = theme::tone_colors(k, tone);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (icon_rect, _) = ui.allocate_exact_size(vec2(32.0, 14.0), Sense::hover());
-        let painter = ui.painter();
+    let (display_label, a11y_label) = match (clamped, charging) {
+        (Some(pct), true) => (
+            format!("{pct}% Charging"),
+            format!("Battery {pct} percent, charging"),
+        ),
+        (Some(pct), false) => (format!("{pct}%"), format!("Battery {pct} percent")),
+        (None, true) => ("Charging".to_string(), "Battery charging".to_string()),
+        (None, false) => (
+            "No data".to_string(),
+            "Battery level unavailable".to_string(),
+        ),
+    };
 
-        let body_rect = Rect::from_min_size(
-            pos2(icon_rect.left(), icon_rect.center().y - 6.0),
-            vec2(27.0, 12.0),
+    let outline = if charging { sc.fg } else { k.c.border_strong };
+    let inner_max = 22.0_f32;
+    let fill_w = clamped.map_or(0.0, |pct| {
+        (inner_max * (pct as f32 / 100.0)).clamp(0.0, inner_max)
+    });
+
+    let mut body = row()
+        .size(28.0, 13.0)
+        .padding(2.0)
+        .center_y()
+        .radius(3.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, outline)
+        .a11y_hidden();
+    if fill_w >= 1.0 {
+        body = body.child(el().w(fill_w).h_full().radius(1.5).fill(sc.fg));
+    }
+
+    let nub = el().size(2.5, 6.0).radius(1.0).fill(outline).a11y_hidden();
+
+    let label_color = if clamped.is_some() || charging {
+        sc.fg
+    } else {
+        k.c.text_muted
+    };
+
+    let mut gauge = row()
+        .gap(6.0)
+        .center_y()
+        .role("img")
+        .label(a11y_label)
+        .child(
+            row()
+                .gap(1.5)
+                .center_y()
+                .a11y_hidden()
+                .child(body)
+                .child(nub),
         );
-        let nub_rect = Rect::from_min_size(
-            pos2(body_rect.right() + 1.0, icon_rect.center().y - 3.0),
-            vec2(2.5, 6.0),
-        );
 
-        let outline_color = if charging {
-            token.fg
-        } else {
-            palette.border_strong
-        };
-        painter.rect(
-            body_rect,
-            CornerRadius::same(3),
-            palette.bg_input,
-            Stroke::new(1.0, outline_color),
-            StrokeKind::Inside,
-        );
-        painter.rect_filled(nub_rect, CornerRadius::same(1), outline_color);
+    if charging {
+        gauge = gauge.child(icon(&theme::ICON_BOLT, 12.0).color(sc.fg).a11y_hidden());
+    }
 
-        if let Some(pct) = clamped {
-            let inner_max = (body_rect.width() - 4.0).max(0.0);
-            let fill_w = (inner_max * (pct as f32 / 100.0)).clamp(0.0, inner_max);
-            if fill_w > 0.5 {
-                let fill_rect = Rect::from_min_size(
-                    pos2(body_rect.left() + 2.0, body_rect.top() + 2.0),
-                    vec2(fill_w, (body_rect.height() - 4.0).max(0.0)),
-                );
-                painter.rect_filled(fill_rect, CornerRadius::same(2), token.fg);
-            }
-        }
-
-        if charging {
-            // Crisp vector charging bolt over the battery center.
-            let c = body_rect.center();
-            let bolt_stroke = Stroke::new(1.5, palette.bg_canvas);
-            let bolt_fg = Stroke::new(1.2, palette.text_primary);
-            let p1 = pos2(c.x + 1.5, c.y - 4.2);
-            let p2 = pos2(c.x - 2.0, c.y + 0.3);
-            let p3 = pos2(c.x + 1.2, c.y - 0.3);
-            let p4 = pos2(c.x - 1.5, c.y + 4.2);
-            for stroke in [bolt_stroke, bolt_fg] {
-                painter.line_segment([p1, p2], stroke);
-                painter.line_segment([p2, p3], stroke);
-                painter.line_segment([p3, p4], stroke);
-            }
-        }
-
-        let label = match (clamped, charging) {
-            (Some(pct), true) => format!("{pct}% Charging"),
-            (Some(pct), false) => format!("{pct}%"),
-            (None, true) => "Charging".to_string(),
-            (None, false) => "No data".to_string(),
-        };
-        let label_color = if clamped.is_some() || charging {
-            token.fg
-        } else {
-            palette.text_muted
-        };
-        ui.label(
-            RichText::new(label)
-                .text_style(TextStyle::Small)
-                .strong()
-                .color(label_color),
-        );
-    })
-    .response
+    gauge.child(
+        text(display_label)
+            .font(k.ty.small_medium)
+            .color(label_color)
+            .a11y_hidden(),
+    )
 }
 
-/// Render a 4-bar cellular signal strength indicator (`0..=4` active bars) plus network type badge.
-pub fn signal_bars(ui: &mut Ui, strength: i32, network_type: Option<&str>) -> Response {
-    let palette = Palette::for_ui(ui);
+/// Render an accessible 4-bar cellular signal strength indicator (`0..=4` active bars) plus network badge.
+#[must_use]
+pub fn signal_bars(k: &Kit, strength: i32, network_type: Option<&str>) -> El {
     let active_bars = theme::clamp_signal_bars(strength);
     let tone = theme::signal_tone(strength);
-    let token = palette.token(tone);
+    let sc = theme::tone_colors(k, tone);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (bars_rect, _) = ui.allocate_exact_size(vec2(19.0, 14.0), Sense::hover());
-        let painter = ui.painter();
+    let net_text = match network_type.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(kind) => kind.to_owned(),
+        None if active_bars == 0 => "No Signal".to_owned(),
+        None => "Cellular".to_owned(),
+    };
+    let a11y_label = format!("Signal {active_bars} of 4 bars, {net_text}");
 
-        let bar_heights = [4.0_f32, 7.0, 10.0, 13.0];
-        let bar_width = 3.2_f32;
-        let gap = 1.8_f32;
-
-        for (idx, height) in bar_heights.into_iter().enumerate() {
-            let x = bars_rect.left() + idx as f32 * (bar_width + gap);
-            let rect = Rect::from_min_size(
-                pos2(x, bars_rect.bottom() - height),
-                vec2(bar_width, height),
-            );
-            let fill = if (idx as u8) < active_bars {
-                token.fg
-            } else {
-                palette.border_strong
-            };
-            painter.rect_filled(rect, CornerRadius::same(1), fill);
-        }
-
-        let net_text = match network_type.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(kind) => kind,
-            None if active_bars == 0 => "No Signal",
-            None => "Cellular",
+    let mut bars = row().h(14.0).gap(2.0).items_end().a11y_hidden();
+    for (idx, bar_h) in [4.0_f32, 7.0, 10.0, 13.0].into_iter().enumerate() {
+        let color = if (idx as u8) < active_bars {
+            sc.fg
+        } else {
+            k.c.border_strong
         };
-        ui.label(
-            RichText::new(net_text)
-                .text_style(TextStyle::Small)
-                .strong()
+        bars = bars.child(el().size(3.2, bar_h).radius(1.0).fill(color));
+    }
+
+    row()
+        .gap(6.0)
+        .center_y()
+        .role("img")
+        .label(a11y_label)
+        .child(bars)
+        .child(
+            text(net_text)
+                .font(k.ty.small_medium)
                 .color(if active_bars > 0 {
-                    palette.text_primary
+                    k.c.text_base
                 } else {
-                    palette.text_muted
-                }),
+                    k.c.text_muted
+                })
+                .a11y_hidden(),
+        )
+}
+
+/// Render a centered empty-state placeholder card with an optional call-to-action button.
+#[must_use]
+pub fn empty_state_card(k: &Kit, title: &str, description: &str, action: Option<El>) -> El {
+    let accent = theme::tone_colors(k, Tone::Accent);
+    let emblem = row()
+        .size(40.0, 40.0)
+        .center()
+        .radius(20.0)
+        .fill(accent.bg)
+        .border(1.0, accent.border)
+        .a11y_hidden()
+        .child(el().size(10.0, 10.0).radius(5.0).fill(accent.icon));
+
+    let mut card = col()
+        .w_full()
+        .padding(24.0)
+        .gap(SPACE_SM)
+        .items_center()
+        .radius(CARD_RADIUS)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .child(emblem)
+        .child(
+            text(title.to_owned())
+                .font(theme::card_title_style(k))
+                .color(k.c.text_base)
+                .align(Align::Center)
+                .wrap(),
+        )
+        .child(
+            text(description.to_owned())
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .align(Align::Center)
+                .max_w(520.0)
+                .wrap(),
         );
-    })
-    .response
+
+    if let Some(cta) = action {
+        card = card.child(row().pt(SPACE_XS).child(cta));
+    }
+    card
 }
 
 /// Severity classification for transient toast notifications.
@@ -341,7 +484,7 @@ impl ToastKind {
 /// One active toast item in [`ToastManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
-    /// Monotonic identifier used for dismissal and stable widget IDs.
+    /// Monotonic identifier used for dismissal and stable widget keys.
     pub id: u64,
     /// Severity level.
     pub kind: ToastKind,
@@ -365,6 +508,13 @@ impl Toast {
         }
         let elapsed = now.saturating_duration_since(self.created_at).as_secs_f32();
         (1.0 - (elapsed / ttl_secs)).clamp(0.0, 1.0)
+    }
+
+    /// Remaining duration before expiration at `now`, or `None` if already expired.
+    #[must_use]
+    pub fn remaining_duration(&self, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.created_at);
+        self.ttl.checked_sub(elapsed).filter(|d| !d.is_zero())
     }
 
     /// Whether this toast has expired at or after `now`.
@@ -463,6 +613,15 @@ impl ToastManager {
         before.saturating_sub(self.items.len())
     }
 
+    /// Earliest delay until the next active toast expires after `now`.
+    #[must_use]
+    pub fn next_expiry_delay(&self, now: Instant) -> Option<Duration> {
+        self.items
+            .iter()
+            .filter_map(|t| t.remaining_duration(now))
+            .min()
+    }
+
     /// Number of active toasts.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -480,201 +639,54 @@ impl ToastManager {
         self.items.iter()
     }
 
-    /// Prune expired toasts and render the floating bottom-right overlay stack.
-    pub fn show(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        self.prune_expired(now);
+    /// Build a `rune_kit` [`ToastRegion`] overlay element when at least one toast is active.
+    #[must_use]
+    pub fn build_overlay<S: 'static>(
+        &self,
+        k: &Kit,
+        now: Instant,
+        on_dismiss: impl Fn(&mut S, u64) + Copy + 'static,
+    ) -> Option<El> {
         if self.items.is_empty() {
-            return;
+            return None;
         }
-
-        let palette = Palette::for_ctx(ctx);
-        let mut dismissed_id: Option<u64> = None;
-
-        egui::Area::new(Id::unique("handfast_toast_stack"))
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
-            .order(Order::Foreground)
-            .role(egui::accesskit::Role::Alert)
-            .show(ctx, |ui| {
-                ui.set_max_width(340.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = SPACE_SM;
-                    for toast in &self.items {
-                        ui.push_id(toast.id, |ui| {
-                            let token = palette.token(toast.kind.tone());
-                            let remaining = toast.remaining_fraction(now);
-
-                            let inner = Frame::new()
-                                .fill(palette.bg_card_elevated)
-                                .stroke(Stroke::new(1.0, token.border))
-                                .corner_radius(CornerRadius::same(CARD_CORNER_RADIUS))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(290.0);
-                                    ui.set_max_width(332.0);
-                                    ui.horizontal(|ui| {
-                                        status_pill(ui, toast.kind.label(), toast.kind.tone());
-                                        if !toast.title.is_empty() {
-                                            ui.label(theme::body_strong(&palette, &toast.title));
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("Dismiss")
-                                                            .color(palette.text_muted),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    dismissed_id = Some(toast.id);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(SPACE_XS);
-                                    ui.label(
-                                        RichText::new(&toast.message).color(palette.text_primary),
-                                    );
-                                });
-
-                            // Paint a crisp 2px remaining-lifetime progress bar along the bottom edge.
-                            let rect = inner.response.rect;
-                            let bar_w = ((rect.width() - 12.0) * remaining).max(0.0);
-                            if bar_w > 0.5 {
-                                let bar_rect = Rect::from_min_size(
-                                    pos2(rect.left() + 6.0, rect.bottom() - 3.0),
-                                    vec2(bar_w, 2.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(bar_rect, CornerRadius::same(1), token.fg);
-                            }
-                        });
-                    }
-                });
-            });
-
-        if let Some(id) = dismissed_id {
-            self.dismiss(id);
+        let mut region = ToastRegion::new().pin(None, None, Some(20.0), Some(20.0));
+        for item in &self.items {
+            let id = item.id;
+            let sc = theme::tone_colors(k, item.kind.tone());
+            let heading = if item.title.trim().is_empty() {
+                format!("[{}] Handfast", item.kind.label())
+            } else {
+                format!("[{}] {}", item.kind.label(), item.title)
+            };
+            let role = if item.kind == ToastKind::Error {
+                "alert"
+            } else {
+                "status"
+            };
+            let lead_dot = el().size(8.0, 8.0).radius(4.0).fill(sc.icon).a11y_hidden();
+            let toast_el = KitToast::new(format!("hf-toast-{id}"), heading)
+                .description(item.message.clone())
+                .wrap_title(true)
+                .lead(lead_dot)
+                .role(role)
+                .progress(item.remaining_fraction(now))
+                .progress_color(sc.fg)
+                .on_close(move |s: &mut S| on_dismiss(s, id))
+                .build(k);
+            region = region.toast(toast_el);
         }
-        ctx.request_repaint_after(Duration::from_millis(120));
+        Some(region.build(k))
     }
 }
 
-/// Interaction result emitted by [`search_bar`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SearchBarOutput {
-    /// Query text changed during this frame (typing or clearing).
-    pub changed: bool,
-    /// The clear button was clicked this frame.
-    pub cleared: bool,
-    /// Enter was pressed while editing the query.
-    pub submitted: bool,
-}
-
-/// Render a styled search/filter input bar with a vector magnifying glass and clear button.
-pub fn search_bar(ui: &mut Ui, query: &mut String, hint: &str) -> SearchBarOutput {
-    let palette = Palette::for_ui(ui);
-    let mut output = SearchBarOutput::default();
-
-    Frame::new()
-        .fill(palette.bg_input)
-        .stroke(Stroke::new(1.0, palette.border_strong))
-        .corner_radius(CornerRadius::same(CONTROL_CORNER_RADIUS))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // Vector magnifying-glass glyph so no Unicode font fallback is needed.
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                let lens_center = pos2(icon_rect.left() + 5.5, icon_rect.top() + 5.5);
-                let icon_stroke = Stroke::new(1.4, palette.text_muted);
-                ui.painter().circle_stroke(lens_center, 4.0, icon_stroke);
-                ui.painter().line_segment(
-                    [
-                        pos2(lens_center.x + 2.9, lens_center.y + 2.9),
-                        pos2(icon_rect.right() - 1.5, icon_rect.bottom() - 1.5),
-                    ],
-                    icon_stroke,
-                );
-
-                let reserve_clear = if query.is_empty() { 4.0 } else { 52.0 };
-                let edit_width = (ui.available_width() - reserve_clear).max(80.0);
-                let response = ui.add(
-                    TextEdit::singleline(query)
-                        .hint_text(RichText::new(hint).color(palette.text_muted))
-                        .frame(Frame::NONE)
-                        .desired_width(edit_width),
-                );
-                if response.changed() {
-                    output.changed = true;
-                }
-                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    output.submitted = true;
-                }
-
-                if !query.is_empty()
-                    && ui
-                        .small_button(RichText::new("Clear").color(palette.text_secondary))
-                        .clicked()
-                {
-                    query.clear();
-                    output.changed = true;
-                    output.cleared = true;
-                }
-            });
-        });
-
-    output
-}
-
-/// Render a centered enterprise empty-state card with an optional call-to-action button.
-///
-/// Returns `true` when `action_label` was provided and clicked.
-pub fn empty_state_card(
-    ui: &mut Ui,
-    title: &str,
-    description: &str,
-    action_label: Option<&str>,
-) -> bool {
-    let palette = Palette::for_ui(ui);
-    let mut clicked = false;
-
-    Frame::new()
-        .fill(palette.bg_card)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
-        .corner_radius(CornerRadius::same(CARD_CORNER_RADIUS))
-        .inner_margin(Margin::symmetric(24, 22))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                // Concentric vector emblem circle.
-                let (badge_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(badge_rect.center(), 18.0, palette.accent_muted);
-                ui.painter().circle_stroke(
-                    badge_rect.center(),
-                    18.0,
-                    Stroke::new(1.0, palette.border_focus),
-                );
-                ui.painter()
-                    .circle_filled(badge_rect.center(), 4.5, palette.accent);
-
-                ui.add_space(SPACE_SM);
-                ui.label(theme::card_title(&palette, title));
-                ui.add_space(SPACE_XS);
-                ui.label(theme::secondary_text(&palette, description));
-
-                if let Some(cta) = action_label {
-                    ui.add_space(SPACE_MD);
-                    if primary_button(ui, cta).clicked() {
-                        clicked = true;
-                    }
-                }
-            });
-        });
-
-    clicked
+/// Incremental pointer and normalized presenter deltas produced by [`TouchpadState::step_drag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchpadStepDelta {
+    /// Whole-pixel cursor motion delta `(dx, dy)` in touchpad mode.
+    pub move_delta: Option<(i32, i32)>,
+    /// Normalized milli-unit delta `(dx_milli, dy_milli)` in laser presenter mode.
+    pub presenter_delta: Option<(i32, i32)>,
 }
 
 /// Persistent sub-pixel accumulator state for [`virtual_touchpad`].
@@ -685,12 +697,83 @@ pub struct TouchpadState {
     scroll_accum_x: f32,
     scroll_accum_y: f32,
     drag_distance: f32,
+    last_drag_dx: f32,
+    last_drag_dy: f32,
+    last_milli: Option<(i32, i32)>,
+    dragging: bool,
 }
 
 impl TouchpadState {
-    /// Reset accumulated sub-pixel remainders.
+    /// Reset accumulated sub-pixel remainders and active drag tracking.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a pointer drag gesture is currently active on the touchpad.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Begin a new drag gesture on `Phase::Down`.
+    pub fn begin_drag(&mut self, norm_milli: Option<(i32, i32)>) {
+        self.drag_distance = 0.0;
+        self.last_drag_dx = 0.0;
+        self.last_drag_dy = 0.0;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.last_milli = norm_milli;
+        self.dragging = true;
+    }
+
+    /// Advance an active drag gesture from cumulative `Drag::{dx, dy}` and element-local
+    /// coordinates, returning [`TouchpadStepDelta`].
+    pub fn step_drag(
+        &mut self,
+        total_dx: f32,
+        total_dy: f32,
+        sensitivity: f32,
+        norm_milli: Option<(i32, i32)>,
+    ) -> TouchpadStepDelta {
+        let step_dx = total_dx - self.last_drag_dx;
+        let step_dy = total_dy - self.last_drag_dy;
+        self.last_drag_dx = total_dx;
+        self.last_drag_dy = total_dy;
+
+        let move_delta = self.accumulate_move(step_dx, step_dy, sensitivity);
+        let presenter_delta = match (self.last_milli, norm_milli) {
+            (Some((px, py)), Some((mx, my))) => {
+                let dx_m = (mx - px).clamp(-1000, 1000);
+                let dy_m = (my - py).clamp(-1000, 1000);
+                if dx_m != 0 || dy_m != 0 {
+                    Some((dx_m, dy_m))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if norm_milli.is_some() {
+            self.last_milli = norm_milli;
+        }
+        TouchpadStepDelta {
+            move_delta,
+            presenter_delta,
+        }
+    }
+
+    /// Complete a drag gesture on `Phase::Up`, returning `true` when total pointer
+    /// travel stayed within tap slop (`< 4.0pt`) and was not cancelled.
+    pub fn end_drag(&mut self, cancelled: bool) -> bool {
+        let was_tap = !cancelled && self.drag_distance < 4.0;
+        self.dragging = false;
+        self.drag_distance = 0.0;
+        self.last_drag_dx = 0.0;
+        self.last_drag_dy = 0.0;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.last_milli = None;
+        was_tap
     }
 
     /// Accumulate a raw pointer drag delta scaled by `sensitivity`, returning
@@ -746,189 +829,215 @@ impl TouchpadState {
     }
 }
 
-/// Events emitted by one frame of [`virtual_touchpad`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TouchpadOutput {
-    /// Non-zero integer `(dx, dy)` pointer movement delta when dragged.
-    pub pointer_delta: Option<(i32, i32)>,
-    /// Tap-to-click (left mouse click without dragging).
-    pub primary_click: bool,
-    /// Double-tap / double-click on the pad.
-    pub double_click: bool,
-    /// Secondary click (right mouse button) on the pad.
-    pub secondary_click: bool,
-    /// Middle mouse button click on the pad.
-    pub middle_click: bool,
-    /// Non-zero integer `(dx, dy)` scroll wheel delta while hovering the pad.
-    pub scroll_delta: Option<(i32, i32)>,
-    /// Normalized `(0..=1000, 0..=1000)` pointer position inside the pad when active/hovered,
-    /// useful for virtual laser presenter mode.
-    pub normalized_milli_pos: Option<(i32, i32)>,
-    /// Whether the pointer is actively dragging across the touchpad.
-    pub active: bool,
+/// Discrete pointer/click/presenter event emitted by [`virtual_touchpad`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchpadEvent {
+    /// Relative cursor move delta in pixels (`RemoteMove`).
+    Move {
+        /// Horizontal delta.
+        dx: i32,
+        /// Vertical delta.
+        dy: i32,
+    },
+    /// Normalized `[-1000..=1000]` milli-unit laser presenter delta (`PresenterPointer`).
+    Presenter {
+        /// Normalized horizontal milli-delta.
+        dx_milli: i32,
+        /// Normalized vertical milli-delta.
+        dy_milli: i32,
+    },
+    /// Tap-to-click or soft Left Click button.
+    PrimaryClick,
+    /// Double-click on the pad surface.
+    DoubleClick,
+    /// Right-click on the pad surface or soft Right Click button.
+    SecondaryClick,
+    /// Middle mouse button click on the pad surface.
+    MiddleClick,
 }
 
-/// Interactive Virtual Touchpad Canvas using `Sense::click_and_drag()`.
-///
-/// Emits integer `(dx, dy)` pointer movement deltas, tap-to-click, double-click,
-/// right-click, middle-click, and mouse-wheel scroll deltas for remote input.
-pub fn virtual_touchpad(
-    ui: &mut Ui,
-    state: &mut TouchpadState,
-    desired_size: Vec2,
+fn normalized_milli_from_drag(d: &Drag) -> Option<(i32, i32)> {
+    if d.w <= 1.0 || d.h <= 1.0 || !d.x.is_finite() || !d.y.is_finite() {
+        return None;
+    }
+    let nx = (d.x / d.w).clamp(0.0, 1.0);
+    let ny = (d.y / d.h).clamp(0.0, 1.0);
+    Some(((nx * 1000.0) as i32, (ny * 1000.0) as i32))
+}
+
+/// Render an interactive Virtual Touchpad / Laser Presenter canvas with sub-pixel
+/// accumulation, tap-to-click, double-click, right-click, middle-click, and tactile
+/// Left/Right soft-click buttons.
+#[must_use]
+pub fn virtual_touchpad<S: 'static>(
+    k: &Kit,
+    key: &str,
+    presenter_mode: bool,
+    dragging: bool,
     sensitivity: f32,
-) -> TouchpadOutput {
-    let palette = Palette::for_ui(ui);
-    let size = vec2(desired_size.x.max(180.0), desired_size.y.max(140.0));
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let mut output = TouchpadOutput::default();
+    state_lens: impl Fn(&mut S) -> &mut TouchpadState + 'static,
+    on_event: impl Fn(&mut S, TouchpadEvent, &mut Tx) + 'static,
+) -> El {
+    let state_lens = std::rc::Rc::new(state_lens);
+    let on_event = std::rc::Rc::new(on_event);
+    let on_drag_ev = std::rc::Rc::clone(&on_event);
+    let on_dbl_ev = std::rc::Rc::clone(&on_event);
+    let on_sec_ev = std::rc::Rc::clone(&on_event);
+    let on_mid_ev = std::rc::Rc::clone(&on_event);
+    let on_left_ev = std::rc::Rc::clone(&on_event);
+    let on_right_ev = on_event;
 
-    if response.drag_started() {
-        state.drag_distance = 0.0;
-    }
-    if response.dragged() {
-        output.active = true;
-        let delta = response.drag_delta();
-        output.pointer_delta = state.accumulate_move(delta.x, delta.y, sensitivity);
-    }
-
-    // Distinguish tap-to-click from the release at the end of a drag gesture.
-    if response.double_clicked() {
-        output.double_click = true;
-    } else if response.clicked() && state.drag_distance < 4.0 {
-        output.primary_click = true;
-    }
-    if response.secondary_clicked() {
-        output.secondary_click = true;
-    }
-    if response.middle_clicked() {
-        output.middle_click = true;
-    }
-    if response.drag_stopped() {
-        state.drag_distance = 0.0;
-        state.accum_x = 0.0;
-        state.accum_y = 0.0;
-    }
-
-    if response.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta);
-        if scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01 {
-            output.scroll_delta = state.accumulate_scroll(scroll.x, scroll.y);
-        }
-    }
-
-    let pointer_pos = response
-        .interact_pointer_pos()
-        .or_else(|| response.hover_pos())
-        .filter(|pos| rect.contains(*pos));
-
-    if let Some(pos) = pointer_pos {
-        let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-        output.normalized_milli_pos = Some(((nx * 1000.0) as i32, (ny * 1000.0) as i32));
-    }
-
-    // Paint the recessed precision touchpad surface.
-    let painter = ui.painter_at(rect);
-    let border_color = if output.active {
-        palette.accent
-    } else if response.hovered() {
-        palette.border_strong
+    let border_color = if dragging {
+        k.c.border_focus
     } else {
-        palette.border_subtle
+        k.c.border_strong
     };
-    let border_width = if output.active { 1.5 } else { 1.0 };
+    let border_w = if dragging { 1.5 } else { 1.0 };
 
-    painter.rect(
-        rect,
-        CornerRadius::same(TOUCHPAD_CORNER_RADIUS),
-        palette.bg_input,
-        Stroke::new(border_width, border_color),
-        StrokeKind::Inside,
-    );
-
-    // Subtle rule-of-thirds precision grid hairlines.
-    let grid_color = if palette.dark_mode {
-        Color32::from_rgba_unmultiplied_const(148, 163, 184, 18)
+    let pad_label = if presenter_mode {
+        "Laser presentation pointer trackpad"
     } else {
-        Color32::from_rgba_unmultiplied_const(100, 116, 139, 22)
+        "Remote cursor virtual touchpad"
     };
-    let grid_stroke = Stroke::new(1.0, grid_color);
-    for frac in [0.333_f32, 0.667_f32] {
-        let x = rect.left() + rect.width() * frac;
-        let y = rect.top() + rect.height() * frac;
-        painter.vline(x, (rect.top() + 10.0)..=(rect.bottom() - 30.0), grid_stroke);
-        painter.hline((rect.left() + 10.0)..=(rect.right() - 10.0), y, grid_stroke);
-    }
+    let hint_copy = if presenter_mode {
+        "Drag across pad to steer remote laser pointer"
+    } else {
+        "Drag to move  •  Tap to click  •  Double-click  •  Right-click"
+    };
 
-    // Corner L-brackets for tactile framing.
-    paint_corner_brackets(&painter, rect.shrink(10.0), palette.border_strong);
+    let surface = col()
+        .key(format!("{key}-surface"))
+        .role("application")
+        .label(pad_label)
+        .w_full()
+        .h(216.0)
+        .center()
+        .cursor(if presenter_mode {
+            Cursor::Crosshair
+        } else {
+            Cursor::Pointer
+        })
+        .fill(k.c.bg_deep)
+        .corners([TOUCHPAD_RADIUS, TOUCHPAD_RADIUS, 0.0, 0.0])
+        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let norm = normalized_milli_from_drag(d);
+            match d.phase {
+                Phase::Down => {
+                    state_lens(s).begin_drag(norm);
+                }
+                Phase::Move => {
+                    let delta = state_lens(s).step_drag(d.dx, d.dy, sensitivity, norm);
+                    if presenter_mode {
+                        if let Some((dx_milli, dy_milli)) = delta.presenter_delta {
+                            on_drag_ev(s, TouchpadEvent::Presenter { dx_milli, dy_milli }, tx);
+                        }
+                    } else if let Some((dx, dy)) = delta.move_delta {
+                        on_drag_ev(s, TouchpadEvent::Move { dx, dy }, tx);
+                    }
+                }
+                Phase::Up => {
+                    let was_tap = state_lens(s).end_drag(d.cancelled());
+                    if was_tap && !presenter_mode && d.clicks == 1 {
+                        on_drag_ev(s, TouchpadEvent::PrimaryClick, tx);
+                    }
+                }
+            }
+        })
+        .on_double_press(move |s: &mut S, tx: &mut Tx| {
+            if !presenter_mode {
+                on_dbl_ev(s, TouchpadEvent::DoubleClick, tx);
+            }
+        })
+        .on_secondary_press(move |s: &mut S, _pt: PointerPress, tx: &mut Tx| {
+            if !presenter_mode {
+                on_sec_ev(s, TouchpadEvent::SecondaryClick, tx);
+            }
+        })
+        .on_middle_press(move |s: &mut S, tx: &mut Tx| {
+            if !presenter_mode {
+                on_mid_ev(s, TouchpadEvent::MiddleClick, tx);
+            }
+        })
+        .child(
+            text(hint_copy)
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .a11y_hidden(),
+        );
 
-    // Bottom soft-button zone divider hairline and caption.
-    let footer_y = rect.bottom() - 26.0;
-    painter.hline(
-        (rect.left() + 14.0)..=(rect.right() - 14.0),
-        footer_y,
-        Stroke::new(1.0, palette.border_subtle),
-    );
-    painter.vline(
-        rect.center().x,
-        (footer_y + 4.0)..=(rect.bottom() - 6.0),
-        Stroke::new(1.0, palette.border_subtle),
-    );
-    painter.text(
-        pos2(rect.center().x, footer_y - 10.0),
-        Align2::CENTER_BOTTOM,
-        "Drag to move  •  Tap to click  •  Right-click  •  Scroll wheel",
-        egui::FontId::proportional(11.5),
-        palette.text_muted,
-    );
-    painter.text(
-        pos2(rect.left() + rect.width() * 0.25, footer_y + 13.0),
-        Align2::CENTER_CENTER,
-        "LEFT CLICK",
-        egui::FontId::proportional(10.0),
-        palette.text_muted,
-    );
-    painter.text(
-        pos2(rect.left() + rect.width() * 0.75, footer_y + 13.0),
-        Align2::CENTER_CENTER,
-        "RIGHT CLICK",
-        egui::FontId::proportional(10.0),
-        palette.text_muted,
-    );
+    let left_btn = row()
+        .key(format!("{key}-left-btn"))
+        .grow(1.0)
+        .h(34.0)
+        .center()
+        .fill(k.c.layer_02)
+        .corners([0.0, 0.0, 0.0, TOUCHPAD_RADIUS])
+        .cursor(Cursor::Pointer)
+        .label("Touchpad Left Click")
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_left_ev(s, TouchpadEvent::PrimaryClick, tx);
+        })
+        .child(
+            text("LEFT CLICK")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
 
-    // Live cursor tracking reticle inside the canvas.
-    if let Some(pos) = pointer_pos {
-        let ring_radius = if output.active { 13.0 } else { 9.0 };
-        painter.circle_filled(pos, ring_radius, palette.accent_muted);
-        painter.circle_stroke(pos, ring_radius, Stroke::new(1.2, palette.accent));
-        painter.circle_filled(pos, 2.5, palette.accent);
-    }
+    let right_btn = row()
+        .key(format!("{key}-right-btn"))
+        .grow(1.0)
+        .h(34.0)
+        .center()
+        .fill(k.c.layer_02)
+        .corners([0.0, 0.0, TOUCHPAD_RADIUS, 0.0])
+        .cursor(Cursor::Pointer)
+        .label("Touchpad Right Click")
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_right_ev(s, TouchpadEvent::SecondaryClick, tx);
+        })
+        .child(
+            text("RIGHT CLICK")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
 
-    output
+    let footer = row()
+        .w_full()
+        .gap(1.0)
+        .fill(k.c.border_muted)
+        .pt(1.0)
+        .child(left_btn)
+        .child(right_btn);
+
+    col()
+        .key(key)
+        .w_full()
+        .radius(TOUCHPAD_RADIUS)
+        .border(border_w, border_color)
+        .fill(k.c.bg_deep)
+        .child(surface)
+        .child(footer)
 }
 
-fn paint_corner_brackets(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let arm = 8.0_f32;
-    let stroke = Stroke::new(1.2, color);
-    let corners = [
-        (rect.left_top(), vec2(arm, 0.0), vec2(0.0, arm)),
-        (rect.right_top(), vec2(-arm, 0.0), vec2(0.0, arm)),
-        (rect.left_bottom(), vec2(arm, 0.0), vec2(0.0, -arm)),
-        (rect.right_bottom(), vec2(-arm, 0.0), vec2(0.0, -arm)),
-    ];
-    for (origin, dx, dy) in corners {
-        let p_x: Pos2 = origin + dx;
-        let p_y: Pos2 = origin + dy;
-        painter.line_segment([origin, p_x], stroke);
-        painter.line_segment([origin, p_y], stroke);
-    }
+/// Convenience helper wrapping an element in a recessed monospace well (`CONTROL_RADIUS`).
+#[must_use]
+pub fn code_well(k: &Kit, content: El) -> El {
+    col()
+        .w_full()
+        .padding(10.0)
+        .radius(CONTROL_RADIUS)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
+        .selection_group(true)
+        .child(content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
 
     #[test]
     fn toast_manager_bounds_capacity_dismisses_and_expires() {
@@ -953,9 +1062,10 @@ mod tests {
         assert!(!manager.dismiss(target_id));
         assert_eq!(manager.len(), MAX_TOASTS - 1);
 
-        // Before TTL: nothing pruned.
         assert_eq!(manager.prune_expired(t0 + Duration::from_secs(2)), 0);
-        // At TTL: all pruned.
+        assert!(manager
+            .next_expiry_delay(t0 + Duration::from_secs(2))
+            .is_some());
         assert_eq!(
             manager.prune_expired(t0 + Duration::from_secs(4)),
             MAX_TOASTS - 1
@@ -967,57 +1077,135 @@ mod tests {
     fn touchpad_state_accumulates_fractional_pointer_and_scroll_deltas() {
         let mut pad = TouchpadState::default();
 
-        // Three small 0.3px moves at 1.5x sensitivity (= 0.45px each -> 1.35px total).
         assert_eq!(pad.accumulate_move(0.3, -0.3, 1.5), None);
         assert_eq!(pad.accumulate_move(0.3, -0.3, 1.5), None);
         assert_eq!(pad.accumulate_move(0.3, -0.3, 1.5), Some((1, -1)));
-
-        // Non-finite inputs never poison the accumulator.
         assert_eq!(pad.accumulate_move(f32::NAN, 1.0, 1.5), None);
 
-        // Scroll accumulation handles fractional smooth wheel steps cleanly.
         assert_eq!(pad.accumulate_scroll(0.0, 0.6), None);
         assert_eq!(pad.accumulate_scroll(0.0, 0.6), Some((0, 1)));
+
+        pad.begin_drag(Some((500, 500)));
+        assert!(pad.is_dragging());
+        let delta = pad.step_drag(4.0, -2.0, 1.5, Some((550, 480)));
+        assert_eq!(delta.move_delta, Some((6, -3)));
+        assert_eq!(delta.presenter_delta, Some((50, -20)));
+        assert!(!pad.end_drag(false));
     }
 
     #[test]
-    fn all_widgets_render_headlessly_in_dark_and_light_themes() {
-        for mode in [theme::ThemeMode::Dark, theme::ThemeMode::Light] {
-            let ctx = egui::Context::default();
-            theme::apply_theme(&ctx, mode);
+    fn png_encoder_and_flame_svg_produce_valid_app_icon_bytes() {
+        let img = icon::render_app_icon(64);
+        let png = encode_rgba_png(&img);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.ends_with(b"IEND\xaeB`\x82"));
+        assert_eq!(rune::set_app_icon(png), Ok(()));
 
-            let mut query = "pixel".to_string();
-            let mut pad_state = TouchpadState::default();
+        let pixels = load_flame_brand_pixels(64);
+        assert_eq!(pixels.size(), (64, 64));
+    }
+
+    #[test]
+    fn all_widgets_render_headlessly_and_pass_a11y_audit_in_dark_and_light_modes() {
+        struct WidgetHarness {
+            dark_kit: Kit,
+            light_kit: Kit,
+            logo: Pixels,
+            pad: TouchpadState,
+            toasts: ToastManager,
+        }
+
+        fn view(s: &WidgetHarness, cx: &mut Cx<WidgetHarness>) -> El {
+            let k = if cx.system_dark() {
+                &s.dark_kit
+            } else {
+                &s.light_kit
+            };
+            cx.foreground(k.c.text_base);
+            cx.focus_ring(2.0, 2.0, k.c.border_focus);
+
+            let mut overlays = Vec::new();
+            if let Some(region) =
+                s.toasts
+                    .build_overlay(k, Instant::now(), |st: &mut WidgetHarness, id| {
+                        st.toasts.dismiss(id);
+                    })
+            {
+                overlays.push(region);
+            }
+
+            let body = col()
+                .w_full()
+                .padding(16.0)
+                .gap(12.0)
+                .fill(k.c.page)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(flame_brand_mark(&s.logo, 28.0))
+                        .child(status_pill(k, "Connected", Tone::Success))
+                        .child(battery_gauge(k, Some(82), true))
+                        .child(battery_gauge(k, None, false))
+                        .child(signal_bars(k, 4, Some("5G")))
+                        .child(signal_bars(k, 0, None)),
+                )
+                .child(kpi_card(
+                    k,
+                    "Daemon Engine",
+                    "Running",
+                    Some("up 2h 14m"),
+                    Tone::Success,
+                ))
+                .child(section_card(
+                    k,
+                    "Touchpad",
+                    Some("Interactive surface"),
+                    None,
+                    virtual_touchpad(
+                        k,
+                        "test-pad",
+                        false,
+                        s.pad.is_dragging(),
+                        1.5,
+                        |st: &mut WidgetHarness| &mut st.pad,
+                        |_st, _ev, _tx| {},
+                    ),
+                ))
+                .child(tinted_callout(
+                    k,
+                    Tone::Warning,
+                    "SAS Verification",
+                    "Compare code on both screens.",
+                    None,
+                ))
+                .child(empty_state_card(
+                    k,
+                    "No Transfers",
+                    "Drop files anywhere to stream.",
+                    None,
+                ));
+
+            rune_kit::root(body, overlays)
+        }
+
+        for system_dark in [true, false] {
             let mut toasts = ToastManager::new();
             toasts.success("Paired device connected");
-
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    show_card(ui, |ui| {
-                        card_header(ui, "Telemetry", Some("Live link"), |ui| {
-                            status_pill(ui, "Connected", Tone::Success);
-                        });
-                        metric_card(ui, "Latency", "4 ms", Some("LAN TLS 1.3"), Tone::Info);
-                        battery_gauge(ui, Some(82), true);
-                        battery_gauge(ui, Some(12), false);
-                        battery_gauge(ui, None, false);
-                        signal_bars(ui, 4, Some("5G"));
-                        signal_bars(ui, 0, None);
-                        let _ = primary_button(ui, "Ping");
-                        let _ = danger_button(ui, "Unpair");
-                        let _ = search_bar(ui, &mut query, "Filter devices...");
-                        let _ = empty_state_card(
-                            ui,
-                            "No transfers",
-                            "Drop files onto the window to share.",
-                            Some("Browse files"),
-                        );
-                        let _ = virtual_touchpad(ui, &mut pad_state, vec2(260.0, 180.0), 1.5);
-                    });
-                });
-                toasts.show(ui.ctx());
-            });
-            out.textures_delta.clear();
+            let harness = WidgetHarness {
+                dark_kit: theme::build_kit(true),
+                light_kit: theme::build_kit(false),
+                logo: load_flame_brand_pixels(64),
+                pad: TouchpadState::default(),
+                toasts,
+            };
+            let mut rt = Runtime::new(harness, view, (960.0, 760.0), Env::new(system_dark, 1.0));
+            rt.frame(0.0);
+            let issues = rt.a11y_audit();
+            assert!(
+                issues.is_empty(),
+                "widget a11y issues (dark={system_dark}): {issues:#?}"
+            );
         }
     }
 }

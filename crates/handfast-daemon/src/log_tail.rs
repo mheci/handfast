@@ -2,7 +2,7 @@
 //!
 //! Reads at most the trailing `64 KiB` (`400` lines) of `<data_dir>/handfast.log`
 //! without UTF-8 mid-codepoint tearing so multi-megabyte log files never stall or
-//! bloat either the Windows WinUI 3 client or the Linux `eframe`/`egui` client.
+//! bloat either the Windows WinUI 3 client or the Linux Rune client.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

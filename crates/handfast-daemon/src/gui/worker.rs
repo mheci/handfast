@@ -1,16 +1,17 @@
-//! Background control-plane, file-share, service, and updater worker for the GUI.
+//! Background control-plane, file-share, doctor, service, and updater worker
+//! for the Linux Rune desktop GUI.
 //!
-//! The UI thread never blocks on named pipes, Unix sockets, file transfers,
-//! `schtasks`/`systemctl` subprocesses, clipboard I/O, or GitHub HTTPS requests.
-//! [`spawn_worker`] runs a dedicated control-polling loop and spawns isolated
-//! background threads for long-running operations (`ShareFiles`, service
-//! mutations, update checks/installs, and local clipboard reads) so `1s`
-//! telemetry and transfer progress updates keep streaming uninterrupted.
+//! The UI thread never blocks on Unix sockets, file transfers, `systemctl`
+//! subprocesses, `state.db` doctor checks, clipboard I/O, or GitHub HTTPS
+//! requests. [`spawn_worker`] runs a revision-gated (`GuiSnapshotIfChanged`)
+//! adaptive polling loop (`1s -> 2.5s -> 4s` visible, `3s -> 10s -> 15s` hidden)
+//! and spawns isolated background threads for long-running operations.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use crate::control::{
     synthesize_legacy_snapshot, ControlClient, ControlError, DaemonStatus, GuiSnapshot,
     SaveConfigRequest,
 };
+use crate::doctor::{self, DoctorReport};
 use crate::icon::TrayIconState;
 use crate::service::{self, ServiceStatus, SystemCommands};
 use crate::tray::{TrayDevice, TrayPendingPairing, TraySnapshot};
@@ -31,6 +33,9 @@ use super::widgets::ToastKind;
 
 /// Default log filename inside `data_dir`.
 pub const LOG_FILE: &str = "handfast.log";
+
+/// Maximum top-level regular files expanded from dropped or picked folders in one share batch.
+pub const MAX_FOLDER_EXPANSION_FILES: usize = 100;
 
 /// High-level daemon connection state rendered by the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,13 +63,120 @@ pub struct TransferHistoryItem {
     pub outcome: Result<u64, String>,
 }
 
+/// Progress snapshot for a multi-file outbound share batch (supports `Cancel Remaining`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BatchTransferProgress {
+    /// Whether a multi-file batch is currently streaming off-thread.
+    pub active: bool,
+    /// Number of files completed so far in the current batch.
+    pub completed: usize,
+    /// Total files queued in the current batch.
+    pub total: usize,
+}
+
+/// Result of expanding user-selected or dropped file and folder paths.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExpandedSharePaths {
+    /// Ordered list of regular file paths ready to stream.
+    pub files: Vec<PathBuf>,
+    /// Whether folder expansion hit [`MAX_FOLDER_EXPANSION_FILES`] and truncated remaining entries.
+    pub truncated: bool,
+    /// Count of subdirectories, symlinks, or special files skipped during top-level folder expansion.
+    pub skipped_non_files: usize,
+}
+
+/// Expand any directories in `paths` into their sorted top-level regular files,
+/// bounded to [`MAX_FOLDER_EXPANSION_FILES`] (`<= 100` files) without recursing
+/// into subdirectories or following directory symlinks.
+pub fn expand_share_paths(paths: &[PathBuf]) -> Result<ExpandedSharePaths, String> {
+    let mut out = ExpandedSharePaths::default();
+
+    for path in paths {
+        let sym_meta = std::fs::symlink_metadata(path)
+            .map_err(|err| format!("Cannot access {}: {err}", path.display()))?;
+        if sym_meta.file_type().is_symlink() {
+            out.skipped_non_files += 1;
+            continue;
+        }
+        if sym_meta.is_file() {
+            out.files.push(path.clone());
+            continue;
+        }
+        if sym_meta.is_dir() {
+            let entries = std::fs::read_dir(path)
+                .map_err(|err| format!("Cannot read folder {}: {err}", path.display()))?;
+            let mut dir_files = Vec::new();
+            for entry_res in entries {
+                let entry =
+                    entry_res.map_err(|err| format!("Error reading {}: {err}", path.display()))?;
+                let ft = entry
+                    .file_type()
+                    .map_err(|err| format!("Cannot inspect {}: {err}", entry.path().display()))?;
+                if ft.is_file() && !ft.is_symlink() {
+                    dir_files.push(entry.path());
+                } else {
+                    out.skipped_non_files += 1;
+                }
+            }
+            dir_files.sort();
+
+            for file_path in dir_files {
+                if out.files.len() >= MAX_FOLDER_EXPANSION_FILES {
+                    out.truncated = true;
+                    break;
+                }
+                out.files.push(file_path);
+            }
+            if out.truncated {
+                break;
+            }
+            continue;
+        }
+        out.skipped_non_files += 1;
+    }
+
+    Ok(out)
+}
+
+/// Compute the next adaptive status-polling delay given the configured `base`
+/// interval, window visibility (`hidden`), consecutive unchanged revision streak
+/// (`idle_streak`), and whether payload transfers are actively streaming.
+///
+/// - Active transfers: never backs off (`base`, minimum `250ms`).
+/// - Visible idle backoff: `1s -> 2.5s -> 4s` (respecting larger custom `base`).
+/// - Hidden idle backoff: `3s -> 10s -> 15s` (respecting larger custom `base`).
+#[must_use]
+pub fn next_adaptive_poll_delay(
+    base: Duration,
+    hidden: bool,
+    idle_streak: u32,
+    has_active_transfers: bool,
+) -> Duration {
+    let clamped_base = base.max(Duration::from_millis(250));
+    if has_active_transfers || idle_streak < 2 {
+        return clamped_base;
+    }
+    let floor = if hidden {
+        if idle_streak < 5 {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(15)
+        }
+    } else if idle_streak < 5 {
+        Duration::from_millis(2500)
+    } else {
+        Duration::from_secs(4)
+    };
+    clamped_base.max(floor)
+}
+
 /// Snapshot of host autostart registration and firewall status queried off-thread.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServiceInfo {
     /// Service installation and daemon running state, when queryable.
     pub status: Option<ServiceStatus>,
-    /// `Some(true)` when Windows private-profile firewall rules are detected,
-    /// `Some(false)` when absent, `None` on non-Windows platforms.
+    /// `Some(true)` when host firewall rules are detected, `Some(false)` when
+    /// absent, `None` on platforms without a queryable firewall profile.
     pub firewall_present: Option<bool>,
     /// Platform-appropriate elevated firewall setup commands for clipboard copy.
     pub firewall_commands: String,
@@ -81,10 +193,12 @@ pub enum WorkerCommand {
     Stop,
     /// Stop the running daemon and immediately start a fresh instance.
     Restart,
-    /// Trigger an immediate `GuiSnapshot` poll.
+    /// Trigger an immediate full `GuiSnapshot` poll.
     Refresh,
-    /// Adjust the background status poll cadence (visible vs minimized-to-tray).
+    /// Adjust the base background status poll cadence.
     SetPollInterval(Duration),
+    /// Inform the worker whether the GUI window is hidden/minimized to tray for adaptive backoff.
+    SetWindowHidden(bool),
     /// Toggle whether newly discovered pairing prompts emit OS desktop notifications.
     SetDesktopAlerts(bool),
     /// Accept or reject an incoming pairing request.
@@ -110,18 +224,28 @@ pub enum WorkerCommand {
     PluginAction {
         /// Target device ID.
         device_id: DeviceId,
-        /// Outbound action payload.
+        /// Outbound action payload (supports all 34 `PluginAction` variants including
+        /// `MprisSetPosition`, `MprisSetLoopStatus`, and `MprisSetShuffle`).
         action: PluginAction,
-        /// Whether to suppress routine success toast noise (e.g. pointer moves).
+        /// Whether to suppress routine success toast noise (e.g. pointer moves, seeks).
         quiet: bool,
     },
-    /// Stream one or more local files to a connected paired device off-thread.
+    /// Stream one or more local files (or top-level folders `<= 100` files) off-thread.
     ShareFiles {
         /// Target device ID.
         device_id: DeviceId,
-        /// Local file paths to send.
+        /// Local file or folder paths to send.
         paths: Vec<PathBuf>,
     },
+    /// Cancel an active or queued inbound or outbound payload transfer on the daemon.
+    CancelTransfer {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Transfer identifier from `TransferSummary::transfer_id`.
+        transfer_id: u64,
+    },
+    /// Abort any remaining queued files in an active multi-file `ShareFiles` batch.
+    CancelRemainingBatch,
     /// Update or clear (`None`) a global default plugin inclusion override.
     SetGlobalPluginEnabled {
         /// Canonical plugin name.
@@ -148,6 +272,11 @@ pub enum WorkerCommand {
         /// Target device ID.
         device_id: DeviceId,
     },
+    /// Run `handfast doctor` health checks (and optional offline `state.db` compaction) off-thread.
+    RunDoctor {
+        /// Whether to compact `state.db` when the daemon is stopped.
+        compact_store: bool,
+    },
     /// Query autostart task/unit registration and firewall status off-thread.
     QueryService,
     /// Install and start the per-user autostart task/unit off-thread.
@@ -156,10 +285,52 @@ pub enum WorkerCommand {
     UninstallService,
     /// Check GitHub Releases for a newer Handfast binary off-thread.
     CheckUpdates,
-    /// Download, verify (SHA-256 + Authenticode), and apply the latest update off-thread.
+    /// Download, verify, and apply the latest update off-thread.
     ApplyUpdate,
     /// Read plain text from the local OS clipboard off-thread.
     ReadLocalClipboard,
+}
+
+impl WorkerCommand {
+    /// Build a quiet `MprisSetPosition` command for interactive seek sliders.
+    #[must_use]
+    pub fn mpris_set_position(device_id: DeviceId, player: String, position_ms: i64) -> Self {
+        Self::PluginAction {
+            device_id,
+            action: PluginAction::MprisSetPosition {
+                player,
+                position_ms: position_ms.max(0),
+            },
+            quiet: true,
+        }
+    }
+
+    /// Build a quiet `MprisSetLoopStatus` command (`"None"`, `"Track"`, or `"Playlist"`).
+    #[must_use]
+    pub fn mpris_set_loop_status(
+        device_id: DeviceId,
+        player: String,
+        loop_status: impl Into<String>,
+    ) -> Self {
+        Self::PluginAction {
+            device_id,
+            action: PluginAction::MprisSetLoopStatus {
+                player,
+                loop_status: loop_status.into(),
+            },
+            quiet: true,
+        }
+    }
+
+    /// Build a quiet `MprisSetShuffle` command.
+    #[must_use]
+    pub fn mpris_set_shuffle(device_id: DeviceId, player: String, shuffle: bool) -> Self {
+        Self::PluginAction {
+            device_id,
+            action: PluginAction::MprisSetShuffle { player, shuffle },
+            quiet: true,
+        }
+    }
 }
 
 /// Asynchronous updates delivered from background worker threads to the UI loop.
@@ -192,6 +363,8 @@ pub enum WorkerUpdate {
         /// Bytes sent or error message.
         result: Result<u64, String>,
     },
+    /// Multi-file outbound batch progress update (drives `Cancel Remaining` UI).
+    BatchProgress(BatchTransferProgress),
     /// Host configuration saved; `restart_required` indicates identity/path change.
     ConfigSaved {
         /// Whether a daemon restart is needed to apply identity or incoming folder changes.
@@ -204,6 +377,8 @@ pub enum WorkerUpdate {
         /// Ephemeral credentials when SFTP is active on the peer.
         credentials: Option<SftpCredentials>,
     },
+    /// Completed `handfast doctor` diagnostic report.
+    DoctorFinished(DoctorReport),
     /// Refreshed background service and firewall status.
     ServiceSnapshot(ServiceInfo),
     /// Completed GitHub release check.
@@ -224,8 +399,7 @@ pub fn reduce_snapshot(result: Result<GuiSnapshot, ControlError>) -> DaemonState
     }
 }
 
-/// Synthesize a backward-compatible [`GuiSnapshot`] from a bare [`DaemonStatus`]
-/// (used when talking to an older daemon build or in unit tests).
+/// Synthesize a backward-compatible [`GuiSnapshot`] from a bare [`DaemonStatus`].
 #[must_use]
 pub fn snapshot_from_status(status: DaemonStatus, data_dir: &Path) -> GuiSnapshot {
     synthesize_legacy_snapshot(status, data_dir)
@@ -380,19 +554,113 @@ fn send_update(
     ok
 }
 
-fn poll_daemon(control: &ControlClient) -> DaemonState {
-    reduce_snapshot(
-        control
-            .gui_snapshot_with_fallback()
-            .map(|result| result.snapshot),
-    )
+struct WorkerRuntime<'a> {
+    exe: &'a Path,
+    data_dir: &'a Path,
+    control: &'a ControlClient,
+    child: Option<Child>,
+    poll_interval: Duration,
+    window_hidden: bool,
+    desktop_alerts: bool,
+    last_revision: Option<u64>,
+    cached_snapshot: Option<Box<GuiSnapshot>>,
+    last_non_running: Option<DaemonState>,
+    idle_streak: u32,
+    batch_cancel: Arc<AtomicBool>,
+    updates: &'a Sender<WorkerUpdate>,
+    on_wake: &'a Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl WorkerRuntime<'_> {
+    fn reset_revision(&mut self) {
+        self.last_revision = None;
+        self.idle_streak = 0;
+    }
+
+    fn poll_once(&mut self, alerted_pairings: &mut BTreeSet<(String, String)>) -> bool {
+        if let Some(spawned) = self.child.as_mut() {
+            if !matches!(spawned.try_wait(), Ok(None)) {
+                self.child = None;
+            }
+        }
+
+        match self.control.gui_snapshot_if_changed(self.last_revision) {
+            Ok(res) if !res.changed && self.cached_snapshot.is_some() => {
+                self.idle_streak = self.idle_streak.saturating_add(1);
+                if let Some(cached) = self.cached_snapshot.as_mut() {
+                    let prev_minute = cached.status.uptime_secs / 60;
+                    let next_minute = res.uptime_secs / 60;
+                    cached.status.uptime_secs = res.uptime_secs;
+                    if prev_minute != next_minute {
+                        let state = DaemonState::Running(cached.clone());
+                        return send_update(self.updates, self.on_wake, WorkerUpdate::State(state));
+                    }
+                }
+                true
+            }
+            Ok(res) => {
+                let snapshot = match res.snapshot {
+                    Some(snap) => snap,
+                    None => match self.control.gui_snapshot_with_fallback() {
+                        Ok(fb) => fb.snapshot,
+                        Err(err) => return self.emit_non_running(err, alerted_pairings),
+                    },
+                };
+                self.idle_streak = 0;
+                self.last_non_running = None;
+                self.last_revision = (res.revision > 0).then_some(res.revision);
+                let boxed = Box::new(snapshot);
+                self.cached_snapshot = Some(boxed.clone());
+                let state = DaemonState::Running(boxed);
+                maybe_alert_new_pairings(
+                    &state,
+                    self.desktop_alerts,
+                    alerted_pairings,
+                    self.updates,
+                    self.on_wake,
+                );
+                send_update(self.updates, self.on_wake, WorkerUpdate::State(state))
+            }
+            Err(err) => self.emit_non_running(err, alerted_pairings),
+        }
+    }
+
+    fn emit_non_running(
+        &mut self,
+        err: ControlError,
+        alerted_pairings: &mut BTreeSet<(String, String)>,
+    ) -> bool {
+        self.idle_streak = self.idle_streak.saturating_add(1);
+        self.last_revision = None;
+        self.cached_snapshot = None;
+        alerted_pairings.clear();
+        let next = reduce_snapshot(Err(err));
+        if self.last_non_running.as_ref() == Some(&next) {
+            return true;
+        }
+        self.last_non_running = Some(next.clone());
+        send_update(self.updates, self.on_wake, WorkerUpdate::State(next))
+    }
+
+    fn current_poll_delay(&self) -> Duration {
+        let has_active_transfers = self
+            .cached_snapshot
+            .as_ref()
+            .is_some_and(|snap| !snap.status.transfers.is_empty());
+        next_adaptive_poll_delay(
+            self.poll_interval,
+            self.window_hidden,
+            self.idle_streak,
+            has_active_transfers,
+        )
+    }
 }
 
 fn worker_loop(
     exe: &Path,
     data_dir: &Path,
-    mut poll_interval: Duration,
-    mut desktop_alerts: bool,
+    initial_poll: Duration,
+    desktop_alerts: bool,
     commands: &Receiver<WorkerCommand>,
     updates: &Sender<WorkerUpdate>,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -411,7 +679,6 @@ fn worker_loop(
         }
     };
 
-    // Kick off an initial non-blocking service/firewall query.
     spawn_service_query(
         exe.to_path_buf(),
         data_dir.to_path_buf(),
@@ -419,55 +686,35 @@ fn worker_loop(
         on_wake.clone(),
     );
 
-    let mut child: Option<Child> = None;
+    let mut rt = WorkerRuntime {
+        exe,
+        data_dir,
+        control: &control,
+        child: None,
+        poll_interval: initial_poll.max(Duration::from_millis(250)),
+        window_hidden: false,
+        desktop_alerts,
+        last_revision: None,
+        cached_snapshot: None,
+        last_non_running: None,
+        idle_streak: 0,
+        batch_cancel: Arc::new(AtomicBool::new(false)),
+        updates,
+        on_wake: &on_wake,
+    };
     let mut alerted_pairings: BTreeSet<(String, String)> = BTreeSet::new();
 
     loop {
-        if let Some(spawned) = child.as_mut() {
-            if !matches!(spawned.try_wait(), Ok(None)) {
-                child = None;
-            }
-        }
-
-        let state = poll_daemon(&control);
-        maybe_alert_new_pairings(
-            &state,
-            desktop_alerts,
-            &mut alerted_pairings,
-            updates,
-            &on_wake,
-        );
-        if !send_update(updates, &on_wake, WorkerUpdate::State(state)) {
+        if !rt.poll_once(&mut alerted_pairings) {
             break;
         }
 
-        match commands.recv_timeout(poll_interval) {
+        let delay = rt.current_poll_delay();
+        match commands.recv_timeout(delay) {
             Ok(cmd) => {
-                handle_command(
-                    cmd,
-                    exe,
-                    data_dir,
-                    &control,
-                    &mut child,
-                    &mut poll_interval,
-                    &mut desktop_alerts,
-                    updates,
-                    &on_wake,
-                );
-                // Drain any burst of queued commands (such as rapid touchpad moves)
-                // before taking the next status snapshot.
+                handle_command(&mut rt, cmd);
                 while let Ok(extra) = commands.try_recv() {
-                    handle_command(
-                        extra,
-                        exe,
-                        data_dir,
-                        &control,
-                        &mut child,
-                        &mut poll_interval,
-                        &mut desktop_alerts,
-                        updates,
-                        &on_wake,
-                    );
+                    handle_command(&mut rt, extra);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -476,32 +723,22 @@ fn worker_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_command(
-    cmd: WorkerCommand,
-    exe: &Path,
-    data_dir: &Path,
-    control: &ControlClient,
-    child: &mut Option<Child>,
-    poll_interval: &mut Duration,
-    desktop_alerts: &mut bool,
-    updates: &Sender<WorkerUpdate>,
-    on_wake: &Option<Arc<dyn Fn() + Send + Sync>>,
-) {
+fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
     match cmd {
         WorkerCommand::Start => {
-            if let Some(spawned) = child.as_mut() {
+            rt.reset_revision();
+            if let Some(spawned) = rt.child.as_mut() {
                 if !matches!(spawned.try_wait(), Ok(None)) {
-                    *child = None;
+                    rt.child = None;
                 }
             }
-            if child.is_none() && control.status().is_err() {
-                match spawn_daemon(exe, data_dir) {
+            if rt.child.is_none() && rt.control.status().is_err() {
+                match spawn_daemon(rt.exe, rt.data_dir) {
                     Ok(spawned) => {
-                        *child = Some(spawned);
+                        rt.child = Some(spawned);
                         let _ = send_update(
-                            updates,
-                            on_wake,
+                            rt.updates,
+                            rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
                                 title: "Daemon Starting".to_string(),
@@ -511,8 +748,8 @@ fn handle_command(
                     }
                     Err(error) => {
                         let _ = send_update(
-                            updates,
-                            on_wake,
+                            rt.updates,
+                            rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
                                 title: "Start Failed".to_string(),
@@ -523,48 +760,52 @@ fn handle_command(
                 }
             }
         }
-        WorkerCommand::Stop => match control.shutdown() {
-            Ok(()) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Info,
-                        title: "Daemon Stopping".to_string(),
-                        message: "Shutdown signal accepted by daemon.".to_string(),
-                    },
-                );
+        WorkerCommand::Stop => {
+            rt.reset_revision();
+            match rt.control.shutdown() {
+                Ok(()) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Info,
+                            title: "Daemon Stopping".to_string(),
+                            message: "Shutdown signal accepted by daemon.".to_string(),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Stop Failed".to_string(),
+                            message: format!("Cannot stop daemon: {error}"),
+                        },
+                    );
+                }
             }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Stop Failed".to_string(),
-                        message: format!("Cannot stop daemon: {error}"),
-                    },
-                );
-            }
-        },
+        }
         WorkerCommand::Restart => {
-            let _ = control.shutdown();
+            rt.reset_revision();
+            let _ = rt.control.shutdown();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
-                if matches!(control.status(), Err(ControlError::NotRunning)) {
+                if matches!(rt.control.status(), Err(ControlError::NotRunning)) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if let Some(mut old) = child.take() {
+            if let Some(mut old) = rt.child.take() {
                 let _ = old.try_wait();
             }
-            match spawn_daemon(exe, data_dir) {
+            match spawn_daemon(rt.exe, rt.data_dir) {
                 Ok(spawned) => {
-                    *child = Some(spawned);
+                    rt.child = Some(spawned);
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
                             title: "Daemon Restarted".to_string(),
@@ -574,8 +815,8 @@ fn handle_command(
                 }
                 Err(error) => {
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Restart Failed".to_string(),
@@ -585,114 +826,139 @@ fn handle_command(
                 }
             }
         }
-        WorkerCommand::Refresh => {}
+        WorkerCommand::Refresh => {
+            rt.reset_revision();
+            rt.last_non_running = None;
+        }
         WorkerCommand::SetPollInterval(interval) => {
-            *poll_interval = interval.max(Duration::from_millis(250));
+            rt.poll_interval = interval.max(Duration::from_millis(250));
+            rt.idle_streak = 0;
+        }
+        WorkerCommand::SetWindowHidden(hidden) => {
+            rt.window_hidden = hidden;
+            if !hidden {
+                rt.idle_streak = 0;
+            }
         }
         WorkerCommand::SetDesktopAlerts(enabled) => {
-            *desktop_alerts = enabled;
+            rt.desktop_alerts = enabled;
         }
         WorkerCommand::PairingDecision {
             device_id,
             accept,
             fingerprint,
-        } => match control.pairing_decision(&device_id, accept, &fingerprint) {
-            Ok(()) => {
-                let verb = if accept { "Accepted" } else { "Rejected" };
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: if accept {
-                            ToastKind::Success
-                        } else {
-                            ToastKind::Info
+        } => {
+            rt.idle_streak = 0;
+            match rt
+                .control
+                .pairing_decision(&device_id, accept, &fingerprint)
+            {
+                Ok(()) => {
+                    let verb = if accept { "Accepted" } else { "Rejected" };
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: if accept {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Info
+                            },
+                            title: format!("Pairing {verb}"),
+                            message: format!("{verb} pairing request for {device_id}."),
                         },
-                        title: format!("Pairing {verb}"),
-                        message: format!("{verb} pairing request for {device_id}."),
-                    },
-                );
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Pairing Decision Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
             }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Pairing Decision Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
+        }
+        WorkerCommand::PairRequest { device_id } => {
+            rt.idle_streak = 0;
+            match rt.control.pair_request(&device_id) {
+                Ok(key) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::PairVerificationKey {
+                            device_id: device_id.clone(),
+                            key: key.clone(),
+                        },
+                    );
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Info,
+                            title: "Pairing Requested".to_string(),
+                            message: format!("Verify key {key} on peer {device_id}."),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Pair Request Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
             }
-        },
-        WorkerCommand::PairRequest { device_id } => match control.pair_request(&device_id) {
-            Ok(key) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::PairVerificationKey {
-                        device_id: device_id.clone(),
-                        key: key.clone(),
-                    },
-                );
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Info,
-                        title: "Pairing Requested".to_string(),
-                        message: format!("Verify key {key} on peer {device_id}."),
-                    },
-                );
+        }
+        WorkerCommand::Unpair { device_id } => {
+            rt.idle_streak = 0;
+            match rt.control.unpair(&device_id) {
+                Ok(()) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Info,
+                            title: "Device Unpaired".to_string(),
+                            message: format!("Removed trust pin for {device_id}."),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Unpair Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
             }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Pair Request Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
-            }
-        },
-        WorkerCommand::Unpair { device_id } => match control.unpair(&device_id) {
-            Ok(()) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Info,
-                        title: "Device Unpaired".to_string(),
-                        message: format!("Removed trust pin for {device_id}."),
-                    },
-                );
-            }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Unpair Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
-            }
-        },
+        }
         WorkerCommand::PluginAction {
             device_id,
             action,
             quiet,
         } => {
+            if !quiet {
+                rt.idle_streak = 0;
+            }
             let plugin_name = action.target_plugin();
-            match control.plugin_action(&device_id, action) {
+            match rt.control.plugin_action(&device_id, action) {
                 Ok(()) => {
                     if !quiet {
                         let _ = send_update(
-                            updates,
-                            on_wake,
+                            rt.updates,
+                            rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Success,
                                 title: "Action Dispatched".to_string(),
@@ -703,8 +969,8 @@ fn handle_command(
                 }
                 Err(error) => {
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: format!("{plugin_name} Failed"),
@@ -715,16 +981,69 @@ fn handle_command(
             }
         }
         WorkerCommand::ShareFiles { device_id, paths } => {
+            rt.idle_streak = 0;
+            // Fresh cancellation flag per batch so `CancelRemainingBatch` aborts the active queue.
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            rt.batch_cancel = Arc::clone(&cancel_flag);
             spawn_file_shares(
-                data_dir.to_path_buf(),
+                rt.data_dir.to_path_buf(),
                 device_id,
                 paths,
-                updates.clone(),
-                on_wake.clone(),
+                cancel_flag,
+                rt.updates.clone(),
+                rt.on_wake.clone(),
             );
         }
+        WorkerCommand::CancelTransfer {
+            device_id,
+            transfer_id,
+        } => {
+            rt.idle_streak = 0;
+            match rt.control.cancel_transfer(&device_id, transfer_id) {
+                Ok(true) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Info,
+                            title: "Transfer Cancelled".to_string(),
+                            message: format!("Cancelled transfer #{transfer_id}."),
+                        },
+                    );
+                }
+                Ok(false) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Warning,
+                            title: "Transfer Already Finished".to_string(),
+                            message: format!(
+                                "Transfer #{transfer_id} was no longer active on the daemon."
+                            ),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Cancel Transfer Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        WorkerCommand::CancelRemainingBatch => {
+            rt.batch_cancel.store(true, Ordering::SeqCst);
+            rt.idle_streak = 0;
+        }
         WorkerCommand::SetGlobalPluginEnabled { plugin, enabled } => {
-            match control.set_global_plugin_enabled(&plugin, enabled) {
+            rt.idle_streak = 0;
+            match rt.control.set_global_plugin_enabled(&plugin, enabled) {
                 Ok(()) => {
                     let state_str = match enabled {
                         Some(true) => "enabled globally",
@@ -732,8 +1051,8 @@ fn handle_command(
                         None => "reset to default",
                     };
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Success,
                             title: "Plugin Default Updated".to_string(),
@@ -743,8 +1062,8 @@ fn handle_command(
                 }
                 Err(error) => {
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Plugin Toggle Failed".to_string(),
@@ -758,80 +1077,89 @@ fn handle_command(
             device_id,
             plugin,
             enabled,
-        } => match control.set_device_plugin_enabled(&device_id, &plugin, enabled) {
-            Ok(()) => {
-                let state_str = match enabled {
-                    Some(true) => "enabled for device",
-                    Some(false) => "disabled for device",
-                    None => "reset to global default",
-                };
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Success,
-                        title: "Device Plugin Updated".to_string(),
-                        message: format!("Plugin '{plugin}' {state_str}."),
-                    },
-                );
-            }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Device Plugin Toggle Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
-            }
-        },
-        WorkerCommand::SaveConfig { config } => match control.save_config(config) {
-            Ok(restart_required) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::ConfigSaved { restart_required },
-                );
-                let message = if restart_required {
-                    "Configuration saved. Restart the daemon to apply device name, incoming folder, or active-session plugin config changes."
-                } else {
-                    "Configuration saved and reloaded live."
-                };
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: if restart_required {
-                            ToastKind::Warning
-                        } else {
-                            ToastKind::Success
+        } => {
+            rt.idle_streak = 0;
+            match rt
+                .control
+                .set_device_plugin_enabled(&device_id, &plugin, enabled)
+            {
+                Ok(()) => {
+                    let state_str = match enabled {
+                        Some(true) => "enabled for device",
+                        Some(false) => "disabled for device",
+                        None => "reset to global default",
+                    };
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Success,
+                            title: "Device Plugin Updated".to_string(),
+                            message: format!("Plugin '{plugin}' {state_str}."),
                         },
-                        title: "Configuration Saved".to_string(),
-                        message: message.to_string(),
-                    },
-                );
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Device Plugin Toggle Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
             }
-            Err(error) => {
-                let _ = send_update(
-                    updates,
-                    on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Save Config Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
+        }
+        WorkerCommand::SaveConfig { config } => {
+            rt.idle_streak = 0;
+            match rt.control.save_config(config) {
+                Ok(restart_required) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::ConfigSaved { restart_required },
+                    );
+                    let message = if restart_required {
+                        "Configuration saved. Restart the daemon to apply device name, incoming folder, or active-session plugin config changes."
+                    } else {
+                        "Configuration saved and reloaded live."
+                    };
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: if restart_required {
+                                ToastKind::Warning
+                            } else {
+                                ToastKind::Success
+                            },
+                            title: "Configuration Saved".to_string(),
+                            message: message.to_string(),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let _ = send_update(
+                        rt.updates,
+                        rt.on_wake,
+                        WorkerUpdate::Toast {
+                            kind: ToastKind::Error,
+                            title: "Save Config Failed".to_string(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
             }
-        },
+        }
         WorkerCommand::GetSftpCredentials { device_id } => {
-            match control.get_sftp_credentials(&device_id) {
+            match rt.control.get_sftp_credentials(&device_id) {
                 Ok(credentials) => {
                     let has_creds = credentials.is_some();
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::SftpCredentialsLoaded {
                             device_id,
                             credentials,
@@ -839,8 +1167,8 @@ fn handle_command(
                     );
                     if !has_creds {
                         let _ = send_update(
-                            updates,
-                            on_wake,
+                            rt.updates,
+                            rt.on_wake,
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Warning,
                                 title: "SFTP Not Ready".to_string(),
@@ -851,8 +1179,8 @@ fn handle_command(
                 }
                 Err(error) => {
                     let _ = send_update(
-                        updates,
-                        on_wake,
+                        rt.updates,
+                        rt.on_wake,
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "SFTP Credentials Failed".to_string(),
@@ -862,19 +1190,28 @@ fn handle_command(
                 }
             }
         }
+        WorkerCommand::RunDoctor { compact_store } => {
+            let dir_buf = rt.data_dir.to_path_buf();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
+            std::thread::spawn(move || {
+                let report = doctor::run_doctor(&dir_buf, compact_store);
+                let _ = send_update(&tx, &wake, WorkerUpdate::DoctorFinished(report));
+            });
+        }
         WorkerCommand::QueryService => {
             spawn_service_query(
-                exe.to_path_buf(),
-                data_dir.to_path_buf(),
-                updates.clone(),
-                on_wake.clone(),
+                rt.exe.to_path_buf(),
+                rt.data_dir.to_path_buf(),
+                rt.updates.clone(),
+                rt.on_wake.clone(),
             );
         }
         WorkerCommand::InstallService => {
-            let exe_buf = exe.to_path_buf();
-            let dir_buf = data_dir.to_path_buf();
-            let tx = updates.clone();
-            let wake = on_wake.clone();
+            let exe_buf = rt.exe.to_path_buf();
+            let dir_buf = rt.data_dir.to_path_buf();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
                 match service::install_autostart(&dir_buf) {
                     Ok(_) => {
@@ -906,10 +1243,10 @@ fn handle_command(
             });
         }
         WorkerCommand::UninstallService => {
-            let exe_buf = exe.to_path_buf();
-            let dir_buf = data_dir.to_path_buf();
-            let tx = updates.clone();
-            let wake = on_wake.clone();
+            let exe_buf = rt.exe.to_path_buf();
+            let dir_buf = rt.data_dir.to_path_buf();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
                 match service::uninstall_autostart(&dir_buf) {
                     Ok(()) => {
@@ -941,18 +1278,18 @@ fn handle_command(
             });
         }
         WorkerCommand::CheckUpdates => {
-            let dir_buf = data_dir.to_path_buf();
-            let tx = updates.clone();
-            let wake = on_wake.clone();
+            let dir_buf = rt.data_dir.to_path_buf();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
                 let res = update::check_latest_release(&dir_buf).map_err(|e| e.to_string());
                 let _ = send_update(&tx, &wake, WorkerUpdate::UpdateChecked(res));
             });
         }
         WorkerCommand::ApplyUpdate => {
-            let dir_buf = data_dir.to_path_buf();
-            let tx = updates.clone();
-            let wake = on_wake.clone();
+            let dir_buf = rt.data_dir.to_path_buf();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
                 let res = update::apply_latest_release(&dir_buf).map_err(|e| e.to_string());
                 match &res {
@@ -983,16 +1320,16 @@ fn handle_command(
             });
         }
         WorkerCommand::ReadLocalClipboard => {
-            let tx = updates.clone();
-            let wake = on_wake.clone();
+            let tx = rt.updates.clone();
+            let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
                 let res = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())
-                    .and_then(|rt| {
+                    .and_then(|runtime| {
                         let cb = handfast_desktop::backends::clipboard();
-                        rt.block_on(cb.read_text()).map_err(|e| e.to_string())
+                        runtime.block_on(cb.read_text()).map_err(|e| e.to_string())
                     });
                 let _ = send_update(&tx, &wake, WorkerUpdate::ClipboardLoaded(res));
             });
@@ -1003,14 +1340,57 @@ fn handle_command(
 fn spawn_file_shares(
     data_dir: PathBuf,
     device_id: DeviceId,
-    paths: Vec<PathBuf>,
+    raw_paths: Vec<PathBuf>,
+    cancel_flag: Arc<AtomicBool>,
     updates: Sender<WorkerUpdate>,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    if paths.is_empty() {
+    if raw_paths.is_empty() {
         return;
     }
     std::thread::spawn(move || {
+        let expanded = match expand_share_paths(&raw_paths) {
+            Ok(exp) => exp,
+            Err(error) => {
+                let _ = send_update(
+                    &updates,
+                    &on_wake,
+                    WorkerUpdate::Toast {
+                        kind: ToastKind::Error,
+                        title: "Cannot Prepare Files".to_string(),
+                        message: error,
+                    },
+                );
+                return;
+            }
+        };
+
+        if expanded.truncated {
+            let _ = send_update(
+                &updates,
+                &on_wake,
+                WorkerUpdate::Toast {
+                    kind: ToastKind::Warning,
+                    title: "Folder Capped at 100 Files".to_string(),
+                    message: format!(
+                        "Sending the first {MAX_FOLDER_EXPANSION_FILES} top-level files."
+                    ),
+                },
+            );
+        }
+        if expanded.files.is_empty() {
+            let _ = send_update(
+                &updates,
+                &on_wake,
+                WorkerUpdate::Toast {
+                    kind: ToastKind::Warning,
+                    title: "No Regular Files Found".to_string(),
+                    message: "Selected folder contained no top-level regular files.".to_string(),
+                },
+            );
+            return;
+        }
+
         let client = match ControlClient::new(data_dir) {
             Ok(client) => client,
             Err(error) => {
@@ -1027,7 +1407,36 @@ fn spawn_file_shares(
             }
         };
 
-        for path in paths {
+        let total = expanded.files.len();
+        if total > 1 {
+            let _ = send_update(
+                &updates,
+                &on_wake,
+                WorkerUpdate::BatchProgress(BatchTransferProgress {
+                    active: true,
+                    completed: 0,
+                    total,
+                }),
+            );
+        }
+
+        for (idx, path) in expanded.files.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let remaining = total.saturating_sub(idx);
+                let _ = send_update(
+                    &updates,
+                    &on_wake,
+                    WorkerUpdate::Toast {
+                        kind: ToastKind::Info,
+                        title: "Batch Cancelled".to_string(),
+                        message: format!(
+                            "Skipped {remaining} remaining queued file(s) after {idx} completed."
+                        ),
+                    },
+                );
+                break;
+            }
+
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1067,6 +1476,26 @@ fn spawn_file_shares(
                     file_name,
                     result: outcome,
                 },
+            );
+
+            if total > 1 {
+                let _ = send_update(
+                    &updates,
+                    &on_wake,
+                    WorkerUpdate::BatchProgress(BatchTransferProgress {
+                        active: idx + 1 < total && !cancel_flag.load(Ordering::SeqCst),
+                        completed: idx + 1,
+                        total,
+                    }),
+                );
+            }
+        }
+
+        if total > 1 {
+            let _ = send_update(
+                &updates,
+                &on_wake,
+                WorkerUpdate::BatchProgress(BatchTransferProgress::default()),
             );
         }
     });
@@ -1136,18 +1565,124 @@ fn maybe_alert_new_pairings(
                     message: body.clone(),
                 },
             );
-            // Best-effort native OS toast off-thread.
             std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     let notifier = handfast_desktop::backends::notifier();
                     let note = handfast_desktop::Notification::new("Handfast", title, body);
-                    let _ = rt.block_on(notifier.notify(&note));
+                    let _ = runtime.block_on(notifier.notify(&note));
                 }
             });
         }
     }
     *seen = current;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_poll_delay_steps_visible_and_hidden_schedules_and_respects_transfers() {
+        let vis_base = Duration::from_secs(1);
+        assert_eq!(
+            next_adaptive_poll_delay(vis_base, false, 0, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(vis_base, false, 1, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(vis_base, false, 2, false),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(vis_base, false, 5, false),
+            Duration::from_secs(4)
+        );
+        // Active transfers override idle backoff.
+        assert_eq!(
+            next_adaptive_poll_delay(vis_base, false, 12, true),
+            Duration::from_secs(1)
+        );
+
+        let hid_base = Duration::from_secs(3);
+        assert_eq!(
+            next_adaptive_poll_delay(hid_base, true, 0, false),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(hid_base, true, 3, false),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(hid_base, true, 6, false),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            next_adaptive_poll_delay(hid_base, true, 9, true),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn expand_share_paths_caps_top_level_folders_at_100_and_skips_subdirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("nested");
+        std::fs::create_dir_all(&sub).expect("create subdir");
+        std::fs::write(sub.join("ignored.txt"), b"nested").expect("write nested");
+
+        for i in 0..105 {
+            let p = dir.path().join(format!("file_{i:03}.bin"));
+            std::fs::write(p, b"x").expect("write top-level");
+        }
+
+        let expanded = expand_share_paths(&[dir.path().to_path_buf()]).expect("expand ok");
+        assert_eq!(expanded.files.len(), MAX_FOLDER_EXPANSION_FILES);
+        assert!(expanded.truncated);
+        assert!(expanded.skipped_non_files >= 1);
+        assert!(expanded.files[0].ends_with("file_000.bin"));
+        assert!(expanded.files[99].ends_with("file_099.bin"));
+    }
+
+    #[test]
+    fn mpris_helper_constructors_build_expected_plugin_actions() {
+        let dev = DeviceId::new("0123456789abcdef0123456789abcdef").expect("valid id");
+        assert_eq!(
+            WorkerCommand::mpris_set_position(dev.clone(), "Spotify".into(), 42_000),
+            WorkerCommand::PluginAction {
+                device_id: dev.clone(),
+                action: PluginAction::MprisSetPosition {
+                    player: "Spotify".into(),
+                    position_ms: 42_000,
+                },
+                quiet: true,
+            }
+        );
+        assert_eq!(
+            WorkerCommand::mpris_set_loop_status(dev.clone(), "Spotify".into(), "Playlist"),
+            WorkerCommand::PluginAction {
+                device_id: dev.clone(),
+                action: PluginAction::MprisSetLoopStatus {
+                    player: "Spotify".into(),
+                    loop_status: "Playlist".into(),
+                },
+                quiet: true,
+            }
+        );
+        assert_eq!(
+            WorkerCommand::mpris_set_shuffle(dev.clone(), "Spotify".into(), true),
+            WorkerCommand::PluginAction {
+                device_id: dev,
+                action: PluginAction::MprisSetShuffle {
+                    player: "Spotify".into(),
+                    shuffle: true,
+                },
+                quiet: true,
+            }
+        );
+    }
 }

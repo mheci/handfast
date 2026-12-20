@@ -15,13 +15,11 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "BSL-1.0",
     # webpki-roots ships the Mozilla CA bundle as data, and ureq depends on it
     # directly.
     "CDLA-Permissive-2.0",
     "ISC",
     "Unicode-3.0",
-    "Ubuntu-font-1.0",
     "Zlib",
     "MPL-2.0",
     "OFL-1.1",
@@ -35,3 +33,6 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = [
+    "https://github.com/anomalyco/rune",
+]

@@ -60,7 +60,7 @@ The wire contract is verified independently of the production codec:
 | `handfast-desktop` | Desktop adapter traits, `Desktop::detect(DesktopOptions)`, `LocalFiles`, `winacl`, mock backend, Linux & native Windows backends | protocol |
 | `handfast-store` | `redb` tables, settings, device pins, per-device plugin enablement, migrations | runtime |
 | `handfast-testkit` | Independent wire/TLS/payload peers, 44 golden vectors, self-test CLI | production codec (dev-dep only) |
-| `handfast-daemon` | `handfast` binary, `handfast_daemon.dll` C-ABI JSON bridge, daemon composition root, `ControlClient`/`ControlPool` IPC, CLI, service, updater, Linux `egui` GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
+| `handfast-daemon` | `handfast` binary, `handfast_daemon.dll` C-ABI JSON bridge, daemon composition root, `ControlClient`/`ControlPool` IPC, CLI, service, updater, Linux Rune GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
 | `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 1.6, `.NET 10`) 8-workspace Fluent desktop studio (`AppController`, `IDaemonBackend`, `IUiDispatcher`, `FluentCardBuilder`) calling `handfast_daemon.dll` | protocol internals |
 | `ui/winui-tests` | Headless `.NET 10` interface test runner exercising `AppController`, `InMemoryDaemonBackend`, `ImmediateUiDispatcher`, and `RevisionGate` | live XAML window / native DLL |
 | `xtask` | Format, lint, test, build, version bumping (`bump-version`), packaging (`.deb`, `.rpm`, `.pkg.tar.zst`, `.msi`, portable), `SHA256SUMS` | runtime |
@@ -278,9 +278,9 @@ tests.
 - **Platform Split**:
   - **Windows**: Native **WinUI 3** (`ui/winui/Handfast.WinUI.csproj`, Windows
     App SDK 1.6 unpackaged self-contained runtime, Mica/Acrylic backdrop, Fluent
-    `NavigationView` across all 8 workspaces). `eframe`/`egui` is gated strictly
-    to `[target.'cfg(not(windows))'.dependencies]` so Windows compiles **zero**
-    `egui`/`eframe`/`winit`/`glow` crates. `handfast.exe gui [--minimized|--tray]`
+    `NavigationView` across all 8 workspaces). `rune` and `rune-kit` are gated
+    strictly to `[target.'cfg(not(windows))'.dependencies]` so Windows compiles
+    **zero** Rune or Linux GUI crates. `handfast.exe gui [--minimized|--tray]`
     launches `Handfast.WinUI.exe` beside `handfast.exe` (`winui\Handfast.WinUI.exe`),
     which calls into `handfast_daemon.dll` via two C-ABI functions
     (`handfast_ffi_call` / `handfast_ffi_free`, zeroizing response buffers on
@@ -298,30 +298,37 @@ tests.
     `--minimized` / `--tray`, `Handfast.WinUI.exe` defers XAML window creation
     until the first user open so background tray cold start avoids XAML visual
     tree allocation.
-  - **Linux**: Native Rust `egui`/`eframe` 8-workspace studio under
-    `#[cfg(all(feature = "gui", not(windows)))]`, sharing the exact same
-    `prefs.rs` (`gui.toml`) and `log_tail.rs` implementations.
+  - **Linux**: Native Rust **Rune** (`anomalyco/rune` + `rune-kit`) 8-workspace
+    studio under `#[cfg(all(feature = "gui", not(windows)))]`, rendering via
+    Vulkan with `cpu-boot` software rasterizer fallback across Wayland and X11
+    (`dlopen` with zero C build-time headers), AT-SPI2 accessibility,
+    virtualized SMS/contacts/log lists, progressive-disclosure `advanced_mode`,
+    and deterministic `rune::Runtime` headless + `a11y_audit` tests, while
+    sharing `prefs.rs` (`gui.toml`) and `log_tail.rs` with Windows.
 - **Single-Instance Activation**: `GuiSingleInstance` (Win32 named mutex +
   auto-reset wake event on Windows, called before WinUI XAML startup in
-  `Program.cs`; POSIX `flock` + `0600` Unix socket on Linux) ensures
-  re-launching `handfast gui` raises the running window instead of spawning
-  duplicate tray icons.
+  `Program.cs`; POSIX `flock` + `0600` Unix socket on Linux, plus Rune's
+  `desktop-shell` single-instance activation) ensures re-launching `handfast gui`
+  raises the running window instead of spawning duplicate tray icons.
 - **Icons & Win32 Resources**: `src/icon_render.rs` procedurally renders the
-  Handfast emblem (shared between runtime Win32 `OwnedHicon` / Linux
-  `egui::IconData`, `ui/winui/Assets/handfast.ico`, and `build.rs`, which embeds
-  a multi-size `16/32/48/256` `.ico` and `VERSIONINFO` resource into
-  `handfast.exe` via `rc.exe`).
+  Handfast emblem (shared between runtime Win32 `OwnedHicon` / Linux PNG & RGBA
+  window and tray icons via `src/icon.rs`, `ui/winui/Assets/handfast.ico`, and
+  `build.rs`, which embeds a multi-size `16/32/48/256` `.ico` and `VERSIONINFO`
+  resource into `handfast.exe` via `rc.exe`).
 - **System Tray**: On Windows, `src/tray/windows.rs` runs a dedicated Win32
   `Shell_NotifyIconW` message-loop thread with 4 badge states (`Connected`,
   `Idle`, `Attention`, `Stopped`), `TaskbarCreated` recovery, native right-click
   context menus (`SetForegroundWindow` + `WM_NULL`), and guaranteed `NIM_DELETE`
-  on drop (driven by WinUI 3 via `handfast_daemon.dll`). On Linux,
-  `src/tray/unix.rs` provides a zero-C-dependency graceful fallback
-  (`TrayHandle::is_supported() == false`).
+  on drop (driven by WinUI 3 via `handfast_daemon.dll`). On Linux, the Rune
+  desktop studio uses `AppSpec::tray` + `WindowSpec::hide_on_close` over pure-Rust
+  D-Bus `StatusNotifierItem` (`rune-dbus`), while `src/tray/unix.rs` retains a
+  zero-C-dependency non-GUI stub (`TrayHandle::is_supported() == false`).
 - **Native File & Folder Dialogs**: WinUI 3 uses native WinRT `FileOpenPicker`
   and `FolderPicker` (`WinRT.Interop.InitializeWithWindow`) plus `StorageFile`,
-  folder, URL, and plain-text window drag-and-drop; Linux uses off-thread
-  `zenity` / `kdialog`.
+  folder, URL, and plain-text window drag-and-drop; Linux uses Rune's XDG
+  Desktop Portal `native-file-dialog` (`Tx::open_file_dialog` /
+  `Tx::open_folder_dialog`) alongside window file-drop events (with off-thread
+  `zenity` / `kdialog` helpers available in `src/dialogs.rs`).
 
 ## Security & Windows ACLs
 
@@ -358,14 +365,15 @@ tests.
 1. `fmt` — `cargo fmt --all -- --check`.
 2. `clippy` — `cargo clippy --workspace --all-targets -- -D warnings`.
 3. `test` — `cargo test --workspace --all-targets` and `--doc`.
-4. `msrv (1.95)` — Rust `1.95.0`, checking both `cargo check --locked --workspace`
-   and `cargo check --locked -p handfast-daemon --features gui`.
+4. `msrv (1.99.1)` — Rust `1.99.1` (matching `anomalyco/rune`'s pinned toolchain),
+   checking both `cargo check --locked --workspace` and
+   `cargo check --locked -p handfast-daemon --features gui`.
 5. `deny` — `cargo-deny` for advisories, licenses, bans, and sources.
 6. `docs` — `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
 7. `gui` — Linux `clippy` + `test` for `handfast-daemon --features gui`.
 8. `windows` — Full parity on `windows-latest` with `-C target-feature=+crt-static`
    and `.NET 10 SDK`: `fmt`, `clippy` (workspace + `--features gui`, zero
-   `eframe`), `build --all-features --locked` (producing `handfast.exe` +
+   Rune crates), `build --all-features --locked` (producing `handfast.exe` +
    `handfast_daemon.dll`), full `cargo test --workspace --all-targets`,
    `dotnet build ui/winui/Handfast.WinUI.csproj -c Release -p:Platform=x64 -warnaserror`,
    `dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64`,

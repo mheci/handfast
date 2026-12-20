@@ -2,7 +2,7 @@
 //!
 //! This module has zero external dependencies so it can be shared verbatim
 //! between `build.rs` (which embeds `handfast.ico` into `handfast.exe`) and
-//! `crate::icon` (which builds runtime `egui::IconData` and Win32 `HICON`s).
+//! `crate::icon` (which builds runtime PNG/RGBA icons and Win32 `HICON`s).
 
 /// Raw straight-alpha RGBA image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]

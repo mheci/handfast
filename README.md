@@ -10,7 +10,7 @@
 
 ---
 
-Handfast talks the KDE Connect v7/v8 wire protocol directly, so it pairs out of the box with the official **KDE Connect Android**, **iOS**, and **`kdeconnect-kde`** desktop apps. Everything ships in one Rust binary (`handfast`) paired with a native **WinUI 3** desktop app on Windows 11 and a lightweight `egui` app on Linux.
+Handfast talks the KDE Connect v7/v8 wire protocol directly, so it pairs out of the box with the official **KDE Connect Android**, **iOS**, and **`kdeconnect-kde`** desktop apps. Everything ships in one Rust binary (`handfast`) paired with a native **WinUI 3** desktop app on Windows 11 and a native **Rune** desktop app on Linux.
 
 It is built to stay out of your way: the background daemon settles at **2 OS threads** and **~2.2 MB private RAM** on Windows, wakes from real OS events instead of busy polling, and the Windows app starts in the system tray without even loading XAML until you open the window.
 
@@ -24,7 +24,7 @@ All 31 KDE Connect plugin wire contracts are implemented:
 - **Notifications & SMS** — Phone notifications mirrored to native toasts (with dismiss, actions, and inline reply) plus virtualized SMS thread browsing, contact name lookup, attachments, and quick-send (`Ctrl+Enter`).
 - **Media, Volume & Commands** — MPRIS playback deck with seek slider, loop mode, and shuffle, remote audio sink volume/mute, custom remote commands, on-demand SFTP credentials, and searchable vCard contacts.
 - **Remote Input & Device Actions** — Virtual touchpad with sub-pixel movement, keyboard input, presenter mode, ping, ring / Find My Phone, battery & dual-SIM signal telemetry, workstation lock, and screensaver inhibit.
-- **Tray, Autostart & Diagnostics** — Native Windows system tray with live status badges, close-to-tray, logon autostart, `handfast doctor` health checks, one-click PII-redacted diagnostics export, and verified GitHub self-updates.
+- **Tray, Autostart & Diagnostics** — Native system tray integration (Win32 `Shell_NotifyIconW` status badges on Windows and D-Bus `StatusNotifierItem` via Rune on Linux), close-to-tray, logon autostart, `handfast doctor` health checks, one-click PII-redacted diagnostics export, and verified GitHub self-updates.
 
 ## Install
 
@@ -93,7 +93,7 @@ Or enable the NixOS module (`nixosModules.handfast`, with firewall rules, deskto
 | Platform | Status | Notes |
 | --- | --- | --- |
 | **Windows 11 (x64)** | Native WinUI 3 + Rust daemon | Native Win32/WinRT adapters for clipboard, notifications, battery, remote input, lock, screensaver inhibit, shell URLs, and tray. Local host adapters for `mpriscontrol`, `systemvolume`, `mmtelephony`, `virtualmonitor`, and `presenter` overlay are not implemented yet and are not advertised. |
-| **Linux (x86_64 / aarch64)** | Rust daemon + `egui` desktop app | Uses standard desktop tools (`wl-clipboard`/`xclip`, `notify-send`/`gdbus`, `playerctl`, `wpctl`, `xdotool`, `loginctl`, `systemd-inhibit`, `xdg-open`, `/sys/class/power_supply`, optional `mmcli`). |
+| **Linux (x86_64 / aarch64)** | Native Rune desktop app + Rust daemon | Vulkan GPU rendering with `cpu-boot` software fallback across Wayland and X11, D-Bus `StatusNotifierItem` tray, XDG portal file dialogs, AT-SPI2 accessibility, and standard desktop tools (`wl-clipboard`/`xclip`, `notify-send`/`gdbus`, `playerctl`, `wpctl`, `xdotool`, `loginctl`, `systemd-inhibit`, `xdg-open`, `/sys/class/power_supply`, optional `mmcli`). |
 | **Android / iOS** | Interop via official KDE Connect | Handfast does not ship its own mobile app — pair directly with official KDE Connect on Android or iOS. |
 | **macOS** | Not supported yet | — |
 
@@ -124,10 +124,10 @@ Keyboard shortcuts in the desktop app: `Ctrl+1`–`Ctrl+8` switch workspaces, `F
 
 ## Building from Source
 
-Requires **Rust 1.95+**.
+Requires **Rust 1.99.1+**.
 
-- **Linux GUI headers** (for `--features gui`): `libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`
-- **Windows GUI toolchain**: `.NET 10 SDK` + Windows App SDK 1.6 (`ui/winui/Handfast.WinUI.csproj`; Windows builds compile zero `egui`/`eframe` code and bridge to Rust through `handfast_daemon.dll`)
+- **Linux GUI runtime libraries** (loaded dynamically via `dlopen` for `--features gui`; no C headers needed at build time): `libvulkan1 mesa-vulkan-drivers libwayland-client0 libxcb1 libxkbcommon0 libxkbcommon-x11-0`
+- **Windows GUI toolchain**: `.NET 10 SDK` + Windows App SDK 1.6 (`ui/winui/Handfast.WinUI.csproj`; Windows builds compile zero Linux GUI / Rune crates and bridge to Rust through `handfast_daemon.dll`)
 
 ```sh
 cargo run --locked -p xtask -- build                # release daemon + desktop GUI

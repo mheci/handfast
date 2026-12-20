@@ -14,6 +14,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   fmt:
@@ -56,18 +57,18 @@ jobs:
       - run: cargo test --workspace --doc
 
   msrv:
-    name: msrv (1.95)
+    name: msrv (1.99.1)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libwayland-client0 libxcb1 libxkbcommon0 libxkbcommon-x11-0
       - run: cargo check --locked --workspace
       - run: cargo check --locked -p handfast-daemon --features gui
 
@@ -104,11 +105,11 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # eframe builds winit, glutin and accesskit. These are the X11 and
-      # Wayland development packages those backends need on ubuntu-latest.
+      # Rune loads Wayland, XCB, XKB, and Vulkan dynamically via dlopen() and
+      # provides CPU-boot + Mesa lavapipe Vulkan support for headless tests.
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libwayland-client0 libxcb1 libxkbcommon0 libxkbcommon-x11-0
       - run: cargo clippy -p handfast-daemon --features gui --all-targets -- -D warnings
       - run: cargo test -p handfast-daemon --features gui --lib
 
@@ -169,8 +170,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install GUI build dependencies
-        run: apt-get update && apt-get install -y --no-install-recommends pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Install GUI runtime libraries
+        run: apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libwayland-client0 libxcb1 libxkbcommon0 libxkbcommon-x11-0
       - run: cargo run -p xtask -- build
       - run: cargo run -p xtask -- deb --glibc auto --label debian13 --out dist
       - run: dpkg-deb -I dist/*.deb && dpkg-deb -c dist/*.deb
@@ -185,8 +186,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install GUI build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Install GUI runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libwayland-client0 libxcb1 libxkbcommon0 libxkbcommon-x11-0
       - run: cargo run -p xtask -- build
       - run: cargo run -p xtask -- deb --glibc auto --label ubuntu-lts --out dist
       - run: dpkg-deb -I dist/*.deb && dpkg-deb -c dist/*.deb
@@ -198,7 +199,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Install build and RPM packaging dependencies
-        run: dnf install -y git cargo rust gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel rpm-build
+        run: dnf install -y git cargo rust gcc vulkan-loader wayland-libs-client libxcb libxkbcommon libxkbcommon-x11 rpm-build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo run -p xtask -- build
       - run: cargo run -p xtask -- rpm --label fedora --out dist
@@ -214,7 +215,7 @@ jobs:
         run: pacman -Syu --noconfirm git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build and packaging tools
-        run: pacman -S --noconfirm --needed base-devel rust libx11 libxkbcommon wayland mesa
+        run: pacman -S --noconfirm --needed base-devel rust vulkan-icd-loader vulkan-swrast wayland libxcb libxkbcommon libxkbcommon-x11
       - run: cargo run -p xtask -- build
       - run: cargo run -p xtask -- arch --out dist
       - run: ls -lh dist/*.pkg.tar.*

@@ -1,4 +1,5 @@
-//! Eight-view navigation registry and shared presentation helpers.
+//! Eight-workspace navigation registry and shared presentation helpers for the
+//! Handfast Linux Rune desktop studio.
 
 pub mod devices;
 pub mod media;
@@ -9,12 +10,13 @@ pub mod remote_input;
 pub mod settings;
 pub mod share;
 
-use eframe::egui::Key;
 use handfast_proto::DeviceId;
 use handfast_runtime::{DeviceTelemetry, PluginSlotStatus};
+use rune::{Icon, Key};
 
 use crate::control::{DaemonStatus, GuiSnapshot, PairedDevice};
 
+use super::theme;
 use super::worker::DaemonState;
 
 /// Top-level navigation destinations in the left sidebar rail.
@@ -35,12 +37,12 @@ pub enum NavView {
     RemoteInput,
     /// Complete 31-plugin feature inclusion studio (global defaults + per-device overrides).
     Plugins,
-    /// Host `plugins.toml` editor, `gui.toml` preferences, autostart service, firewall, updater, and live logs.
+    /// Host `plugins.toml` editor, `gui.toml` preferences, autostart service, firewall, updater, doctor, and live logs.
     Settings,
 }
 
 impl NavView {
-    /// All 8 enterprise views in sidebar presentation order (`Ctrl+1` .. `Ctrl+8`).
+    /// All 8 workspaces in sidebar presentation order (`Ctrl+1` .. `Ctrl+8`).
     pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Devices,
@@ -67,7 +69,7 @@ impl NavView {
         }
     }
 
-    /// Descriptive view header subtitle.
+    /// Descriptive workspace header subtitle.
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
@@ -78,7 +80,7 @@ impl NavView {
                 "Approve SAS pairing prompts, manage trusted certificates, and ping or ring peers"
             }
             Self::Share => {
-                "Drop files anywhere to stream, push clipboard text or URLs, and monitor transfers"
+                "Drop files or folders anywhere to stream, push clipboard text or URLs, and manage transfers"
             }
             Self::Messaging => {
                 "Reply to mirrored phone notifications and browse or compose SMS conversations"
@@ -93,8 +95,38 @@ impl NavView {
                 "Configure global defaults and live per-device inclusions across all 31 KDE Connect plugins"
             }
             Self::Settings => {
-                "Manage daemon configuration, tray behavior, logon autostart, firewall rules, updates, and logs"
+                "Manage daemon configuration, tray behavior, systemd autostart, firewall, updates, diagnostics, and logs"
             }
+        }
+    }
+
+    /// Stable Rune element key for this workspace's `SidebarRow`.
+    #[must_use]
+    pub const fn nav_key(self) -> &'static str {
+        match self {
+            Self::Overview => "nav-overview",
+            Self::Devices => "nav-devices",
+            Self::Share => "nav-share",
+            Self::Messaging => "nav-messaging",
+            Self::Media => "nav-media",
+            Self::RemoteInput => "nav-remote-input",
+            Self::Plugins => "nav-plugins",
+            Self::Settings => "nav-settings",
+        }
+    }
+
+    /// Leading monochrome SVG icon for this workspace.
+    #[must_use]
+    pub const fn icon(self) -> &'static Icon {
+        match self {
+            Self::Overview => &theme::ICON_OVERVIEW,
+            Self::Devices => &theme::ICON_DEVICES,
+            Self::Share => &theme::ICON_SHARE,
+            Self::Messaging => &theme::ICON_MESSAGING,
+            Self::Media => &theme::ICON_MEDIA,
+            Self::RemoteInput => &theme::ICON_REMOTE_INPUT,
+            Self::Plugins => &theme::ICON_PLUGINS,
+            Self::Settings => &theme::ICON_SETTINGS,
         }
     }
 
@@ -113,18 +145,38 @@ impl NavView {
         }
     }
 
-    /// Match a `Ctrl+1..8` digit key to its target view.
+    /// Human-readable shortcut badge (`"Ctrl+1"` .. `"Ctrl+8"`).
     #[must_use]
-    pub const fn from_digit_key(key: Key) -> Option<Self> {
-        match key {
-            Key::Num1 => Some(Self::Overview),
-            Key::Num2 => Some(Self::Devices),
-            Key::Num3 => Some(Self::Share),
-            Key::Num4 => Some(Self::Messaging),
-            Key::Num5 => Some(Self::Media),
-            Key::Num6 => Some(Self::RemoteInput),
-            Key::Num7 => Some(Self::Plugins),
-            Key::Num8 => Some(Self::Settings),
+    pub const fn shortcut_hint(self) -> &'static str {
+        match self {
+            Self::Overview => "Ctrl+1",
+            Self::Devices => "Ctrl+2",
+            Self::Share => "Ctrl+3",
+            Self::Messaging => "Ctrl+4",
+            Self::Media => "Ctrl+5",
+            Self::RemoteInput => "Ctrl+6",
+            Self::Plugins => "Ctrl+7",
+            Self::Settings => "Ctrl+8",
+        }
+    }
+
+    /// Match a `Ctrl+1..8` Rune [`Key`] to its target workspace.
+    #[must_use]
+    pub fn from_digit_key(key: &Key) -> Option<Self> {
+        let digit = match key {
+            Key::Command(ch) => *ch,
+            Key::Text(s) if s.len() == 1 => s.as_bytes()[0] as char,
+            _ => return None,
+        };
+        match digit {
+            '1' => Some(Self::Overview),
+            '2' => Some(Self::Devices),
+            '3' => Some(Self::Share),
+            '4' => Some(Self::Messaging),
+            '5' => Some(Self::Media),
+            '6' => Some(Self::RemoteInput),
+            '7' => Some(Self::Plugins),
+            '8' => Some(Self::Settings),
             _ => None,
         }
     }
@@ -213,19 +265,10 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// Format whole uptime seconds into a concise `Xh Ym Zs` string.
+/// Format daemon uptime at minute granularity (`< 1m`, `14m`, `2h 14m`) to avoid `1 Hz` redraws.
 #[must_use]
 pub fn format_uptime(secs: u64) -> String {
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    let rem = secs % 60;
-    if hours > 0 {
-        format!("{hours}h {mins}m {rem}s")
-    } else if mins > 0 {
-        format!("{mins}m {rem}s")
-    } else {
-        format!("{rem}s")
-    }
+    theme::format_uptime_minutes(secs)
 }
 
 /// Cross-view navigation jump emitted by quick actions across cards.

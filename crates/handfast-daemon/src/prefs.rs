@@ -1,7 +1,7 @@
 //! Platform-neutral persistent desktop GUI preferences stored in `<data_dir>/gui.toml`.
 //!
 //! Shared between the Windows WinUI 3 desktop client (via the Rust C-ABI JSON
-//! FFI bridge) and the Linux `eframe`/`egui` desktop client, using a
+//! FFI bridge) and the Linux Rune desktop client, using a
 //! zero-dependency TOML subset parser and atomic writer.
 
 use std::collections::BTreeSet;

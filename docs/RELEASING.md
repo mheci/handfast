@@ -9,15 +9,15 @@ manually by pushing a tag.
 
 | Platform | Asset | Build host |
 | --- | --- | --- |
-| Debian 13 (Trixie, latest Stable), amd64 | `handfast_<version>_debian13_amd64.deb` | `rust:1.95-trixie` |
-| Debian 12 (Bookworm), amd64 | `handfast_<version>_debian12_amd64.deb` | `rust:1.95-bookworm` |
+| Debian 13 (Trixie, latest Stable), amd64 | `handfast_<version>_debian13_amd64.deb` | `rust:1.100-trixie` |
+| Debian 12 (Bookworm), amd64 | `handfast_<version>_debian12_amd64.deb` | `rust:1.100-bookworm` |
 | Ubuntu 26.04 LTS, amd64 | `handfast_<version>_ubuntu26.04_amd64.deb` | `ubuntu-26.04` |
 | Ubuntu 24.04 LTS, amd64 | `handfast_<version>_ubuntu24.04_amd64.deb` | `ubuntu-24.04` |
 | Fedora, x86_64 | `handfast-<version>-1.fedora.x86_64.rpm` | `fedora:latest` |
 | Arch Linux, x86_64 | `handfast-bin-<pkgver>-1-x86_64.pkg.tar.zst` | `archlinux:latest` |
 | NixOS / Nix Flakes (`x86_64-linux`, `aarch64-linux`) | Verified by `nix flake check` & `nix build .#handfast` | `ubuntu-latest` + Determinate Nix |
 | Windows 11, x64 | `handfast-<msi-version>-x64.msi` | `windows-latest` |
-| Linux x86_64, portable | `handfast-x86_64-unknown-linux-gnu` | `rust:1.95-bookworm` |
+| Linux x86_64, portable | `handfast-x86_64-unknown-linux-gnu` | `rust:1.100-bookworm` |
 | Windows x64, portable (signed releases) | `handfast-x86_64-pc-windows-msvc.exe` & `handfast-x86_64-pc-windows-msvc-winui.zip` | `windows-latest` |
 | All platforms | `THIRD-PARTY-NOTICES.md` | `ubuntu-latest` |
 | Every file above | `SHA256SUMS` | `ubuntu-latest` |
@@ -37,7 +37,8 @@ into `target/release/winui/`, harvesting it with WiX `heat.exe` so clean
 Windows 11 machines require no preinstalled `.NET 10` runtime. `xtask portable`
 bundles `dist/handfast-x86_64-pc-windows-msvc-winui.zip` alongside the
 standalone `handfast-x86_64-pc-windows-msvc.exe` updater asset. The Linux jobs
-install the X11, Wayland, and OpenGL development packages for the `eframe` GUI.
+install the Vulkan loader, Mesa Vulkan drivers, Wayland client, XCB, and
+xkbcommon runtime libraries loaded dynamically by the Rune GUI.
 The portable assets are signed on Windows; `handfast update` downloads the bare
 binary asset for its target triple and verifies `SHA256SUMS` (+ Authenticode
 with full-chain revocation checks on Windows).

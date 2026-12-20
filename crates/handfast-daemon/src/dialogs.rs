@@ -1,7 +1,7 @@
 //! Off-thread native OS file/folder picker dialogs and file-manager opener.
 //!
 //! - On Windows, uses native Win32 `GetOpenFileNameW` (with multi-file selection)
-//!   and `SHBrowseForFolderW` (COM STA) on a background thread so the `egui` UI
+//!   and `SHBrowseForFolderW` (COM STA) on a background thread so the UI
 //!   thread never stalls.
 //! - On Linux/Unix, tries `zenity` then `kdialog` off-thread with a clear error
 //!   message if neither CLI dialog helper is installed.
@@ -53,7 +53,7 @@ impl DialogPending {
 /// Open a native multi-file selection dialog on a background thread.
 ///
 /// `on_complete` (if provided) is invoked immediately after the result is
-/// queued so `egui::Context::request_repaint` can wake the UI loop.
+/// queued so the caller can wake its UI loop.
 #[must_use]
 pub fn pick_files_async(
     title: impl Into<String>,

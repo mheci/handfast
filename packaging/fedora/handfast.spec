@@ -5,23 +5,19 @@ Name:           handfast
 Version:        %{pkg_version}
 Release:        %{?pkg_release}%{!?pkg_release:1%{?dist}}
 Summary:        Clean-room, Rust-native KDE Connect implementation
-License:        MIT AND BSL-1.0 AND CDLA-Permissive-2.0 AND OFL-1.1 AND Ubuntu-font-1.0
+License:        MIT AND CDLA-Permissive-2.0 AND OFL-1.1 AND BSD-3-Clause
 URL:            https://github.com/mheci/handfast
 
 Provides:       handfastd = %{version}-%{release}
 Obsoletes:      handfastd < 0.3.0
 Conflicts:      handfastd
 
-# Runtime libraries loaded via ELF DT_NEEDED or dlopen() by eframe/winit/glow on Wayland and X11.
-Requires:       libglvnd-glx
-Requires:       libglvnd-egl
+# Runtime libraries loaded via dlopen() by Rune on Wayland, X11, and Vulkan.
+Requires:       vulkan-loader
 Requires:       wayland-libs-client
+Requires:       libxcb
 Requires:       libxkbcommon
 Requires:       libxkbcommon-x11
-Requires:       libX11
-Requires:       libXcursor
-Requires:       libXi
-Requires:       libXrandr
 
 Recommends:     wl-clipboard
 Recommends:     xclip

@@ -1173,7 +1173,7 @@ mod tests {
         assert!(updated_root.contains("[workspace.package]\nversion = \"0.4.0\""));
         assert!(updated_root.contains("clap = { version = \"4.6.10\""));
 
-        let crate_toml = "[package]\nname = \"handfast-daemon\"\nversion.workspace = true\n\n[dependencies]\nhandfast-proto = { path = \"../handfast-proto\", version = \"0.3.0\" }\neframe = { version = \"0.38.1\", optional = true }\n\n[dev-dependencies]\nhandfast-net = { path = \"../handfast-net\", version = \"0.3.0\", features = [\"test-support\"] }\n";
+        let crate_toml = "[package]\nname = \"handfast-daemon\"\nversion.workspace = true\n\n[dependencies]\nhandfast-proto = { path = \"../handfast-proto\", version = \"0.3.0\" }\nrune = { git = \"https://github.com/anomalyco/rune\", optional = true }\n\n[dev-dependencies]\nhandfast-net = { path = \"../handfast-net\", version = \"0.3.0\", features = [\"test-support\"] }\n";
         let (updated_crate, count) = rewrite_crate_cargo_toml(crate_toml, "0.4.0");
         assert_eq!(count, 2);
         assert!(updated_crate
@@ -1181,7 +1181,8 @@ mod tests {
         assert!(updated_crate.contains(
             "handfast-net = { path = \"../handfast-net\", version = \"0.4.0\", features = [\"test-support\"] }"
         ));
-        assert!(updated_crate.contains("eframe = { version = \"0.38.1\", optional = true }"));
+        assert!(updated_crate
+            .contains("rune = { git = \"https://github.com/anomalyco/rune\", optional = true }"));
 
         let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\r\n  <PropertyGroup>\r\n    <Version>0.3.0</Version>\r\n  </PropertyGroup>\r\n  <ItemGroup>\r\n    <PackageReference Include=\"Microsoft.WindowsAppSDK\" Version=\"1.6.250602001\" />\r\n  </ItemGroup>\r\n</Project>\r\n";
         let updated_csproj = rewrite_csproj_version(csproj, "0.4.0").expect("rewrite csproj");
