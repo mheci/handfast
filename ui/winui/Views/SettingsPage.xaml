@@ -80,8 +80,7 @@
                             OnContent=""
                             OffContent=""
                             MinWidth="0"
-                            VerticalAlignment="Center"
-                            Toggled="OnAdvancedModeSwitchToggled" />
+                            VerticalAlignment="Center" />
                     </Grid>
 
                     <!-- Touchpad sensitivity (always available) + Polling intervals (Advanced Mode) -->
@@ -97,8 +96,7 @@
                                 HorizontalAlignment="Stretch"
                                 Minimum="0.25"
                                 Maximum="5.0"
-                                StepFrequency="0.05"
-                                ValueChanged="OnPrefSliderValueChanged" />
+                                StepFrequency="0.05" />
                         </StackPanel>
 
                         <StackPanel x:Name="VisiblePollCell" Spacing="4" Visibility="Collapsed">
@@ -110,8 +108,7 @@
                                 x:Name="VisiblePollSlider"
                                 Minimum="250"
                                 Maximum="10000"
-                                StepFrequency="250"
-                                ValueChanged="OnPrefSliderValueChanged" />
+                                StepFrequency="250" />
                         </StackPanel>
 
                         <StackPanel x:Name="HiddenPollCell" Spacing="4" Visibility="Collapsed">
@@ -123,8 +120,7 @@
                                 x:Name="HiddenPollSlider"
                                 Minimum="500"
                                 Maximum="30000"
-                                StepFrequency="500"
-                                ValueChanged="OnPrefSliderValueChanged" />
+                                StepFrequency="500" />
                         </StackPanel>
                     </Grid>
                 </StackPanel>

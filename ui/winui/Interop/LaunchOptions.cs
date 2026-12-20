@@ -3,21 +3,22 @@ namespace Handfast.WinUI.Interop;
 /// <summary>
 /// Parsed command-line launch options passed by <c>handfast.exe gui</c> or a direct invocation.
 /// </summary>
-public sealed record LaunchOptions(string? DataDir, bool StartMinimized)
+public sealed record LaunchOptions(string? DataDir, bool StartMinimized, bool SmokeViews = false)
 {
     /// <summary>
     /// Process-wide launch options populated by <see cref="Program.Main"/>.
     /// </summary>
-    public static LaunchOptions Current { get; internal set; } = new(null, false);
+    public static LaunchOptions Current { get; internal set; } = new(null, false, false);
 
     /// <summary>
     /// Parse <c>--data-dir &lt;path&gt;</c>, <c>--data-dir=&lt;path&gt;</c>,
-    /// <c>--minimized</c>, and <c>--tray</c>.
+    /// <c>--minimized</c>, <c>--tray</c>, and <c>--smoke-views</c>.
     /// </summary>
     public static LaunchOptions Parse(string[] args)
     {
         string? dataDir = null;
         bool minimized = false;
+        bool smokeViews = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -26,6 +27,10 @@ public sealed record LaunchOptions(string? DataDir, bool StartMinimized)
                 || string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
             {
                 minimized = true;
+            }
+            else if (string.Equals(arg, "--smoke-views", StringComparison.OrdinalIgnoreCase))
+            {
+                smokeViews = true;
             }
             else if (string.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase)
                 && i + 1 < args.Length)
@@ -46,6 +51,6 @@ public sealed record LaunchOptions(string? DataDir, bool StartMinimized)
             }
         }
 
-        return new LaunchOptions(dataDir, minimized);
+        return new LaunchOptions(dataDir, minimized, smokeViews);
     }
 }

@@ -20,6 +20,7 @@ public sealed partial class SettingsPage : Page
     private readonly RevisionGate _appsGate = new();
     private readonly RevisionGate _logsGate = new();
     private readonly List<string> _visibleLogRawLines = [];
+    private readonly bool _initialized;
     private bool _syncingControls;
     private bool _pickerOpen;
     private double _viewportWidth = 900;
@@ -28,11 +29,17 @@ public sealed partial class SettingsPage : Page
     public SettingsPage()
     {
         InitializeComponent();
+        _initialized = true;
         ActualThemeChanged += (_, _) =>
         {
             Render();
             RenderLogs();
         };
+
+        PrefAdvancedModeSwitch.Toggled += OnAdvancedModeSwitchToggled;
+        PrefSensSlider.ValueChanged += OnPrefSliderValueChanged;
+        VisiblePollSlider.ValueChanged += OnPrefSliderValueChanged;
+        HiddenPollSlider.ValueChanged += OnPrefSliderValueChanged;
 
         PointerEventHandler releaseHandler = new(OnPrefSliderPointerReleased);
         VisiblePollSlider.AddHandler(UIElement.PointerReleasedEvent, releaseHandler, handledEventsToo: true);
@@ -846,7 +853,7 @@ public sealed partial class SettingsPage : Page
 
     private void OnAdvancedModeSwitchToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncingControls)
+        if (!_initialized || _syncingControls)
         {
             return;
         }
@@ -861,7 +868,7 @@ public sealed partial class SettingsPage : Page
 
     private void OnPrefSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_syncingControls)
+        if (!_initialized || _syncingControls)
         {
             return;
         }

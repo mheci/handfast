@@ -71,8 +71,7 @@
                                 Width="200"
                                 Minimum="0.25"
                                 Maximum="5.0"
-                                StepFrequency="0.05"
-                                ValueChanged="OnSensitivityValueChanged" />
+                                StepFrequency="0.05" />
                             <TextBlock x:Name="SensitivityValueText" Grid.Column="2" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
                         </Grid>
 

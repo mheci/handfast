@@ -7,24 +7,29 @@ namespace Handfast.WinUI;
 
 public static class Program
 {
+    public static int ExitCode { get; internal set; }
+
     [STAThread]
     public static int Main(string[] args)
     {
         LaunchOptions.Current = LaunchOptions.Parse(args);
 
-        // Enforce per-data_dir single instance via the audited Rust Win32
-        // named-mutex + wake-event guard before initializing WinUI XAML.
-        try
+        if (!LaunchOptions.Current.SmokeViews)
         {
-            if (!HandfastBridge.SingleInstanceAcquire(LaunchOptions.Current.DataDir))
+            // Enforce per-data_dir single instance via the audited Rust Win32
+            // named-mutex + wake-event guard before initializing WinUI XAML.
+            try
             {
-                return 0;
+                if (!HandfastBridge.SingleInstanceAcquire(LaunchOptions.Current.DataDir))
+                {
+                    return 0;
+                }
             }
-        }
-        catch
-        {
-            // Fall through to launch normally if the native bridge cannot be
-            // loaded yet so MainWindow can surface a clear diagnostic banner.
+            catch
+            {
+                // Fall through to launch normally if the native bridge cannot be
+                // loaded yet so MainWindow can surface a clear diagnostic banner.
+            }
         }
 
         WinRT.ComWrappersSupport.InitializeComWrappers();
@@ -36,6 +41,6 @@ public static class Program
             _ = new App();
         });
 
-        return 0;
+        return ExitCode;
     }
 }

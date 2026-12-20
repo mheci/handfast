@@ -36,7 +36,10 @@ public sealed partial class MainWindow : Window
 
         _appWindow = WindowInterop.GetAppWindow(this);
         WindowInterop.ApplyAppIcon(this);
-        WindowInterop.SetInitialSizeAndCenter(this, 1180, 780);
+        if (!LaunchOptions.Current.SmokeViews)
+        {
+            WindowInterop.SetInitialSizeAndCenter(this, 1180, 780);
+        }
         WindowInterop.SetMinWindowSize(this, 640, 500);
 
         _appWindow.Closing += OnAppWindowClosing;
@@ -77,6 +80,10 @@ public sealed partial class MainWindow : Window
 
     private void ApplyWindowVisibility(bool visible)
     {
+        if (LaunchOptions.Current.SmokeViews)
+        {
+            return;
+        }
         if (visible)
         {
             WindowInterop.ShowAndActivate(this);
@@ -340,6 +347,7 @@ public sealed partial class MainWindow : Window
 
     private void RebuildToastStack()
     {
+        UpdateToastStackWidth(RootGrid.ActualWidth);
         ToastStackPanel.Children.Clear();
         foreach (ToastNotification toast in _controller.Toasts)
         {
@@ -348,8 +356,8 @@ public sealed partial class MainWindow : Window
             {
                 IsOpen = true,
                 IsClosable = true,
-                Title = toast.Title,
-                Message = toast.Message,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Title = toast.Title ?? string.Empty,
                 Severity = toast.Severity switch
                 {
                     ToastSeverity.Success => InfoBarSeverity.Success,
@@ -358,9 +366,29 @@ public sealed partial class MainWindow : Window
                     _ => InfoBarSeverity.Informational,
                 },
             };
+            if (!string.IsNullOrWhiteSpace(toast.Message))
+            {
+                bar.Content = new TextBlock
+                {
+                    Text = toast.Message,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12.5,
+                    Margin = new Thickness(0, 0, 0, 12),
+                    IsTextSelectionEnabled = true,
+                };
+            }
             bar.CloseButtonClick += (_, _) => _controller.DismissToast(toastId);
             ToastStackPanel.Children.Add(bar);
         }
+    }
+
+    private void UpdateToastStackWidth(double windowWidth)
+    {
+        double targetWidth = windowWidth > 0
+            ? Math.Clamp(windowWidth - 36, 260, 388)
+            : 360;
+        ToastStackPanel.Width = targetWidth;
+        ToastStackPanel.MaxWidth = targetWidth;
     }
 
     // -----------------------------------------------------------------------
@@ -416,6 +444,7 @@ public sealed partial class MainWindow : Window
         GlobalDropBanner.Margin = w < 720
             ? new Thickness(16, 12, 16, 0)
             : new Thickness(24, 14, 24, 0);
+        UpdateToastStackWidth(w);
         UpdatePaneFooterVisibility();
     }
 

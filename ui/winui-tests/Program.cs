@@ -221,7 +221,7 @@ public static class Program
         var promptA = new PairingSummary
         {
             DeviceId = "phone_12345678",
-            DeviceName = "Redmi Note 12",
+            DeviceName = "Demo Phone",
             Fingerprint = "SHA256_FP_1",
             VerificationKey = "CAFEBABE",
         };
@@ -441,7 +441,7 @@ public static class Program
         var dispatcher = new ImmediateUiDispatcher();
         using var guard = CreateController(backend, dispatcher, out AppController ctrl);
 
-        backend.SnapshotResult = RunningSnapshotWithPeers(("86d68225cbf34d16aab465bfddaff47a", "Redmi Note 12", true, false));
+        backend.SnapshotResult = RunningSnapshotWithPeers(("a1b2c3d4e5f60718293a4b5c6d7e8f90", "Demo Phone", true, false));
         await ctrl.InitializeAsync(cliMinimized: false);
         Assert(!ctrl.AdvancedMode, "AppController.AdvancedMode must start false by default");
 
@@ -469,15 +469,20 @@ public static class Program
 
         // Clean vs Advanced peer label & human plugin/adapter titles
         AssertEqual(
-            "Redmi Note 12",
-            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "86d68225cbf34d16aab465bfddaff47a", includeRawId: false),
+            "Demo Phone",
+            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "a1b2c3d4e5f60718293a4b5c6d7e8f90", includeRawId: false),
             "Default mode hides raw 32-hex DeviceId");
         Assert(
-            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "86d68225cbf34d16aab465bfddaff47a", includeRawId: true)
-                .Contains("86d68225cbf34d16aab465bfddaff47a", StringComparison.Ordinal),
+            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "a1b2c3d4e5f60718293a4b5c6d7e8f90", includeRawId: true)
+                .Contains("a1b2c3d4e5f60718293a4b5c6d7e8f90", StringComparison.Ordinal),
             "Advanced mode includes raw DeviceId");
         AssertEqual("File, Text & Link Sharing", FormattingHelpers.FriendlyPluginTitle("share"), "Friendly plugin title");
         AssertEqual("Core KDE Connect protocol", FormattingHelpers.FriendlyAdapterLabel("none"), "Friendly adapter label");
+
+        LaunchOptions parsed = LaunchOptions.Parse(["--data-dir", @"C:\Temp\Smoke", "--minimized", "--smoke-views"]);
+        AssertEqual(@"C:\Temp\Smoke", parsed.DataDir, "LaunchOptions DataDir");
+        Assert(parsed.StartMinimized, "LaunchOptions StartMinimized");
+        Assert(parsed.SmokeViews, "LaunchOptions SmokeViews");
     }
 
     // -----------------------------------------------------------------------

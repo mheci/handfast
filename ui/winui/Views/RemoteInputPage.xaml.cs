@@ -42,6 +42,7 @@ public sealed partial class RemoteInputPage : Page
     private readonly AppController _controller = App.Controller;
     private readonly List<FrameworkElement> _navKeyButtons = [];
     private readonly List<FrameworkElement> _fnKeyButtons = [];
+    private readonly bool _initialized;
     private bool _syncingControls;
     private int _mouseCols = 6;
     private int _slideCols = 4;
@@ -51,8 +52,10 @@ public sealed partial class RemoteInputPage : Page
     public RemoteInputPage()
     {
         InitializeComponent();
+        _initialized = true;
         BuildSpecialKeyButtons();
 
+        SensitivitySlider.ValueChanged += OnSensitivityValueChanged;
         SensitivitySlider.AddHandler(
             UIElement.PointerReleasedEvent,
             new PointerEventHandler(OnSensitivityPointerReleased),
@@ -340,7 +343,7 @@ public sealed partial class RemoteInputPage : Page
 
     private void OnSensitivityValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_syncingControls)
+        if (!_initialized || _syncingControls)
         {
             return;
         }
