@@ -84,7 +84,7 @@ jobs:
     name: debian 13 trixie (amd64)
     needs: version
     runs-on: ubuntu-latest
-    container: rust:1.95-trixie
+    container: rust:1.100-trixie
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,7 +105,7 @@ jobs:
     name: debian 12 bookworm (amd64)
     needs: version
     runs-on: ubuntu-latest
-    container: rust:1.95-bookworm
+    container: rust:1.100-bookworm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -223,8 +223,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.tag || '' }}
-      - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: DeterminateSystems/magic-nix-cache-action@7a757cab7ee1211f45fdf169aa82f04b7296e697 # main
       - run: nix flake check --print-build-logs
       - run: nix build .#handfast --no-link --print-build-logs
 
@@ -245,7 +245,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
       # Tag pushes and automated workflow_call releases sign when a certificate
@@ -364,7 +364,7 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     # The oldest glibc a user may run, so the portable asset matches the deb.
-    container: rust:1.95-bookworm
+    container: rust:1.100-bookworm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

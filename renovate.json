@@ -11,7 +11,9 @@
   ],
   "enabled": true,
   "timezone": "Africa/Cairo",
-  "schedule": ["at any time"],
+  "schedule": [
+    "at any time"
+  ],
   "automerge": true,
   "automergeType": "pr",
   "automergeStrategy": "squash",
@@ -91,7 +93,8 @@
       "matchManagers": ["github-actions"],
       "semanticCommitType": "chore",
       "semanticCommitScope": "ci",
-      "groupName": "github actions and ci containers"
+      "groupName": "github actions and ci containers",
+      "automerge": true
     },
     {
       "description": "Auto-merge every passing dependency update",
@@ -111,6 +114,14 @@
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": true
+    },
+    {
+      "description": "Preserve intentional MSRV 1.95.0 toolchain check in ci.yml",
+      "matchFileNames": [
+        ".github/workflows/ci.yml"
+      ],
+      "matchCurrentValue": "1.95.0",
+      "enabled": false
     }
   ]
 }
