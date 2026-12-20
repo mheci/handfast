@@ -84,7 +84,15 @@ pub struct SystemCommands;
 
 impl CommandRunner for SystemCommands {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
-        let output = Command::new(program).args(args).output()?;
+        let mut command = Command::new(program);
+        command.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -234,18 +242,29 @@ impl<'a> Service<'a> {
         return self.uninstall_task();
     }
 
-    /// Start the unit or task. A daemon that already answers is success.
+    /// Start the daemon. A daemon that already answers is success.
+    ///
+    /// On Windows, spawns `handfast.exe daemon` silently with `CREATE_NO_WINDOW`
+    /// instead of `schtasks /Run`, so Windows 11 never opens a visible terminal
+    /// window for the background daemon.
     ///
     /// # Errors
     ///
-    /// Fails when the service manager rejects the start command.
+    /// Fails when the service manager or detached process spawn fails.
     pub fn start(&self, control: &dyn DaemonControl) -> Result<(), ServiceError> {
         #[cfg(unix)]
         return self.start_with(control, &unix_start_command());
         #[cfg(windows)]
-        return self.start_with(control, &windows_run_task());
+        {
+            if control.status().is_ok() {
+                return Ok(());
+            }
+            spawn_detached_daemon(&self.exe, &self.data_dir, &self.log)?;
+            Ok(())
+        }
     }
 
+    #[cfg(unix)]
     fn start_with(&self, control: &dyn DaemonControl, command: &Cmd) -> Result<(), ServiceError> {
         if control.status().is_ok() {
             return Ok(());
@@ -319,8 +338,8 @@ impl<'a> Service<'a> {
         return self.installed_windows();
     }
 
-    /// Start the daemon via the installed autostart service, or spawn a detached
-    /// portable daemon process when no task/unit is installed.
+    /// Start the daemon via the installed autostart service on Unix, or spawn
+    /// a silent detached daemon (`CREATE_NO_WINDOW`) on Windows.
     pub(crate) fn start_or_spawn_detached(
         &self,
         control: &dyn DaemonControl,
@@ -328,6 +347,7 @@ impl<'a> Service<'a> {
         if control.status().is_ok() {
             return Ok(());
         }
+        #[cfg(unix)]
         if self.is_installed() {
             return self.start(control);
         }
@@ -365,7 +385,11 @@ impl<'a> Service<'a> {
     #[cfg(windows)]
     fn install_task(&self, control: &dyn DaemonControl) -> Result<Vec<String>, ServiceError> {
         let sid = handfast_desktop::winacl::current_user_sid_string()?;
-        self.install_task_with_sid(&sid, control)
+        let notes = self.install_task_with_sid(&sid, control)?;
+        if control.status().is_err() {
+            spawn_detached_daemon(&self.exe, &self.data_dir, &self.log)?;
+        }
+        Ok(notes)
     }
 
     #[cfg(any(windows, test))]
@@ -376,22 +400,32 @@ impl<'a> Service<'a> {
     ) -> Result<Vec<String>, ServiceError> {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        // Concurrent installs must not share one definition file.
-        static TASK_FILE: AtomicU64 = AtomicU64::new(0);
-        let nonce = TASK_FILE.fetch_add(1, Ordering::Relaxed);
-        let xml = task_xml(&self.exe, &self.data_dir, &self.log, sid);
-        let temp =
-            std::env::temp_dir().join(format!("handfast-task-{}-{nonce}.xml", std::process::id()));
-        write_task_xml(&temp, &xml)?;
-        let created = self.run_checked(&windows_create_task(&temp));
-        let _ = std::fs::remove_file(&temp);
-        created?;
-        self.start_with(control, &windows_run_task())?;
-
-        let mut notes = vec![format!("installed task {TASK_NAME}")];
+        let _ = control;
+        let mut notes = Vec::new();
         if let Some(winui_exe) = resolve_sibling_winui_exe(&self.exe) {
+            // Desktop installs autostart the pure-GUI WinUI 3 tray app at logon,
+            // which launches `handfast.exe daemon` silently via `CREATE_NO_WINDOW`.
+            // Remove any legacy console-spawning Task Scheduler entry so Windows 11
+            // never opens a terminal window on sign-in.
             self.run_checked(&windows_add_tray_autostart(&winui_exe, &self.data_dir))?;
+            if self.task_installed_windows() {
+                self.run_ignored(&windows_end_task());
+                self.run_ignored(&windows_delete_task());
+            }
             notes.push(format!("registered tray autostart {TASK_NAME}"));
+        } else {
+            // Headless CLI-only Windows install: register a hidden logon task.
+            // Concurrent installs must not share one definition file.
+            static TASK_FILE: AtomicU64 = AtomicU64::new(0);
+            let nonce = TASK_FILE.fetch_add(1, Ordering::Relaxed);
+            let xml = task_xml(&self.exe, &self.data_dir, &self.log, sid);
+            let temp = std::env::temp_dir()
+                .join(format!("handfast-task-{}-{nonce}.xml", std::process::id()));
+            write_task_xml(&temp, &xml)?;
+            let created = self.run_checked(&windows_create_task(&temp));
+            let _ = std::fs::remove_file(&temp);
+            created?;
+            notes.push(format!("installed task {TASK_NAME}"));
         }
         let has_private_rules = self.succeeds(
             "netsh",
@@ -423,7 +457,7 @@ impl<'a> Service<'a> {
 
     #[cfg(any(windows, test))]
     fn uninstall_task(&self) -> Result<(), ServiceError> {
-        if self.installed_windows() {
+        if self.task_installed_windows() {
             self.run_ignored(&windows_end_task());
             self.run_checked(&windows_delete_task())?;
         }
@@ -432,8 +466,14 @@ impl<'a> Service<'a> {
     }
 
     #[cfg(any(windows, test))]
-    fn installed_windows(&self) -> bool {
+    fn task_installed_windows(&self) -> bool {
         self.succeeds("schtasks", &["/Query", "/TN", TASK_NAME])
+    }
+
+    #[cfg(any(windows, test))]
+    fn installed_windows(&self) -> bool {
+        self.succeeds("reg.exe", &["query", RUN_REGISTRY_KEY, "/v", TASK_NAME])
+            || self.task_installed_windows()
     }
 
     #[cfg(any(unix, test))]
@@ -556,6 +596,7 @@ pub fn task_xml(exe: &Path, data_dir: &Path, log: &Path, sid: &str) -> String {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
       <Count>3</Count>
@@ -782,9 +823,11 @@ fn spawn_detached_daemon(exe: &Path, data_dir: &Path, log: &Path) -> io::Result<
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // `CREATE_NO_WINDOW` alone (not combined with mutually exclusive
+        // `DETACHED_PROCESS`) launches console-subsystem `handfast.exe daemon`
+        // completely headless with zero Windows Terminal / conhost window.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let _child = cmd.spawn()?;
     Ok(())
@@ -876,11 +919,6 @@ fn windows_end_task() -> Cmd {
 #[cfg(any(windows, test))]
 fn windows_delete_task() -> Cmd {
     Cmd::new("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"])
-}
-
-#[cfg(any(windows, test))]
-fn windows_run_task() -> Cmd {
-    Cmd::new("schtasks", &["/Run", "/TN", TASK_NAME])
 }
 
 #[cfg(any(windows, test))]
@@ -1214,6 +1252,7 @@ WantedBy=default.target
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
       <Count>3</Count>
@@ -1312,10 +1351,6 @@ WantedBy=default.target
             windows_delete_task(),
             Cmd::new("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"])
         );
-        assert_eq!(
-            windows_run_task(),
-            Cmd::new("schtasks", &["/Run", "/TN", TASK_NAME])
-        );
     }
 
     #[cfg(any(unix, test))]
@@ -1405,7 +1440,7 @@ WantedBy=default.target
             .unwrap();
 
         let calls = runner.calls();
-        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls.len(), 3, "{calls:?}");
         assert_eq!(calls[0].0, "schtasks");
         assert_eq!(calls[0].1[0], "/Create");
         assert_eq!(calls[0].1[1], "/XML");
@@ -1414,9 +1449,8 @@ WantedBy=default.target
             "the XML path is passed: {calls:?}"
         );
         assert_eq!(calls[0].1[3..], ["/TN", TASK_NAME, "/F"]);
-        assert_eq!(calls[1].1, ["/Run", "/TN", TASK_NAME]);
+        assert_eq!(calls[1].0, "netsh");
         assert_eq!(calls[2].0, "netsh");
-        assert_eq!(calls[3].0, "netsh");
         assert_eq!(notes[0], format!("installed task {TASK_NAME}"));
         assert!(
             !Path::new(&calls[0].1[2]).exists(),
@@ -1648,12 +1682,10 @@ WantedBy=default.target
 
         let expected_cmd = tray_autostart_command(&winui_exe, &data_dir);
         let calls = runner.calls();
-        assert_eq!(calls.len(), 5, "{calls:?}");
-        assert_eq!(calls[0].0, "schtasks");
-        assert_eq!(calls[1].1, ["/Run", "/TN", TASK_NAME]);
-        assert_eq!(calls[2].0, "reg.exe");
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls[0].0, "reg.exe");
         assert_eq!(
-            calls[2].1,
+            calls[0].1,
             [
                 "add",
                 RUN_REGISTRY_KEY,
@@ -1666,7 +1698,21 @@ WantedBy=default.target
                 "/f"
             ]
         );
-        assert!(notes.contains(&format!("registered tray autostart {TASK_NAME}")));
+        // Removes any legacy console-spawning Task Scheduler task instead of creating one.
+        assert_eq!(calls[1].0, "schtasks");
+        assert_eq!(calls[1].1, ["/Query", "/TN", TASK_NAME]);
+        assert_eq!(calls[2].1, ["/End", "/TN", TASK_NAME]);
+        assert_eq!(calls[3].1, ["/Delete", "/TN", TASK_NAME, "/F"]);
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.0 == "schtasks" && matches!(call.1[0].as_str(), "/Create" | "/Run")),
+            "desktop installs must never create or run a console-spawning scheduled task: {calls:?}"
+        );
+        assert_eq!(
+            notes,
+            vec![format!("registered tray autostart {TASK_NAME}")]
+        );
     }
 
     #[cfg(any(windows, test))]
@@ -1731,14 +1777,27 @@ WantedBy=default.target
         );
         let control = FakeControl::stopped();
 
-        service.start(&control).unwrap();
-
-        let calls = runner.calls();
-        assert_eq!(calls.len(), 1, "{calls:?}");
         #[cfg(unix)]
-        assert_eq!(calls[0].1, ["--user", "start", UNIT_NAME]);
+        {
+            service.start(&control).unwrap();
+            let calls = runner.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].1, ["--user", "start", UNIT_NAME]);
+        }
         #[cfg(windows)]
-        assert_eq!(calls[0].1, ["/Run", "/TN", TASK_NAME]);
+        {
+            // On Windows, `start` spawns the daemon silently via `CREATE_NO_WINDOW`
+            // instead of `schtasks /Run` (which opens a visible terminal window).
+            let err = service
+                .start(&control)
+                .expect_err("nonexistent exe fails detached spawn");
+            assert!(matches!(err, ServiceError::Io(_)), "{err}");
+            assert!(
+                runner.calls().is_empty(),
+                "must never call schtasks /Run: {:?}",
+                runner.calls()
+            );
+        }
     }
 
     #[test]
@@ -1912,7 +1971,8 @@ WantedBy=default.target
     #[test]
     fn status_reports_a_stopped_daemon() {
         let directory = tempfile::tempdir().unwrap();
-        let runner = FakeCommands::failing(&["schtasks /Query", "systemctl --user cat"]);
+        let runner =
+            FakeCommands::failing(&["reg.exe query", "schtasks /Query", "systemctl --user cat"]);
         let service = service_for(
             "/opt/handfast/handfast",
             directory.path(),

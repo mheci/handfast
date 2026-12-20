@@ -136,7 +136,7 @@ impl Default for GuiPrefs {
             theme: ThemeMode::Dark,
             close_to_tray: true,
             start_minimized: false,
-            auto_start_daemon: false,
+            auto_start_daemon: true,
             desktop_alerts: true,
             poll_ms_visible: DEFAULT_POLL_MS_VISIBLE,
             poll_ms_hidden: DEFAULT_POLL_MS_HIDDEN,
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(prefs.theme, ThemeMode::Dark);
         assert!(prefs.close_to_tray);
         assert!(!prefs.start_minimized);
-        assert!(!prefs.auto_start_daemon);
+        assert!(prefs.auto_start_daemon);
         assert!(prefs.desktop_alerts);
         assert_eq!(prefs.poll_ms_visible, 1000);
         assert_eq!(prefs.poll_ms_hidden, 3000);

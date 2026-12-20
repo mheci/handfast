@@ -1376,6 +1376,8 @@ mod tests {
             "CloseHandfastWinUI",
             "ServiceStop",
             "ServiceStart",
+            "WixQuietExec64",
+            "Target=\"[WINUIDIR]Handfast.WinUI.exe\"",
             "ARPPRODUCTICON",
             "AllowSameVersionUpgrades=\"yes\"",
         ] {

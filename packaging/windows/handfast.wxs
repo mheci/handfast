@@ -42,19 +42,31 @@
     <util:CloseApplication Id="CloseHandfastWinUI" Target="Handfast.WinUI.exe"
                            CloseMessage="yes" PromptToContinue="no" RebootPrompt="no" />
 
-    <!-- Stop any running headless daemon before replacing or removing files
-         (CloseApplication sends WM_CLOSE, which only affects GUI windows),
-         refresh and start the scheduled task on install or upgrade when
-         ENABLE_AUTOSTART="1", and remove it only on a real uninstall (not
-         during a major upgrade). -->
-    <CustomAction Id="ServiceStop" FileKey="HandfastExe" ExeCommand="service stop"
+    <!-- Stop any running headless daemon silently (WixQuietExec64 avoids
+         flashing any console window) before replacing or removing files,
+         register autostart and start the background daemon silently when
+         ENABLE_AUTOSTART="1", and remove autostart only on a real uninstall
+         (not during a major upgrade). -->
+    <SetProperty Id="ServiceStop" Value="&quot;[#HandfastExe]&quot; service stop"
+                 Before="ServiceStop" Sequence="execute" />
+    <CustomAction Id="ServiceStop" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceUninstall" FileKey="HandfastExe" ExeCommand="service uninstall"
+
+    <SetProperty Id="ServiceUninstall" Value="&quot;[#HandfastExe]&quot; service uninstall"
+                 Before="ServiceUninstall" Sequence="execute" />
+    <CustomAction Id="ServiceUninstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceInstall" FileKey="HandfastExe" ExeCommand="service install"
+
+    <SetProperty Id="ServiceInstall" Value="&quot;[#HandfastExe]&quot; service install"
+                 Before="ServiceInstall" Sequence="execute" />
+    <CustomAction Id="ServiceInstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
-    <CustomAction Id="ServiceStart" FileKey="HandfastExe" ExeCommand="service start"
+
+    <SetProperty Id="ServiceStart" Value="&quot;[#HandfastExe]&quot; service start"
+                 Before="ServiceStart" Sequence="execute" />
+    <CustomAction Id="ServiceStart" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="ServiceStop" Before="ServiceUninstall">Installed</Custom>
       <Custom Action="ServiceUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
@@ -94,7 +106,7 @@
                Guid="B2A5B0A4-6E39-4F6B-9F0C-7A2C8B3D9E41">
       <Shortcut Id="HandfastShortcut" Name="Handfast"
                 Description="Open the Handfast desktop studio"
-                Target="[#HandfastExe]" Arguments="gui" WorkingDirectory="INSTALLFOLDER"
+                Target="[WINUIDIR]Handfast.WinUI.exe" WorkingDirectory="WINUIDIR"
                 Icon="HandfastIcon.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Handfast" />
       </Shortcut>
