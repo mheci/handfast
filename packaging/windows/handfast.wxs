@@ -16,6 +16,10 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
     <MajorUpgrade AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Handfast is already installed." />
+    <!-- Force reinstall of all versioned runtime DLLs (including Windows App SDK
+         assemblies) on upgrades so CostFinalize never disallows a file that
+         RemoveExistingProducts subsequently removes. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Branding for Windows 11 Installed Apps / Add or Remove Programs
@@ -43,9 +47,11 @@
 
     <!-- Stop any running headless daemon silently (WixQuietExec64 avoids
          flashing any console window) before replacing or removing files,
-         register autostart and start the background daemon silently when
-         ENABLE_AUTOSTART="1", and remove autostart only on a real uninstall
-         (not during a major upgrade). -->
+         register autostart without spawning a pipe-inheriting child inside
+         WixQuietExec64 when ENABLE_AUTOSTART="1", remove autostart only on a
+         real uninstall (not during a major upgrade), and launch the pure-GUI
+         WinUI 3 tray app asynchronously after InstallFinalize so it starts
+         the background daemon silently without blocking msiexec. -->
     <SetProperty Id="ServiceStop" Value="&quot;[#HandfastExe]&quot; service stop"
                  Before="ServiceStop" Sequence="execute" />
     <CustomAction Id="ServiceStop" BinaryKey="WixCA" DllEntry="WixQuietExec64"
@@ -56,21 +62,20 @@
     <CustomAction Id="ServiceUninstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
-    <SetProperty Id="ServiceInstall" Value="&quot;[#HandfastExe]&quot; service install"
+    <SetProperty Id="ServiceInstall" Value="&quot;[#HandfastExe]&quot; service install --no-start"
                  Before="ServiceInstall" Sequence="execute" />
     <CustomAction Id="ServiceInstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
-    <SetProperty Id="ServiceStart" Value="&quot;[#HandfastExe]&quot; service start"
-                 Before="ServiceStart" Sequence="execute" />
-    <CustomAction Id="ServiceStart" BinaryKey="WixCA" DllEntry="WixQuietExec64"
-                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="LaunchHandfast" Directory="WINUIDIR"
+                  ExeCommand="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
+                  Execute="immediate" Return="asyncNoWait" />
 
     <InstallExecuteSequence>
       <Custom Action="ServiceStop" Before="ServiceUninstall">Installed</Custom>
       <Custom Action="ServiceUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="ServiceInstall" After="InstallFiles">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
-      <Custom Action="ServiceStart" After="ServiceInstall">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
+      <Custom Action="LaunchHandfast" After="InstallFinalize">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
     </InstallExecuteSequence>
 
     <Feature Id="ProductFeature" Title="Handfast" Level="1">

@@ -219,12 +219,30 @@ impl<'a> Service<'a> {
     /// the service manager rejects a command, or when the task cannot be
     /// started.
     pub fn install(&self, control: &dyn DaemonControl) -> Result<Vec<String>, ServiceError> {
+        self.install_with_start(control, true)
+    }
+
+    /// Write the unit or task and enable it, starting the daemon only when `start` is true.
+    ///
+    /// Passing `start = false` is intended for installers (such as Windows MSI
+    /// `WixQuietExec64` custom actions) that capture stdout/stderr pipes and
+    /// launch the desktop app asynchronously after installation finishes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the unit file or the task definition cannot be written, when
+    /// the service manager rejects a command, or when starting the daemon fails.
+    pub fn install_with_start(
+        &self,
+        control: &dyn DaemonControl,
+        start: bool,
+    ) -> Result<Vec<String>, ServiceError> {
         #[cfg(unix)]
         let _ = control;
         #[cfg(unix)]
-        return self.install_unit();
+        return self.install_unit(start);
         #[cfg(windows)]
-        return self.install_task(control);
+        return self.install_task(control, start);
     }
 
     /// Stop, disable and remove the unit or task.
@@ -356,10 +374,14 @@ impl<'a> Service<'a> {
     }
 
     #[cfg(any(unix, test))]
-    fn install_unit(&self) -> Result<Vec<String>, ServiceError> {
+    fn install_unit(&self, start: bool) -> Result<Vec<String>, ServiceError> {
         self.write_unit(&unit_file(&self.exe, &self.data_dir, &self.log))?;
         self.run_checked(&unix_daemon_reload())?;
-        self.run_checked(&unix_enable_unit())?;
+        if start {
+            self.run_checked(&unix_enable_unit())?;
+        } else {
+            self.run_checked(&unix_enable_unit_only())?;
+        }
         Ok(vec![format!("installed {}", self.unit_path.display())])
     }
 
@@ -383,10 +405,14 @@ impl<'a> Service<'a> {
     }
 
     #[cfg(windows)]
-    fn install_task(&self, control: &dyn DaemonControl) -> Result<Vec<String>, ServiceError> {
+    fn install_task(
+        &self,
+        control: &dyn DaemonControl,
+        start: bool,
+    ) -> Result<Vec<String>, ServiceError> {
         let sid = handfast_desktop::winacl::current_user_sid_string()?;
         let notes = self.install_task_with_sid(&sid, control)?;
-        if control.status().is_err() {
+        if start && control.status().is_err() {
             spawn_detached_daemon(&self.exe, &self.data_dir, &self.log)?;
         }
         Ok(notes)
@@ -888,6 +914,11 @@ fn unix_enable_unit() -> Cmd {
 }
 
 #[cfg(any(unix, test))]
+fn unix_enable_unit_only() -> Cmd {
+    Cmd::new("systemctl", &["--user", "enable", UNIT_NAME])
+}
+
+#[cfg(any(unix, test))]
 fn unix_disable_unit() -> Cmd {
     Cmd::new("systemctl", &["--user", "disable", UNIT_NAME])
 }
@@ -1367,7 +1398,7 @@ WantedBy=default.target
             &runner,
         );
 
-        let notes = service.install_unit().unwrap();
+        let notes = service.install_unit(true).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&unit_path).unwrap(),
@@ -1413,12 +1444,47 @@ WantedBy=default.target
             &runner,
         );
 
-        service.install_unit().unwrap();
+        service.install_unit(true).unwrap();
         let first = std::fs::read_to_string(&unit_path).unwrap();
-        service.install_unit().unwrap();
+        service.install_unit(true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), first);
         assert_eq!(runner.calls().len(), 4, "each install reloads and enables");
+    }
+
+    #[cfg(any(unix, test))]
+    #[test]
+    fn install_unit_without_start_enables_without_now() {
+        let directory = tempfile::tempdir().unwrap();
+        let unit_path = directory.path().join("systemd/user").join(UNIT_NAME);
+        let runner = FakeCommands::default();
+        let data_dir = directory.path().join("data");
+        let service = service_for(
+            "/opt/handfast/handfast",
+            &data_dir,
+            unit_path.clone(),
+            &runner,
+        );
+
+        service.install_unit(false).unwrap();
+
+        assert_eq!(
+            runner.calls(),
+            vec![
+                (
+                    "systemctl".to_string(),
+                    vec!["--user".to_string(), "daemon-reload".to_string()]
+                ),
+                (
+                    "systemctl".to_string(),
+                    vec![
+                        "--user".to_string(),
+                        "enable".to_string(),
+                        UNIT_NAME.to_string()
+                    ]
+                ),
+            ]
+        );
     }
 
     #[cfg(any(windows, test))]
