@@ -75,6 +75,11 @@ impl LogLevelFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TailRequest {
+    Poll { force: bool },
+}
+
 fn spawn_tail_worker(path: PathBuf) -> (Sender<TailRequest>, Receiver<LogTailSnapshot>) {
     let (req_tx, req_rx) = mpsc::channel::<TailRequest>();
     let (snap_tx, snap_rx) = mpsc::channel::<LogTailSnapshot>();

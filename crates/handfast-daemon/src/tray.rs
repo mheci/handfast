@@ -668,13 +668,12 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::channel();
-        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let woken_cb = Arc::clone(&woken);
+        let (wake_tx, wake_rx) = mpsc::channel();
         primary
             .spawn_wake_listener(
                 tx,
                 Arc::new(move || {
-                    woken_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = wake_tx.send(());
                 }),
             )
             .expect("spawn wake listener");
@@ -687,7 +686,9 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(3))
             .expect("primary instance should receive ShowWindow");
         assert_eq!(event, TrayEvent::ShowWindow);
-        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("primary instance wake callback should fire");
 
         drop(primary);
     }

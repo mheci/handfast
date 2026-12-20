@@ -402,10 +402,8 @@ fn show_mpris_card(
                     },
                     quiet: true,
                 });
-            } else if !resp.dragged() {
-                if let Some(reported) = active.volume {
-                    *draft_vol = reported;
-                }
+            } else if let (false, Some(reported)) = (resp.dragged(), active.volume) {
+                *draft_vol = reported;
             }
         });
     });
@@ -477,10 +475,8 @@ fn show_volume_card(
                             },
                             quiet: true,
                         });
-                    } else if !resp.dragged() {
-                        if let Some(v) = sink.volume {
-                            *draft = v;
-                        }
+                    } else if let (false, Some(v)) = (resp.dragged(), sink.volume) {
+                        *draft = v;
                     }
                 });
             });

@@ -91,7 +91,7 @@ rustPlatform.buildRustPackage {
     homepage = "https://github.com/mheci/handfast";
     license = with lib.licenses; [
       mit
-      bsl10
+      boost
       ofl
     ];
     mainProgram = "handfast";
