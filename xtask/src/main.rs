@@ -153,18 +153,29 @@ fn build_release() -> bool {
 
 fn default_winui_self_contained() -> bool {
     match std::env::var("HANDFAST_WINUI_SELF_CONTAINED") {
-        Ok(val) => matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
-        Err(_) => std::env::var_os("CI").is_some(),
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no"
+        ),
+        Err(_) => true,
     }
 }
 
 #[cfg(any(windows, test))]
 fn is_winui_self_contained(winui_dir: &Path) -> bool {
-    if !winui_dir.join("coreclr.dll").is_file() {
-        return false;
+    for required in [
+        "coreclr.dll",
+        "hostfxr.dll",
+        "hostpolicy.dll",
+        "Microsoft.ui.xaml.dll",
+    ] {
+        if !winui_dir.join(required).is_file() {
+            return false;
+        }
     }
-    std::fs::read_to_string(winui_dir.join("Handfast.WinUI.runtimeconfig.json"))
-        .is_ok_and(|config| config.contains("\"includedFrameworks\""))
+    std::fs::read_to_string(winui_dir.join("Handfast.WinUI.runtimeconfig.json")).is_ok_and(
+        |config| config.contains("\"includedFrameworks\"") && !config.contains("\"framework\""),
+    )
 }
 
 /// Remove debug symbol (`.pdb`) files from a staged WinUI bundle so neither
@@ -214,6 +225,12 @@ fn build_winui_opts(self_contained: bool) -> bool {
             return false;
         }
         let stage_dir = Path::new("target").join("release").join("winui");
+        if stage_dir.exists() {
+            if let Err(error) = std::fs::remove_dir_all(&stage_dir) {
+                eprintln!("failed to clean {}: {error}", stage_dir.display());
+                return false;
+            }
+        }
         if let Err(error) = std::fs::create_dir_all(&stage_dir) {
             eprintln!("failed to create {}: {error}", stage_dir.display());
             return false;
@@ -420,6 +437,30 @@ fn verify_wxs_has_no_pdbs(wxs_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify that a WiX `heat.exe`-harvested WinUI fragment bundles the complete
+/// self-contained `.NET` and Windows App SDK runtimes so end users are never
+/// prompted to download `.NET Desktop Runtime` manually.
+fn verify_wxs_has_self_contained_runtime(wxs_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(wxs_path)
+        .map_err(|error| format!("failed to read {}: {error}", wxs_path.display()))?;
+    let lower = text.to_ascii_lowercase();
+    for required in [
+        "coreclr.dll",
+        "hostfxr.dll",
+        "hostpolicy.dll",
+        "microsoft.ui.xaml.dll",
+        "handfast.winui.runtimeconfig.json",
+    ] {
+        if !lower.contains(required) {
+            return Err(format!(
+                "harvested WiX fragment {} is missing required self-contained runtime file `{required}`",
+                wxs_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn msi(out: &Path) -> bool {
     let version = workspace_version()
         .split('-')
@@ -448,6 +489,14 @@ fn msi(out: &Path) -> bool {
     }
     #[cfg(windows)]
     if !is_winui_self_contained(&winui_dir) && !build_winui_opts(true) {
+        return false;
+    }
+    #[cfg(windows)]
+    if !is_winui_self_contained(&winui_dir) {
+        eprintln!(
+            "WinUI bundle {} is not self-contained (missing coreclr/hostfxr/hostpolicy/Microsoft.ui.xaml or includedFrameworks)",
+            winui_dir.display()
+        );
         return false;
     }
     if !winui_dir.is_dir() {
@@ -500,6 +549,10 @@ fn msi(out: &Path) -> bool {
         return false;
     }
     if let Err(error) = verify_wxs_has_no_pdbs(&winui_wxs) {
+        eprintln!("{error}");
+        return false;
+    }
+    if let Err(error) = verify_wxs_has_self_contained_runtime(&winui_wxs) {
         eprintln!("{error}");
         return false;
     }
@@ -636,6 +689,16 @@ fn portable() -> bool {
             .join("release")
             .join("handfast_daemon.dll");
         if winui_dir.is_dir() && dll.is_file() {
+            if !is_winui_self_contained(&winui_dir) && !build_winui_opts(true) {
+                return false;
+            }
+            if !is_winui_self_contained(&winui_dir) {
+                eprintln!(
+                    "refusing to package non-self-contained WinUI bundle {}",
+                    winui_dir.display()
+                );
+                return false;
+            }
             let zip_path = dist.join(format!("handfast-{target}-winui.zip"));
             let _ = std::fs::remove_file(&zip_path);
             let ps_script = format!(
@@ -1184,8 +1247,15 @@ mod tests {
         let dir = temp.path();
         assert!(!is_winui_self_contained(dir));
 
-        // Leftover coreclr.dll with a framework-dependent runtimeconfig must return false.
-        std::fs::write(dir.join("coreclr.dll"), b"pe").unwrap();
+        // Leftover coreclr/hostfxr with a framework-dependent runtimeconfig must return false.
+        for file in [
+            "coreclr.dll",
+            "hostfxr.dll",
+            "hostpolicy.dll",
+            "Microsoft.ui.xaml.dll",
+        ] {
+            std::fs::write(dir.join(file), b"pe").unwrap();
+        }
         std::fs::write(
             dir.join("Handfast.WinUI.runtimeconfig.json"),
             r#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App"}}}"#,
@@ -1193,13 +1263,47 @@ mod tests {
         .unwrap();
         assert!(!is_winui_self_contained(dir));
 
-        // Self-contained runtimeconfig carries `includedFrameworks`.
+        // Self-contained runtimeconfig carries `includedFrameworks` and no external `framework`.
         std::fs::write(
             dir.join("Handfast.WinUI.runtimeconfig.json"),
             r#"{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}"#,
         )
         .unwrap();
         assert!(is_winui_self_contained(dir));
+
+        // Removing any core runtime DLL invalidates self-containment.
+        std::fs::remove_file(dir.join("hostpolicy.dll")).unwrap();
+        assert!(!is_winui_self_contained(dir));
+    }
+
+    #[test]
+    fn verify_wxs_has_self_contained_runtime_requires_dotnet_and_wasdk_files() {
+        let temp = ScopedTempDir::new("wxs-runtime-check");
+        let complete = temp.path().join("complete.wxs");
+        std::fs::write(
+            &complete,
+            concat!(
+                "<Wix><Fragment><Component>",
+                "<File Source=\"$(var.WinUIDir)\\coreclr.dll\" />",
+                "<File Source=\"$(var.WinUIDir)\\hostfxr.dll\" />",
+                "<File Source=\"$(var.WinUIDir)\\hostpolicy.dll\" />",
+                "<File Source=\"$(var.WinUIDir)\\Microsoft.ui.xaml.dll\" />",
+                "<File Source=\"$(var.WinUIDir)\\Handfast.WinUI.runtimeconfig.json\" />",
+                "</Component></Fragment></Wix>\n",
+            ),
+        )
+        .unwrap();
+        assert!(verify_wxs_has_self_contained_runtime(&complete).is_ok());
+
+        let missing = temp.path().join("missing.wxs");
+        std::fs::write(
+            &missing,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.exe\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        let err = verify_wxs_has_self_contained_runtime(&missing)
+            .expect_err("must reject missing coreclr");
+        assert!(err.contains("coreclr.dll"));
     }
 
     #[test]
