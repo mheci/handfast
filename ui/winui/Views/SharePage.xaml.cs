@@ -17,6 +17,7 @@ public sealed partial class SharePage : Page
     private readonly RevisionGate _historyGate = new();
     private bool _syncingInputs;
     private bool _pickerOpen;
+    private int _columnCount = 2;
 
     public SharePage()
     {
@@ -34,6 +35,7 @@ public sealed partial class SharePage : Page
 
         _controller.StateChanged += Render;
         _controller.OpenShareFilePickerRequested += OnExternalFilePickerRequested;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : 900);
         Render();
     }
 
@@ -42,6 +44,33 @@ public sealed partial class SharePage : Page
         _controller.StateChanged -= Render;
         _controller.OpenShareFilePickerRequested -= OnExternalFilePickerRequested;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        int nextCols = width >= 700 ? 2 : 1;
+        if (nextCols != _columnCount || ShareColumnsGrid.RowDefinitions.Count == 0)
+        {
+            _columnCount = nextCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                ShareColumnsGrid,
+                [PushTextCard, OpenUrlCard],
+                _columnCount,
+                columnSpacing: 16,
+                rowSpacing: 16);
+        }
     }
 
     private void OnExternalFilePickerRequested(string deviceId)
@@ -62,10 +91,15 @@ public sealed partial class SharePage : Page
         OfflineEmptyCard.Visibility = Visibility.Collapsed;
         RunningContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
         PairedDevice? target = _controller.ConnectedActiveDevice;
         bool hasTarget = target is not null;
         NoTargetWarningBar.IsOpen = !hasTarget;
         NoTargetWarningBar.Visibility = hasTarget ? Visibility.Collapsed : Visibility.Visible;
+
+        PushTextSubText.Text = advanced
+            ? "Dispatches kdeconnect.share.request { text } to the selected peer"
+            : "Send plain text or clipboard snippets directly to your device";
 
         IReadOnlyList<string> hovered = _controller.HoveredDropFiles;
         var accent = SemanticPalette.Resolve(StatusTone.Accent, ActualTheme);
@@ -73,21 +107,29 @@ public sealed partial class SharePage : Page
         {
             DropzoneBorder.BorderBrush = new SolidColorBrush(accent.Foreground);
             DropzoneBorder.BorderThickness = new Thickness(2);
-            DropzoneTitleText.Text = $"Release to Stream {hovered.Count} File(s)";
-            DropzoneSubtitleText.Text = string.Join("   •   ", hovered.Take(4));
+            DropzoneTitleText.Text = $"Release to Send {hovered.Count} File(s)";
+            DropzoneSubtitleText.Text = string.Join("  ·  ", hovered.Take(4));
         }
         else
         {
             DropzoneBorder.BorderBrush = SemanticPalette.CardStrokeBrush(ActualTheme);
             DropzoneBorder.BorderThickness = new Thickness(1);
-            DropzoneTitleText.Text = "Drag & Drop Files Anywhere on Window";
-            DropzoneSubtitleText.Text = target is not null
-                ? $"Encrypted TLS 1.3 payload stream ready for {target.DeviceName} ({target.DeviceId})"
-                : "Connect a paired peer to enable instant file streaming";
+            DropzoneTitleText.Text = "Drop Files Anywhere on Window";
+            if (target is not null)
+            {
+                string targetLabel = advanced
+                    ? $"{target.DeviceName} ({target.DeviceId})"
+                    : target.DeviceName;
+                DropzoneSubtitleText.Text = $"Ready to send encrypted files directly to {targetLabel}";
+            }
+            else
+            {
+                DropzoneSubtitleText.Text = "Connect a paired device to send files immediately";
+            }
         }
 
         BrowseFilesButton.IsEnabled = hasTarget && !_pickerOpen;
-        BrowseFilesButton.Content = _pickerOpen ? "File Dialog Open..." : "Browse Files...";
+        BrowseFilesButton.Content = _pickerOpen ? "Choosing Files..." : "Choose Files...";
 
         if (TextPayloadBox.FocusState == FocusState.Unfocused
             && !string.Equals(TextPayloadBox.Text, _controller.ShareTextDraft, StringComparison.Ordinal))
@@ -98,8 +140,8 @@ public sealed partial class SharePage : Page
         }
 
         UpdateInputButtonsState(hasTarget);
-        RenderInFlightTransfers(snap.Status.Transfers);
-        RenderHistory(snap.Status.IncomingDir);
+        RenderInFlightTransfers(snap, snap.Status.Transfers, advanced);
+        RenderHistory(snap, snap.Status.IncomingDir, advanced);
     }
 
     private void UpdateInputButtonsState(bool hasTarget)
@@ -119,10 +161,14 @@ public sealed partial class SharePage : Page
             : Visibility.Visible;
     }
 
-    private void RenderInFlightTransfers(List<TransferSummary> transfers)
+    private void RenderInFlightTransfers(
+        GuiSnapshot snap,
+        List<TransferSummary> transfers,
+        bool advanced)
     {
-        ActiveTransfersPill.Text = $"{transfers.Count} Active";
+        ActiveTransfersPill.Text = transfers.Count == 0 ? "Idle" : $"{transfers.Count} active";
         ActiveTransfersPill.Tone = transfers.Count > 0 ? StatusTone.Info : StatusTone.Neutral;
+        ActiveTransfersPill.ShowDot = transfers.Count > 0;
 
         if (transfers.Count == 0)
         {
@@ -133,7 +179,7 @@ public sealed partial class SharePage : Page
         }
 
         NoTransfersText.Visibility = Visibility.Collapsed;
-        string key = string.Join("|", transfers.Select(t => $"{t.DeviceId}:{t.TransferId}:{t.Bytes}:{t.Total}"));
+        string key = $"adv={advanced}|" + string.Join("|", transfers.Select(t => $"{t.DeviceId}:{t.TransferId}:{t.Bytes}:{t.Total}"));
         if (!_transfersGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -143,13 +189,17 @@ public sealed partial class SharePage : Page
         foreach (TransferSummary t in transfers)
         {
             var stack = new StackPanel { Spacing = 6 };
+            string peerLabel = FormattingHelpers.ResolvePeerDisplayName(snap, t.DeviceId, includeRawId: advanced);
             bool hasTotal = t.Total is ulong tot && tot > 0;
             double pct = hasTotal ? Math.Clamp((double)t.Bytes / t.Total!.Value * 100.0, 0.0, 100.0) : 0.0;
-            string label = hasTotal
-                ? $"Transfer #{t.TransferId}  •  {t.DeviceId}  •  {FormattingHelpers.FormatByteSize(t.Bytes)} / {FormattingHelpers.FormatByteSize(t.Total!.Value)} ({pct:0}%)"
-                : $"Transfer #{t.TransferId}  •  {t.DeviceId}  •  {FormattingHelpers.FormatByteSize(t.Bytes)} moved";
+            string progressText = hasTotal
+                ? $"{FormattingHelpers.FormatByteSize(t.Bytes)} / {FormattingHelpers.FormatByteSize(t.Total!.Value)} ({pct:0}%)"
+                : $"{FormattingHelpers.FormatByteSize(t.Bytes)} transferred";
+            string prefix = advanced ? $"Transfer #{t.TransferId} · {peerLabel}" : peerLabel;
 
-            stack.Children.Add(FluentCardBuilder.MonoText(label));
+            stack.Children.Add(FluentCardBuilder.HeaderRow(
+                FluentCardBuilder.BodyStrongText(prefix),
+                FluentCardBuilder.CaptionText(progressText)));
             stack.Children.Add(new ProgressBar
             {
                 Minimum = 0,
@@ -162,9 +212,12 @@ public sealed partial class SharePage : Page
         }
     }
 
-    private void RenderHistory(string incomingDir)
+    private void RenderHistory(GuiSnapshot snap, string incomingDir, bool advanced)
     {
-        IncomingHintText.Text = $"Incoming files save automatically to {incomingDir}";
+        IncomingHintText.Text = advanced
+            ? $"Incoming files save automatically to {incomingDir}"
+            : "Received files save automatically to your Incoming Downloads folder";
+
         IReadOnlyList<TransferHistoryEntry> history = _controller.TransferHistory;
         ClearHistoryButton.Visibility = history.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
@@ -177,7 +230,7 @@ public sealed partial class SharePage : Page
         }
 
         NoHistoryText.Visibility = Visibility.Collapsed;
-        string key = string.Join("|", history.Select(h => $"{h.Id}:{h.Succeeded}:{h.BytesSent}:{h.ErrorMessage}"));
+        string key = $"adv={advanced}|" + string.Join("|", history.Select(h => $"{h.Id}:{h.Succeeded}:{h.BytesSent}:{h.ErrorMessage}"));
         if (!_historyGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -186,33 +239,32 @@ public sealed partial class SharePage : Page
         HistoryListPanel.Children.Clear();
         foreach (TransferHistoryEntry item in history.Reverse())
         {
-            string pillText = item.Succeeded
-                ? $"Sent ({FormattingHelpers.FormatByteSize(item.BytesSent ?? 0)})"
-                : "Failed";
+            string peerName = FormattingHelpers.ResolvePeerDisplayName(snap, item.DeviceId, includeRawId: advanced);
+            var detailStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock fileTitle = FluentCardBuilder.BodyStrongText(item.FileName);
+            fileTitle.TextWrapping = TextWrapping.Wrap;
+            detailStack.Children.Add(fileTitle);
 
-            var leftRow = new StackPanel
+            string subtitle = item.Succeeded
+                ? $"To {peerName} · {FormattingHelpers.FormatByteSize(item.BytesSent ?? 0)}"
+                : $"To {peerName} · {item.ErrorMessage}";
+            detailStack.Children.Add(FluentCardBuilder.CaptionText(subtitle));
+
+            var rightMeta = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 12,
+                Spacing = 10,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            leftRow.Children.Add(new StatusPill
+            rightMeta.Children.Add(new StatusPill
             {
-                Text = pillText,
+                Text = item.Succeeded ? "Sent" : "Failed",
                 Tone = item.Succeeded ? StatusTone.Success : StatusTone.Danger,
             });
-
-            var detailStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-            detailStack.Children.Add(FluentCardBuilder.BodyStrongText(item.FileName));
-            detailStack.Children.Add(FluentCardBuilder.CaptionText(
-                item.Succeeded ? $"Peer: {item.DeviceId}" : $"{item.DeviceId}  •  {item.ErrorMessage}"));
-            leftRow.Children.Add(detailStack);
-
-            TextBlock timeText = FluentCardBuilder.CaptionText(item.CompletedAt.ToString("HH:mm:ss"));
-            timeText.VerticalAlignment = VerticalAlignment.Center;
+            rightMeta.Children.Add(FluentCardBuilder.CaptionText(item.CompletedAt.ToString("HH:mm")));
 
             HistoryListPanel.Children.Add(FluentCardBuilder.SubtleCard(
-                FluentCardBuilder.HeaderRow(leftRow, timeText),
+                FluentCardBuilder.HeaderRow(detailStack, rightMeta),
                 new Thickness(12, 8, 12, 8)));
         }
     }
@@ -286,7 +338,7 @@ public sealed partial class SharePage : Page
         {
             _controller.ShareTextDraft = clip;
             TextPayloadBox.Text = clip;
-            _controller.PushInfoToast("Clipboard Loaded", "Loaded plain text from local clipboard.");
+            _controller.PushInfoToast("Clipboard Pasted", "Loaded plain text from your clipboard.");
         }
     }
 
@@ -316,7 +368,7 @@ public sealed partial class SharePage : Page
         _ = _controller.ExecutePluginActionAsync(
             dev.DeviceId,
             PluginActions.ShareText(payload),
-            $"Sent text snippet to {dev.DeviceName}.");
+            $"Sent text to {dev.DeviceName}.");
     }
 
     private void OnClearTextClicked(object sender, RoutedEventArgs e)
@@ -350,7 +402,7 @@ public sealed partial class SharePage : Page
         _ = _controller.ExecutePluginActionAsync(
             dev.DeviceId,
             PluginActions.ShareUrl(url),
-            $"Opened URL on {dev.DeviceName}.");
+            $"Opened link on {dev.DeviceName}.");
     }
 
     private void OnClearUrlClicked(object sender, RoutedEventArgs e)

@@ -138,11 +138,24 @@ public static class SemanticPalette
             ? Color.FromArgb(255, 15, 23, 42)
             : Color.FromArgb(255, 241, 245, 249));
 
+    public static SolidColorBrush SecondaryTextBrush(ElementTheme actualTheme) =>
+        new(actualTheme == ElementTheme.Light
+            ? Color.FromArgb(255, 71, 85, 105)
+            : Color.FromArgb(255, 148, 163, 184));
+
     public static SolidColorBrush SuccessBrush(ElementTheme actualTheme) =>
         new(Resolve(StatusTone.Success, actualTheme).Foreground);
 
     public static SolidColorBrush CriticalBrush(ElementTheme actualTheme) =>
         new(Resolve(StatusTone.Danger, actualTheme).Foreground);
+
+    /// <summary>
+    /// Windows 11 Settings visual restraint: only actionable warnings and errors
+    /// render a tinted badge capsule; healthy/normal/neutral states render as
+    /// understated secondary text with an optional subtle 6px indicator dot.
+    /// </summary>
+    public static bool ShouldRenderBadgeBox(StatusTone tone) =>
+        tone is StatusTone.Warning or StatusTone.Danger;
 }
 
 public sealed partial class StatusPill : UserControl
@@ -204,11 +217,29 @@ public sealed partial class StatusPill : UserControl
     private void ApplyVisuals()
     {
         var colors = SemanticPalette.Resolve(Tone, ActualTheme);
-        PillBorder.Background = new SolidColorBrush(colors.Background);
-        PillBorder.BorderBrush = new SolidColorBrush(colors.Border);
+        bool boxed = SemanticPalette.ShouldRenderBadgeBox(Tone);
+
+        if (boxed)
+        {
+            PillBorder.Background = new SolidColorBrush(colors.Background);
+            PillBorder.BorderBrush = new SolidColorBrush(colors.Border);
+            PillBorder.BorderThickness = new Thickness(1);
+            PillBorder.Padding = new Thickness(9, 3, 9, 3);
+            LabelBlock.Foreground = new SolidColorBrush(colors.Foreground);
+            LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        }
+        else
+        {
+            PillBorder.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+            PillBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+            PillBorder.BorderThickness = new Thickness(0);
+            PillBorder.Padding = new Thickness(0);
+            LabelBlock.Foreground = SemanticPalette.SecondaryTextBrush(ActualTheme);
+            LabelBlock.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
+        }
+
         DotEllipse.Fill = new SolidColorBrush(colors.Foreground);
         DotEllipse.Visibility = ShowDot ? Visibility.Visible : Visibility.Collapsed;
-        LabelBlock.Foreground = new SolidColorBrush(colors.Foreground);
         LabelBlock.Text = Text ?? string.Empty;
     }
 }

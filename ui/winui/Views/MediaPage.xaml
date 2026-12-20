@@ -4,67 +4,72 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Handfast.WinUI.Controls">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
         <StackPanel Spacing="16">
             <controls:EmptyStateCard
                 x:Name="EmptyGuardCard"
                 Glyph="&#xE8D6;"
                 Title="Daemon Not Running"
-                Description="Start the daemon to control remote media players, audio sinks, commands, SFTP storage, and contacts."
+                Description="Start the daemon to control remote media playback, system volume, commands, SFTP files, and contacts."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"
                 ActionClicked="OnStartDaemonClicked" />
 
             <StackPanel x:Name="WorkspaceContainer" Spacing="16" Visibility="Collapsed">
-                <!-- Section Filter Pills -->
+                <!-- Responsive Section Filter Grid -->
                 <Border Style="{StaticResource FluentCardStyle}" Padding="14,10">
-                    <ScrollViewer HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto" VerticalScrollBarVisibility="Disabled" VerticalScrollMode="Disabled">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <ToggleButton x:Name="SecAllBtn" Content="All Controls" Tag="All" Click="OnSectionFilterClicked" />
-                            <ToggleButton x:Name="SecMprisBtn" Content="MPRIS Media" Tag="Mpris" Click="OnSectionFilterClicked" />
-                            <ToggleButton x:Name="SecVolumeBtn" Content="System Volume" Tag="Volume" Click="OnSectionFilterClicked" />
-                            <ToggleButton x:Name="SecCommandsBtn" Content="Remote Commands" Tag="Commands" Click="OnSectionFilterClicked" />
-                            <ToggleButton x:Name="SecSftpBtn" Content="SFTP Storage" Tag="Sftp" Click="OnSectionFilterClicked" />
-                            <ToggleButton x:Name="SecContactsBtn" Content="Contacts" Tag="Contacts" Click="OnSectionFilterClicked" />
-                        </StackPanel>
-                    </ScrollViewer>
+                    <Grid x:Name="SectionFilterGrid" ColumnSpacing="6" RowSpacing="6">
+                        <ToggleButton x:Name="SecAllBtn" Content="All Sections" HorizontalAlignment="Stretch" Tag="All" Click="OnSectionFilterClicked" />
+                        <ToggleButton x:Name="SecMprisBtn" Content="Media Playback" HorizontalAlignment="Stretch" Tag="Mpris" Click="OnSectionFilterClicked" />
+                        <ToggleButton x:Name="SecVolumeBtn" Content="System Volume" HorizontalAlignment="Stretch" Tag="Volume" Click="OnSectionFilterClicked" />
+                        <ToggleButton x:Name="SecCommandsBtn" Content="Commands" HorizontalAlignment="Stretch" Tag="Commands" Click="OnSectionFilterClicked" />
+                        <ToggleButton x:Name="SecSftpBtn" Content="SFTP Files" HorizontalAlignment="Stretch" Tag="Sftp" Click="OnSectionFilterClicked" />
+                        <ToggleButton x:Name="SecContactsBtn" Content="Contacts" HorizontalAlignment="Stretch" Tag="Contacts" Click="OnSectionFilterClicked" />
+                    </Grid>
                 </Border>
 
-                <!-- 1. MPRIS Remote Media Deck -->
+                <!-- 1. Remote Media Playback -->
                 <Border x:Name="MprisCard" Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="MPRIS Remote Media Deck" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="Control playback, seeking, and player volume on the peer" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="Media Playback" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Control music and video players active on your device" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <Button Grid.Column="1" Content="Refresh Players" Click="OnRefreshPlayersClicked" />
+                            <Button Grid.Column="1" Content="Scan Players" VerticalAlignment="Center" Click="OnRefreshPlayersClicked" />
                         </Grid>
 
                         <TextBlock
                             x:Name="NoPlayersText"
-                            Text="No active remote media players reported. Start music or video on your peer and click 'Refresh Players'."
+                            Text="No active media players reported. Start music or video on your device and click 'Scan Players'."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
                         <StackPanel x:Name="MprisDeckPanel" Spacing="12" Visibility="Collapsed">
-                            <StackPanel x:Name="PlayerPillsPanel" Orientation="Horizontal" Spacing="6" />
+                            <StackPanel x:Name="PlayerPillsPanel" Spacing="6" />
 
                             <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <controls:StatusPill x:Name="MprisPlayStatePill" Text="Paused" Tone="Neutral" />
-                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                    <TextBlock x:Name="MprisTitleText" Style="{StaticResource CardTitleTextStyle}" TextTrimming="CharacterEllipsis" />
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <TextBlock x:Name="MprisTitleText" Style="{StaticResource CardTitleTextStyle}" TextTrimming="CharacterEllipsis" />
+                                        <controls:StatusPill x:Name="MprisPlayStatePill" Text="Paused" Tone="Neutral" />
+                                    </StackPanel>
                                     <TextBlock x:Name="MprisArtistAlbumText" Style="{StaticResource CaptionSecondaryTextStyle}" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
-                                <Button Grid.Column="2" Content="Sync Track" Padding="10,4" Click="OnSyncTrackClicked" />
+                                <Button Grid.Column="1" Content="Sync Track" Padding="10,4" VerticalAlignment="Center" Click="OnSyncTrackClicked" />
                             </Grid>
 
                             <StackPanel x:Name="MprisTimelinePanel" Spacing="4">
@@ -72,12 +77,17 @@
                                 <TextBlock x:Name="MprisTimeText" Style="{StaticResource MonoTextStyle}" HorizontalAlignment="Right" FontSize="11.5" />
                             </StackPanel>
 
-                            <Grid ColumnSpacing="16">
+                            <Grid x:Name="MprisControlsGrid" ColumnSpacing="16" RowSpacing="10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <StackPanel x:Name="MprisTransportPanel" Orientation="Horizontal" Spacing="6">
                                     <Button x:Name="MprisPrevBtn" Content="Prev" Click="OnMprisPrevClicked" />
                                     <Button x:Name="MprisRewBtn" Content="-10s" Click="OnMprisRewClicked" />
                                     <Button x:Name="MprisPlayPauseBtn" Content="Play" Style="{StaticResource AccentButtonStyle}" Click="OnMprisPlayPauseClicked" />
@@ -86,8 +96,8 @@
                                     <Button x:Name="MprisNextBtn" Content="Next" Click="OnMprisNextClicked" />
                                 </StackPanel>
 
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                    <TextBlock Text="Vol" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                                <StackPanel x:Name="MprisVolumePanel" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <TextBlock Text="Volume" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
                                     <Slider
                                         x:Name="MprisVolumeSlider"
                                         Width="140"
@@ -107,21 +117,21 @@
                 <!-- 2. Remote System Audio Sinks -->
                 <Border x:Name="VolumeCard" Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="Remote System Audio Sinks" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="Adjust per-stream or master volume and mute states on the peer" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="System Audio Volume" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Adjust remote output streams and mute state" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <Button Grid.Column="1" Content="Request Sinks" Click="OnRequestSinksClicked" />
+                            <Button Grid.Column="1" Content="Scan Audio Sinks" VerticalAlignment="Center" Click="OnRequestSinksClicked" />
                         </Grid>
 
                         <TextBlock
                             x:Name="NoSinksText"
-                            Text="No remote audio sinks cached yet. Click 'Request Sinks' to query the peer."
+                            Text="No remote audio outputs loaded yet. Click 'Scan Audio Sinks' to query your device."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
                         <StackPanel x:Name="SinksListPanel" Spacing="10" />
@@ -131,21 +141,21 @@
                 <!-- 3. Remote Commands -->
                 <Border x:Name="CommandsCard" Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
                                 <TextBlock Text="Remote Commands" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="Trigger pre-configured RunCommand entries advertised by the peer" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="Trigger pre-configured commands exposed by your device" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <Button Grid.Column="1" Content="Refresh Command List" Click="OnRefreshCommandsClicked" />
+                            <Button Grid.Column="1" Content="Load Commands" VerticalAlignment="Center" Click="OnRefreshCommandsClicked" />
                         </Grid>
 
                         <TextBlock
                             x:Name="NoCommandsText"
-                            Text="No remote commands advertised by this peer. Add commands in KDE Connect on the peer, then click 'Refresh Command List'."
+                            Text="No remote commands advertised by this device. Configure commands on the device and click 'Load Commands'."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
                         <StackPanel x:Name="CommandsListPanel" Spacing="8" />
@@ -155,41 +165,43 @@
                 <!-- 4. Remote SFTP Storage Browser -->
                 <Border x:Name="SftpCard" Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="Remote SFTP Storage Browser" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="On-demand SSHFS/SFTP session credentials (passwords never travel in background status polls)" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="SFTP Storage Access" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Start an on-demand SFTP session to browse device storage" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
                             <Button
                                 Grid.Column="1"
-                                Content="Start SFTP Browse"
+                                Content="Start SFTP Session"
                                 Style="{StaticResource AccentButtonStyle}"
+                                VerticalAlignment="Center"
                                 Click="OnStartSftpClicked" />
                         </Grid>
 
                         <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                             <controls:StatusPill x:Name="SftpStatusPill" Text="Inactive" Tone="Neutral" />
-                            <TextBlock x:Name="SftpEndpointText" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
+                            <TextBlock x:Name="SftpEndpointText" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
                         </StackPanel>
 
                         <TextBlock
                             x:Name="SftpErrorText"
                             Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                             FontSize="12"
+                            TextWrapping="Wrap"
                             Visibility="Collapsed" />
 
                         <StackPanel x:Name="SftpPathsPanel" Spacing="4" Visibility="Collapsed" />
 
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button Content="Load Session Credentials" Click="OnLoadSftpCredsClicked" />
-                            <Button x:Name="CopySftpUriBtn" Content="Copy SFTP URI" Visibility="Collapsed" Click="OnCopySftpUriClicked" />
-                            <Button x:Name="CopySftpPasswordBtn" Content="Copy Ephemeral Password" Visibility="Collapsed" Click="OnCopySftpPasswordClicked" />
-                            <Button x:Name="RevealSftpPasswordBtn" Content="Reveal Password" Visibility="Collapsed" Click="OnToggleRevealSftpPasswordClicked" />
-                        </StackPanel>
+                        <Grid x:Name="SftpButtonsGrid" ColumnSpacing="8" RowSpacing="8">
+                            <Button x:Name="LoadSftpCredsBtn" Content="Get Session Credentials" HorizontalAlignment="Stretch" Click="OnLoadSftpCredsClicked" />
+                            <Button x:Name="CopySftpUriBtn" Content="Copy SFTP URI" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnCopySftpUriClicked" />
+                            <Button x:Name="CopySftpPasswordBtn" Content="Copy Password" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnCopySftpPasswordClicked" />
+                            <Button x:Name="RevealSftpPasswordBtn" Content="Show Password" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="OnToggleRevealSftpPasswordClicked" />
+                        </Grid>
 
                         <Border
                             x:Name="SftpSecretBox"
@@ -201,9 +213,9 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="Ephemeral Password:" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                                <TextBlock x:Name="SftpSecretValueText" Grid.Column="1" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
-                                <Button Grid.Column="2" Content="Clear Cached Secret" Padding="10,4" Click="OnClearSftpSecretClicked" />
+                                <TextBlock Text="Session Password:" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="SftpSecretValueText" Grid.Column="1" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                <Button Grid.Column="2" Content="Clear" Padding="10,4" Click="OnClearSftpSecretClicked" />
                             </Grid>
                         </Border>
                     </StackPanel>
@@ -212,29 +224,33 @@
                 <!-- 5. Synchronized Contacts Directory -->
                 <Border x:Name="ContactsCard" Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="Synchronized Contacts" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock x:Name="ContactsSubtitleText" Text="0 parsed contact cards" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="Contacts" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock x:Name="ContactsSubtitleText" Text="0 contacts synced" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <Button Grid.Column="1" Content="Sync Contacts" Click="OnSyncContactsClicked" />
+                            <Button Grid.Column="1" Content="Sync Contacts" VerticalAlignment="Center" Click="OnSyncContactsClicked" />
                         </Grid>
 
                         <TextBox
                             x:Name="ContactsSearchBox"
-                            PlaceholderText="Search contacts by full name, phone number, or email..."
+                            PlaceholderText="Search contacts by name, phone number, or email..."
                             TextChanged="OnContactsSearchChanged" />
 
                         <TextBlock
                             x:Name="NoContactsText"
-                            Text="No contacts synchronized yet. Click 'Sync Contacts' to pull vCards from the peer."
+                            Text="No contacts synced yet. Click 'Sync Contacts' to pull contacts from your device."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
-                        <ScrollViewer MaxHeight="340" VerticalScrollBarVisibility="Auto">
+                        <ScrollViewer
+                            MaxHeight="340"
+                            HorizontalScrollMode="Disabled"
+                            HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
                             <StackPanel x:Name="ContactsListPanel" Spacing="8" />
                         </ScrollViewer>
                     </StackPanel>

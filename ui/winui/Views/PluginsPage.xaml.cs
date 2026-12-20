@@ -16,6 +16,9 @@ public sealed partial class PluginsPage : Page
     private readonly RevisionGate _comboGate = new();
     private readonly RevisionGate _listGate = new();
     private bool _syncingControls;
+    private double _viewportWidth = 900;
+    private int _catCols = 6;
+    private bool _compactRows;
 
     public PluginsPage()
     {
@@ -31,6 +34,7 @@ public sealed partial class PluginsPage : Page
         _syncingControls = false;
 
         _controller.StateChanged += Render;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : _viewportWidth);
         Render();
     }
 
@@ -38,6 +42,102 @@ public sealed partial class PluginsPage : Page
     {
         _controller.StateChanged -= Render;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        _viewportWidth = width;
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        // Scope header reflow below 820px
+        if (width < 820)
+        {
+            Grid.SetRow(ScopeSelectorGrid, 0);
+            Grid.SetColumn(ScopeSelectorGrid, 0);
+            Grid.SetColumnSpan(ScopeSelectorGrid, 2);
+
+            Grid.SetRow(BulkActionsPanel, 1);
+            Grid.SetColumn(BulkActionsPanel, 0);
+            Grid.SetColumnSpan(BulkActionsPanel, 2);
+        }
+        else
+        {
+            Grid.SetRow(ScopeSelectorGrid, 0);
+            Grid.SetColumn(ScopeSelectorGrid, 0);
+            Grid.SetColumnSpan(ScopeSelectorGrid, 1);
+
+            Grid.SetRow(BulkActionsPanel, 0);
+            Grid.SetColumn(BulkActionsPanel, 1);
+            Grid.SetColumnSpan(BulkActionsPanel, 1);
+        }
+
+        // Device scope combo reflow below 540px
+        if (width < 540)
+        {
+            Grid.SetRow(DeviceScopeCombo, 1);
+            Grid.SetColumn(DeviceScopeCombo, 0);
+            Grid.SetColumnSpan(DeviceScopeCombo, 3);
+        }
+        else
+        {
+            Grid.SetRow(DeviceScopeCombo, 0);
+            Grid.SetColumn(DeviceScopeCombo, 2);
+            Grid.SetColumnSpan(DeviceScopeCombo, 1);
+        }
+
+        int nextCatCols = width >= 840 ? 6 : (width >= 480 ? 3 : 2);
+        if (nextCatCols != _catCols || CategoryFilterGrid.ColumnDefinitions.Count == 0)
+        {
+            _catCols = nextCatCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                CategoryFilterGrid,
+                [CatAllBtn, CatSharingBtn, CatMessagingBtn, CatMediaBtn, CatInputBtn, CatSystemBtn],
+                _catCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        LayoutStatusFilterButtons();
+
+        bool nextCompact = width < 580;
+        if (nextCompact != _compactRows)
+        {
+            _compactRows = nextCompact;
+            _listGate.Reset();
+            Render();
+        }
+    }
+
+    private void LayoutStatusFilterButtons()
+    {
+        var items = new List<FrameworkElement> { StAllBtn, StEnabledBtn, StDisabledBtn, StOverriddenBtn };
+        if (_controller.AdvancedMode)
+        {
+            StUnsupportedBtn.Visibility = Visibility.Visible;
+            items.Add(StUnsupportedBtn);
+        }
+        else
+        {
+            StUnsupportedBtn.Visibility = Visibility.Collapsed;
+        }
+
+        int cols = _viewportWidth >= 700 ? items.Count : 2;
+        FluentCardBuilder.ApplyResponsiveColumns(
+            StatusFilterGrid,
+            items,
+            cols,
+            columnSpacing: 6,
+            rowSpacing: 6);
     }
 
     private void Render()
@@ -53,6 +153,18 @@ public sealed partial class PluginsPage : Page
         OfflineEmptyCard.Visibility = Visibility.Collapsed;
         RunningContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
+        LayoutStatusFilterButtons();
+
+        if (!advanced && _controller.ActivePluginStatusFilter == PluginStatusFilter.HostUnsupported)
+        {
+            _controller.ActivePluginStatusFilter = PluginStatusFilter.All;
+        }
+
+        PluginSearchBox.PlaceholderText = advanced
+            ? "Filter 31 plugins by slug, title, adapter requirement, or kdeconnect.* packet type..."
+            : "Filter features by name or description...";
+
         string? scopeDevId = _controller.PluginScopeDeviceId;
         bool isGlobal = string.IsNullOrEmpty(scopeDevId);
 
@@ -61,12 +173,12 @@ public sealed partial class PluginsPage : Page
 
         if (isGlobal)
         {
-            ResetOverridesButton.Content = "Reset Global Overrides";
+            ResetOverridesButton.Content = "Reset Overrides";
             ResetOverridesButton.IsEnabled = snap.GlobalPluginOverrides.Count > 0;
         }
         else
         {
-            ResetOverridesButton.Content = "Reset Device Overrides to Global";
+            ResetOverridesButton.Content = "Use Global Defaults";
             bool hasDevOverrides = snap.DevicePluginOverrides.Any(
                 d => string.Equals(d.First, scopeDevId, StringComparison.Ordinal) && d.Second.Count > 0);
             ResetOverridesButton.IsEnabled = hasDevOverrides;
@@ -97,11 +209,19 @@ public sealed partial class PluginsPage : Page
         List<ResolvedPluginRow> filtered = resolved
             .Where(row =>
             {
+                // Hide unsupported OS-specific plugins (e.g. Linux ModemManager on Windows)
+                // when AdvancedMode is OFF unless explicitly overridden.
+                if (!advanced && !row.Slot.DesktopSupported && !row.ExplicitOverride.HasValue)
+                {
+                    return false;
+                }
+
                 PluginCategory rowCat = FormattingHelpers.ClassifyPlugin(row.Slot.Name);
                 if (cat != PluginCategory.All && rowCat != cat)
                 {
                     return false;
                 }
+
                 bool passesStatus = st switch
                 {
                     PluginStatusFilter.Enabled => row.EffectiveEnabled,
@@ -114,13 +234,17 @@ public sealed partial class PluginsPage : Page
                 {
                     return false;
                 }
+
                 if (!string.IsNullOrEmpty(needle))
                 {
-                    bool textMatch = row.Slot.Name.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    string friendlyTitle = FormattingHelpers.FriendlyPluginTitle(row.Slot.Name);
+                    bool textMatch = friendlyTitle.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                        || row.Slot.Name.Contains(needle, StringComparison.OrdinalIgnoreCase)
                         || row.Slot.Summary.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                        || row.Slot.Requirement.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                        || row.Slot.Incoming.Any(p => p.Contains(needle, StringComparison.OrdinalIgnoreCase))
-                        || row.Slot.Outgoing.Any(p => p.Contains(needle, StringComparison.OrdinalIgnoreCase));
+                        || (advanced && (
+                            row.Slot.Requirement.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                            || row.Slot.Incoming.Any(p => p.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                            || row.Slot.Outgoing.Any(p => p.Contains(needle, StringComparison.OrdinalIgnoreCase))));
                     if (!textMatch)
                     {
                         return false;
@@ -139,7 +263,7 @@ public sealed partial class PluginsPage : Page
         }
 
         NoMatchingPluginsCard.Visibility = Visibility.Collapsed;
-        string key = $"scope={scopeDevId ?? "global"}#exp={string.Join(",", _controller.ExpandedPluginPackets)}||"
+        string key = $"adv={advanced}#c={_compactRows}#scope={scopeDevId ?? "global"}#exp={string.Join(",", _controller.ExpandedPluginPackets)}||"
             + string.Join("|", filtered.Select(r =>
                 $"{r.Slot.Name}:{r.EffectiveEnabled}:{r.ExplicitOverride}:{r.GlobalOverride}:{r.Slot.Healthy}:{r.Slot.DesktopSupported}:{r.Slot.FailureReason}"));
 
@@ -151,7 +275,7 @@ public sealed partial class PluginsPage : Page
         PluginsListPanel.Children.Clear();
         foreach (ResolvedPluginRow row in filtered)
         {
-            PluginsListPanel.Children.Add(BuildPluginCard(row, scopeDevId));
+            PluginsListPanel.Children.Add(BuildPluginCard(row, scopeDevId, advanced));
         }
     }
 
@@ -179,8 +303,8 @@ public sealed partial class PluginsPage : Page
 
         foreach (PairedDevice dev in paired)
         {
-            string status = dev.Connected ? "online" : "offline";
-            var opt = new ScopeDeviceOption(dev.DeviceId, $"Device: {dev.DeviceName} ({status})");
+            string status = dev.Connected ? "Connected" : "Offline";
+            var opt = new ScopeDeviceOption(dev.DeviceId, $"{dev.DeviceName} ({status})");
             DeviceScopeCombo.Items.Add(opt);
             if (string.Equals(dev.DeviceId, scopeDevId, StringComparison.Ordinal))
             {
@@ -192,81 +316,80 @@ public sealed partial class PluginsPage : Page
         _syncingControls = false;
     }
 
-    private UIElement BuildPluginCard(ResolvedPluginRow row, string? scopeDevId)
+    private UIElement BuildPluginCard(ResolvedPluginRow row, string? scopeDevId, bool advanced)
     {
         PluginSlotStatus slot = row.Slot;
         string pluginName = slot.Name;
-        PluginCategory cat = FormattingHelpers.ClassifyPlugin(pluginName);
-        bool expanded = _controller.ExpandedPluginPackets.Contains(pluginName);
+        string friendlyTitle = FormattingHelpers.FriendlyPluginTitle(pluginName);
+        bool expanded = advanced && _controller.ExpandedPluginPackets.Contains(pluginName);
 
         var outerStack = new StackPanel { Spacing = 10 };
+        var leftStack = new StackPanel { Spacing = 4 };
 
-        var leftStack = new StackPanel { Spacing = 6 };
-        var badgesRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        TextBlock nameTitle = FluentCardBuilder.TitleText(pluginName);
+        // Clean title line (no green Active pills, no blue Adapter pills, no grey Category pills)
+        var titleRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        TextBlock nameTitle = FluentCardBuilder.TitleText(friendlyTitle, wrap: true);
         nameTitle.VerticalAlignment = VerticalAlignment.Center;
-        badgesRow.Children.Add(nameTitle);
-        badgesRow.Children.Add(new StatusPill
-        {
-            Text = FormattingHelpers.PluginCategoryLabel(cat),
-            Tone = StatusTone.Neutral,
-            ShowDot = false,
-        });
+        titleRow.Children.Add(nameTitle);
 
-        string reqText = slot.Requirement == "none"
-            ? "Adapter: protocol-core"
-            : $"Adapter: {slot.Requirement}";
-        badgesRow.Children.Add(new StatusPill
-        {
-            Text = reqText,
-            Tone = slot.DesktopSupported ? StatusTone.Info : StatusTone.Warning,
-            ShowDot = false,
-        });
-
+        // Actionable badges strictly for faults or OS incompatibility
         if (!slot.DesktopSupported)
         {
-            badgesRow.Children.Add(new StatusPill { Text = "OS Unsupported", Tone = StatusTone.Warning });
+            titleRow.Children.Add(new StatusPill { Text = "Unsupported on this OS", Tone = StatusTone.Warning });
         }
         else if (!slot.Healthy)
         {
-            badgesRow.Children.Add(new StatusPill { Text = "Faulted", Tone = StatusTone.Danger });
-        }
-        else if (row.EffectiveEnabled)
-        {
-            badgesRow.Children.Add(new StatusPill { Text = "Active", Tone = StatusTone.Success });
-        }
-        else
-        {
-            badgesRow.Children.Add(new StatusPill { Text = "Disabled", Tone = StatusTone.Neutral });
+            titleRow.Children.Add(new StatusPill { Text = "Faulted", Tone = StatusTone.Danger });
         }
 
+        leftStack.Children.Add(titleRow);
+        leftStack.Children.Add(FluentCardBuilder.CaptionText(slot.Summary));
+
+        // Quiet secondary notes (overrides + optional advanced metadata)
+        var metaNotes = new List<string>();
         if (!string.IsNullOrEmpty(scopeDevId))
         {
             if (row.ExplicitOverride.HasValue)
             {
-                badgesRow.Children.Add(new StatusPill { Text = "Device Override", Tone = StatusTone.Accent, ShowDot = false });
+                metaNotes.Add("Custom device setting");
             }
             else if (row.GlobalOverride.HasValue)
             {
-                badgesRow.Children.Add(new StatusPill { Text = "Inherited Global Override", Tone = StatusTone.Info, ShowDot = false });
+                metaNotes.Add("Using customized global default");
             }
         }
         else if (row.ExplicitOverride.HasValue)
         {
-            badgesRow.Children.Add(new StatusPill { Text = "Global Override", Tone = StatusTone.Accent, ShowDot = false });
+            metaNotes.Add("Customized default");
         }
 
-        leftStack.Children.Add(badgesRow);
-        leftStack.Children.Add(FluentCardBuilder.CaptionText(slot.Summary));
+        if (advanced)
+        {
+            string reqKey = string.IsNullOrWhiteSpace(slot.Requirement) || slot.Requirement == "none"
+                ? "protocol-core"
+                : slot.Requirement;
+            metaNotes.Add($"slug: {pluginName}");
+            metaNotes.Add($"adapter: [{reqKey}] ({FormattingHelpers.FriendlyAdapterLabel(reqKey)})");
+        }
 
-        if (!string.IsNullOrWhiteSpace(slot.FailureReason))
+        if (metaNotes.Count > 0)
+        {
+            leftStack.Children.Add(FluentCardBuilder.CaptionText(string.Join("  ·  ", metaNotes)));
+        }
+
+        if (!string.IsNullOrWhiteSpace(slot.FailureReason) && (!slot.Healthy || advanced))
         {
             var diagColors = SemanticPalette.Resolve(
                 slot.Healthy ? StatusTone.Warning : StatusTone.Danger,
                 ActualTheme);
             leftStack.Children.Add(new TextBlock
             {
-                Text = $"Diagnostic: {slot.FailureReason}",
+                Text = slot.FailureReason,
                 FontSize = 12,
                 Foreground = new SolidColorBrush(diagColors.Foreground),
                 TextWrapping = TextWrapping.Wrap,
@@ -280,22 +403,25 @@ public sealed partial class PluginsPage : Page
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        int pktCount = slot.Incoming.Count + slot.Outgoing.Count;
-        var pktBtn = new Button
+        if (advanced)
         {
-            Content = expanded ? $"Hide Packets ({pktCount})" : $"Packets ({pktCount})",
-            Padding = new Thickness(10, 4, 10, 4),
-            FontSize = 12,
-        };
-        pktBtn.Click += (_, _) =>
-        {
-            if (!_controller.ExpandedPluginPackets.Remove(pluginName))
+            int pktCount = slot.Incoming.Count + slot.Outgoing.Count;
+            var pktBtn = new Button
             {
-                _controller.ExpandedPluginPackets.Add(pluginName);
-            }
-            Render();
-        };
-        rightRow.Children.Add(pktBtn);
+                Content = expanded ? $"Hide Wire Packets ({pktCount})" : $"Wire Packets ({pktCount})",
+                Padding = new Thickness(10, 4, 10, 4),
+                FontSize = 12,
+            };
+            pktBtn.Click += (_, _) =>
+            {
+                if (!_controller.ExpandedPluginPackets.Remove(pluginName))
+                {
+                    _controller.ExpandedPluginPackets.Add(pluginName);
+                }
+                Render();
+            };
+            rightRow.Children.Add(pktBtn);
+        }
 
         if (row.ExplicitOverride.HasValue)
         {
@@ -314,8 +440,8 @@ public sealed partial class PluginsPage : Page
         {
             IsOn = desiredState,
             IsEnabled = slot.DesktopSupported || desiredState,
-            OnContent = "Enabled",
-            OffContent = "Disabled",
+            OnContent = string.Empty,
+            OffContent = string.Empty,
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -330,7 +456,11 @@ public sealed partial class PluginsPage : Page
         };
         rightRow.Children.Add(toggle);
 
-        outerStack.Children.Add(FluentCardBuilder.HeaderRow(leftStack, rightRow, columnSpacing: 16));
+        outerStack.Children.Add(FluentCardBuilder.ResponsiveHeaderRow(
+            leftStack,
+            rightRow,
+            stacked: _compactRows && (advanced || row.ExplicitOverride.HasValue),
+            spacing: 14));
 
         if (expanded)
         {
@@ -343,7 +473,7 @@ public sealed partial class PluginsPage : Page
             outerStack.Children.Add(FluentCardBuilder.CodeBox(pktStack));
         }
 
-        return FluentCardBuilder.Card(outerStack, new Thickness(16, 14, 16, 14));
+        return FluentCardBuilder.Card(outerStack, new Thickness(16, 13, 16, 13));
     }
 
     private void OnStartDaemonClicked(object sender, RoutedEventArgs e) =>

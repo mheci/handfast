@@ -5,9 +5,7 @@
     VerticalAlignment="Center">
     <Border
         x:Name="PillBorder"
-        Padding="9,3"
-        BorderThickness="1"
-        CornerRadius="12">
+        CornerRadius="10">
         <StackPanel
             Orientation="Horizontal"
             Spacing="6"
@@ -19,8 +17,7 @@
                 VerticalAlignment="Center" />
             <TextBlock
                 x:Name="LabelBlock"
-                FontSize="11.5"
-                FontWeight="SemiBold"
+                FontSize="12"
                 VerticalAlignment="Center"
                 TextLineBounds="Tight" />
         </StackPanel>

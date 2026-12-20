@@ -12,7 +12,7 @@ namespace Handfast.WinUI.Views;
 
 public sealed partial class RemoteInputPage : Page
 {
-    private static readonly (string Label, int Code)[] SpecialKeysRow1 =
+    private static readonly (string Label, int Code)[] NavigationKeyDefs =
     [
         ("Esc", 14),
         ("Tab", 2),
@@ -23,10 +23,6 @@ public sealed partial class RemoteInputPage : Page
         ("End", 11),
         ("PgUp", 8),
         ("PgDn", 9),
-    ];
-
-    private static readonly (string Label, int Code)[] SpecialKeysRow2 =
-    [
         ("Left", 4),
         ("Up", 5),
         ("Down", 7),
@@ -36,7 +32,7 @@ public sealed partial class RemoteInputPage : Page
         ("ScrollLock", 16),
     ];
 
-    private static readonly (string Label, int Code)[] FunctionKeysRow =
+    private static readonly (string Label, int Code)[] FunctionKeyDefs =
     [
         ("F1", 21), ("F2", 22), ("F3", 23), ("F4", 24),
         ("F5", 25), ("F6", 26), ("F7", 27), ("F8", 28),
@@ -44,7 +40,13 @@ public sealed partial class RemoteInputPage : Page
     ];
 
     private readonly AppController _controller = App.Controller;
+    private readonly List<FrameworkElement> _navKeyButtons = [];
+    private readonly List<FrameworkElement> _fnKeyButtons = [];
     private bool _syncingControls;
+    private int _mouseCols = 6;
+    private int _slideCols = 4;
+    private int _navKeyCols = 8;
+    private int _fnKeyCols = 12;
 
     public RemoteInputPage()
     {
@@ -66,6 +68,7 @@ public sealed partial class RemoteInputPage : Page
         _syncingControls = false;
 
         _controller.StateChanged += Render;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : 900);
         Render();
     }
 
@@ -75,27 +78,143 @@ public sealed partial class RemoteInputPage : Page
         base.OnNavigatedFrom(e);
     }
 
-    private void BuildSpecialKeyButtons()
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
     {
-        PopulateSpecialRow(PrimarySpecialKeysPanel, SpecialKeysRow1);
-        PopulateSpecialRow(SecondarySpecialKeysPanel, SpecialKeysRow2);
-        PopulateSpecialRow(FunctionSpecialKeysPanel, FunctionKeysRow);
+        if (width <= 0)
+        {
+            return;
+        }
+
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        // Pad header mode toggles reflow below 680px
+        if (width < 680)
+        {
+            Grid.SetRow(PadTitlePanel, 0);
+            Grid.SetColumn(PadTitlePanel, 0);
+            Grid.SetColumnSpan(PadTitlePanel, 2);
+
+            Grid.SetRow(PadModeButtonsPanel, 1);
+            Grid.SetColumn(PadModeButtonsPanel, 0);
+            Grid.SetColumnSpan(PadModeButtonsPanel, 2);
+        }
+        else
+        {
+            Grid.SetRow(PadTitlePanel, 0);
+            Grid.SetColumn(PadTitlePanel, 0);
+            Grid.SetColumnSpan(PadTitlePanel, 1);
+
+            Grid.SetRow(PadModeButtonsPanel, 0);
+            Grid.SetColumn(PadModeButtonsPanel, 1);
+            Grid.SetColumnSpan(PadModeButtonsPanel, 1);
+        }
+
+        int nextMouseCols = width >= 720 ? 6 : 3;
+        if (nextMouseCols != _mouseCols || MouseButtonsGrid.ColumnDefinitions.Count == 0)
+        {
+            _mouseCols = nextMouseCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                MouseButtonsGrid,
+                [BtnLeftClick, BtnDoubleClick, BtnMiddleClick, BtnRightClick, BtnDragHold, BtnReleaseHold],
+                _mouseCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        int nextSlideCols = width >= 540 ? 4 : 2;
+        if (nextSlideCols != _slideCols || SlideButtonsGrid.ColumnDefinitions.Count == 0)
+        {
+            _slideCols = nextSlideCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                SlideButtonsGrid,
+                [BtnScrollUp, BtnScrollDown, BtnPrevSlide, BtnNextSlide],
+                _slideCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        int nextNavCols = width >= 780 ? 8 : 4;
+        if (nextNavCols != _navKeyCols || NavigationKeysGrid.ColumnDefinitions.Count == 0)
+        {
+            _navKeyCols = nextNavCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                NavigationKeysGrid,
+                _navKeyButtons,
+                _navKeyCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        int nextFnCols = width >= 780 ? 12 : 6;
+        if (nextFnCols != _fnKeyCols || FunctionKeysGrid.ColumnDefinitions.Count == 0)
+        {
+            _fnKeyCols = nextFnCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                FunctionKeysGrid,
+                _fnKeyButtons,
+                _fnKeyCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        // Screen lock card reflow below 640px
+        if (width < 640)
+        {
+            Grid.SetRow(LockTitlePanel, 0);
+            Grid.SetColumn(LockTitlePanel, 0);
+            Grid.SetColumnSpan(LockTitlePanel, 2);
+
+            Grid.SetRow(LockButtonsPanel, 1);
+            Grid.SetColumn(LockButtonsPanel, 0);
+            Grid.SetColumnSpan(LockButtonsPanel, 2);
+        }
+        else
+        {
+            Grid.SetRow(LockTitlePanel, 0);
+            Grid.SetColumn(LockTitlePanel, 0);
+            Grid.SetColumnSpan(LockTitlePanel, 1);
+
+            Grid.SetRow(LockButtonsPanel, 0);
+            Grid.SetColumn(LockButtonsPanel, 1);
+            Grid.SetColumnSpan(LockButtonsPanel, 1);
+        }
     }
 
-    private void PopulateSpecialRow(StackPanel panel, (string Label, int Code)[] defs)
+    private void BuildSpecialKeyButtons()
     {
-        panel.Children.Clear();
-        foreach ((string label, int code) in defs)
+        _navKeyButtons.Clear();
+        foreach ((string label, int code) in NavigationKeyDefs)
         {
             int capturedCode = code;
             var btn = new Button
             {
                 Content = label,
-                Padding = new Thickness(10, 5, 10, 5),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
             };
             btn.Click += (_, _) => SendSpecialKey(capturedCode);
-            panel.Children.Add(btn);
+            _navKeyButtons.Add(btn);
+        }
+
+        _fnKeyButtons.Clear();
+        foreach ((string label, int code) in FunctionKeyDefs)
+        {
+            int capturedCode = code;
+            var btn = new Button
+            {
+                Content = label,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(6, 5, 6, 5),
+                FontSize = 12,
+            };
+            btn.Click += (_, _) => SendSpecialKey(capturedCode);
+            _fnKeyButtons.Add(btn);
         }
     }
 
@@ -106,7 +225,7 @@ public sealed partial class RemoteInputPage : Page
         {
             WorkspaceContainer.Visibility = Visibility.Collapsed;
             EmptyGuardCard.Title = "Daemon Not Running";
-            EmptyGuardCard.Description = "Start the daemon to drive remote touchpad, keyboard, laser presenter, and lock controls.";
+            EmptyGuardCard.Description = "Start the daemon to control a remote cursor, keyboard, presentation slides, or screen lock.";
             EmptyGuardCard.ActionText = "Start Daemon";
             EmptyGuardCard.Visibility = Visibility.Visible;
             return;
@@ -116,8 +235,8 @@ public sealed partial class RemoteInputPage : Page
         if (device is null)
         {
             WorkspaceContainer.Visibility = Visibility.Collapsed;
-            EmptyGuardCard.Title = "No Connected Peer Selected";
-            EmptyGuardCard.Description = "Connect a paired peer to send live mouse, keyboard, presentation, and lock commands.";
+            EmptyGuardCard.Title = "No Connected Device Selected";
+            EmptyGuardCard.Description = "Connect a paired device to send mouse, keyboard, presentation, and screen lock commands.";
             EmptyGuardCard.ActionText = string.Empty;
             EmptyGuardCard.Visibility = Visibility.Visible;
             return;
@@ -126,16 +245,24 @@ public sealed partial class RemoteInputPage : Page
         EmptyGuardCard.Visibility = Visibility.Collapsed;
         WorkspaceContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
         DeviceTelemetry? tel = snap.TelemetryFor(device.DeviceId);
 
         bool laser = _controller.PresenterMode;
-        PadCardTitleText.Text = laser ? "Laser Presentation Pointer Pad" : "Interactive Virtual Touchpad";
+        PadCardTitleText.Text = laser ? "Presentation Laser Pointer" : "Virtual Touchpad";
         PadCardSubText.Text = laser
-            ? "Drag across the pad to steer the remote presentation laser pointer"
-            : "Sub-pixel precision trackpad emitting RemoteMove, RemoteClick, and RemoteScroll";
+            ? "Drag across the pad to steer the presentation laser pointer on the remote screen"
+            : "Drag to move the remote cursor, tap to click, or two-finger / wheel scroll";
         TrackpadModeButton.IsChecked = !laser;
         LaserModeButton.IsChecked = laser;
         StopLaserButton.Visibility = laser ? Visibility.Visible : Visibility.Collapsed;
+
+        KeyboardSubtitleText.Text = advanced
+            ? "Send UTF-8 text, modifier chords, and KDE Connect SpecialKeysMap (1..32)"
+            : "Type text, hold modifier keys, or send navigation and function keys";
+        LockSubtitleText.Text = advanced
+            ? "Lock or unlock the remote session screen via kdeconnect.lock.request"
+            : "Lock or unlock the remote session screen";
 
         double sens = Math.Clamp(_controller.Prefs.TouchpadSensitivity, 0.25f, 5.0f);
         PadSurface.IsPresenterMode = laser;
@@ -143,8 +270,8 @@ public sealed partial class RemoteInputPage : Page
         SensitivityValueText.Text = $"{sens:0.00}x";
 
         bool kbReady = tel?.RemoteKeyboardReady == true;
-        KeyboardReadyPill.Text = kbReady ? "Keyboard Echo Ready" : "Ready to Type";
-        KeyboardReadyPill.Tone = kbReady ? StatusTone.Success : StatusTone.Info;
+        KeyboardReadyPill.Text = kbReady ? "Keyboard active" : "Ready";
+        KeyboardReadyPill.Tone = kbReady ? StatusTone.Success : StatusTone.Neutral;
 
         InputSharePill.Visibility = tel?.InputShareGranted == true
             ? Visibility.Visible
@@ -163,15 +290,15 @@ public sealed partial class RemoteInputPage : Page
         switch (tel?.PeerLocked)
         {
             case true:
-                LockStatusPill.Text = "Peer Locked";
+                LockStatusPill.Text = "Locked";
                 LockStatusPill.Tone = StatusTone.Warning;
                 break;
             case false:
-                LockStatusPill.Text = "Peer Unlocked";
+                LockStatusPill.Text = "Unlocked";
                 LockStatusPill.Tone = StatusTone.Success;
                 break;
             default:
-                LockStatusPill.Text = "Lock State Unreported";
+                LockStatusPill.Text = "Unreported";
                 LockStatusPill.Tone = StatusTone.Neutral;
                 break;
         }
@@ -206,7 +333,7 @@ public sealed partial class RemoteInputPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.PresenterStop(),
-                "Stopped remote laser pointer overlay.",
+                "Stopped remote laser pointer.",
                 refreshAfter: false);
         }
     }

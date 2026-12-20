@@ -20,6 +20,9 @@ public sealed partial class MediaPage : Page
     private bool _syncingInputs;
     private bool _draggingMprisSlider;
     private int _draggingSinkSliders;
+    private int _sectionCols = 6;
+    private bool _compactSinks;
+    private int _sftpBtnCols = 4;
 
     public MediaPage()
     {
@@ -51,6 +54,7 @@ public sealed partial class MediaPage : Page
         _syncingInputs = false;
 
         _controller.StateChanged += Render;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : 900);
         Render();
     }
 
@@ -58,6 +62,87 @@ public sealed partial class MediaPage : Page
     {
         _controller.StateChanged -= Render;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        int nextSecCols = width >= 820 ? 6 : (width >= 480 ? 3 : 2);
+        if (nextSecCols != _sectionCols || SectionFilterGrid.ColumnDefinitions.Count == 0)
+        {
+            _sectionCols = nextSecCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                SectionFilterGrid,
+                [SecAllBtn, SecMprisBtn, SecVolumeBtn, SecCommandsBtn, SecSftpBtn, SecContactsBtn],
+                _sectionCols,
+                columnSpacing: 6,
+                rowSpacing: 6);
+        }
+
+        // MPRIS transport & volume reflow below 700px
+        if (width < 700)
+        {
+            Grid.SetRow(MprisTransportPanel, 0);
+            Grid.SetColumn(MprisTransportPanel, 0);
+            Grid.SetColumnSpan(MprisTransportPanel, 2);
+
+            Grid.SetRow(MprisVolumePanel, 1);
+            Grid.SetColumn(MprisVolumePanel, 0);
+            Grid.SetColumnSpan(MprisVolumePanel, 2);
+        }
+        else
+        {
+            Grid.SetRow(MprisTransportPanel, 0);
+            Grid.SetColumn(MprisTransportPanel, 0);
+            Grid.SetColumnSpan(MprisTransportPanel, 1);
+
+            Grid.SetRow(MprisVolumePanel, 0);
+            Grid.SetColumn(MprisVolumePanel, 1);
+            Grid.SetColumnSpan(MprisVolumePanel, 1);
+        }
+
+        int nextSftpCols = width >= 760 ? 4 : 2;
+        if (nextSftpCols != _sftpBtnCols || SftpButtonsGrid.ColumnDefinitions.Count == 0)
+        {
+            _sftpBtnCols = nextSftpCols;
+            LayoutSftpButtons();
+        }
+
+        bool nextCompactSinks = width < 620;
+        if (nextCompactSinks != _compactSinks)
+        {
+            _compactSinks = nextCompactSinks;
+            _sinksGate.Reset();
+            Render();
+        }
+    }
+
+    private void LayoutSftpButtons()
+    {
+        var visibleButtons = new List<FrameworkElement> { LoadSftpCredsBtn };
+        if (CopySftpUriBtn.Visibility == Visibility.Visible)
+        {
+            visibleButtons.Add(CopySftpUriBtn);
+            visibleButtons.Add(CopySftpPasswordBtn);
+            visibleButtons.Add(RevealSftpPasswordBtn);
+        }
+        FluentCardBuilder.ApplyResponsiveColumns(
+            SftpButtonsGrid,
+            visibleButtons,
+            Math.Min(_sftpBtnCols, visibleButtons.Count),
+            columnSpacing: 8,
+            rowSpacing: 8);
     }
 
     private void Render()
@@ -68,7 +153,7 @@ public sealed partial class MediaPage : Page
             _controller.ClearCachedSftpSecret(notify: false);
             WorkspaceContainer.Visibility = Visibility.Collapsed;
             EmptyGuardCard.Title = "Daemon Not Running";
-            EmptyGuardCard.Description = "Start the daemon to control remote media players, audio sinks, commands, SFTP storage, and contacts.";
+            EmptyGuardCard.Description = "Start the daemon to control remote media playback, system volume, commands, SFTP files, and contacts.";
             EmptyGuardCard.ActionText = "Start Daemon";
             EmptyGuardCard.Visibility = Visibility.Visible;
             return;
@@ -79,8 +164,8 @@ public sealed partial class MediaPage : Page
         {
             _controller.ClearCachedSftpSecret(notify: false);
             WorkspaceContainer.Visibility = Visibility.Collapsed;
-            EmptyGuardCard.Title = "No Connected Peer Selected";
-            EmptyGuardCard.Description = "Connect a paired device to access remote media playback, volume sinks, commands, SFTP, and contacts.";
+            EmptyGuardCard.Title = "No Connected Device Selected";
+            EmptyGuardCard.Description = "Connect a paired device to access media playback, volume, commands, SFTP files, and contacts.";
             EmptyGuardCard.ActionText = string.Empty;
             EmptyGuardCard.Visibility = Visibility.Visible;
             return;
@@ -89,6 +174,7 @@ public sealed partial class MediaPage : Page
         EmptyGuardCard.Visibility = Visibility.Collapsed;
         WorkspaceContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
         DeviceTelemetry? tel = snap.TelemetryFor(device.DeviceId);
         _controller.PruneStaleSftpCredentials();
 
@@ -122,7 +208,7 @@ public sealed partial class MediaPage : Page
         }
         if (showCommands)
         {
-            RenderCommandsCard(device.DeviceId, tel?.Commands ?? []);
+            RenderCommandsCard(device.DeviceId, tel?.Commands ?? [], advanced);
         }
         if (showSftp)
         {
@@ -130,7 +216,7 @@ public sealed partial class MediaPage : Page
         }
         if (showContacts)
         {
-            RenderContactsCard(device.DeviceId, tel?.Contacts);
+            RenderContactsCard(device.DeviceId, tel?.Contacts, advanced);
         }
     }
 
@@ -158,6 +244,7 @@ public sealed partial class MediaPage : Page
         if (_playerPillsGate.TryAdvance(ActualTheme, pillsKey))
         {
             PlayerPillsPanel.Children.Clear();
+            var playerButtons = new List<FrameworkElement>(players.Count);
             foreach (RemotePlayerTelemetry p in players)
             {
                 string playerName = p.Player;
@@ -169,17 +256,15 @@ public sealed partial class MediaPage : Page
                 pillBtn.Click += (_, _) =>
                 {
                     _controller.SelectedMprisPlayer = playerName;
-                    foreach (ToggleButton tb in PlayerPillsPanel.Children.OfType<ToggleButton>())
-                    {
-                        tb.IsChecked = string.Equals(tb.Content as string, playerName, StringComparison.Ordinal);
-                    }
+                    _playerPillsGate.Reset();
                     Render();
                     _ = _controller.ExecutePluginActionAsync(
                         deviceId,
                         PluginActions.MprisRequestNowPlaying(playerName));
                 };
-                PlayerPillsPanel.Children.Add(pillBtn);
+                playerButtons.Add(pillBtn);
             }
+            PlayerPillsPanel.Children.Add(FluentCardBuilder.BuildWrappedStrip(playerButtons, itemsPerRow: 4, itemSpacing: 6));
         }
 
         RemotePlayerTelemetry active = players.FirstOrDefault(
@@ -193,7 +278,7 @@ public sealed partial class MediaPage : Page
         string album = active.Album ?? string.Empty;
         MprisArtistAlbumText.Text = (!string.IsNullOrWhiteSpace(artist), !string.IsNullOrWhiteSpace(album)) switch
         {
-            (true, true) => $"{artist}  •  {album}",
+            (true, true) => $"{artist} · {album}",
             (true, false) => artist,
             (false, true) => album,
             _ => active.Player,
@@ -243,7 +328,7 @@ public sealed partial class MediaPage : Page
         }
 
         NoSinksText.Visibility = Visibility.Collapsed;
-        string key = $"{deviceId}||" + string.Join("|", sinks.Select(
+        string key = $"{deviceId}#c={_compactSinks}||" + string.Join("|", sinks.Select(
             s => $"{s.Name}:{s.Description}:{s.Volume}:{s.Muted}:{s.Enabled}"));
 
         if (!_sinksGate.TryAdvance(ActualTheme, key))
@@ -255,16 +340,10 @@ public sealed partial class MediaPage : Page
         foreach (RemoteSinkTelemetry sink in sinks)
         {
             string sinkName = sink.Name;
-            var grid = new Grid { ColumnSpacing = 14 };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
-
             TextBlock titleText = FluentCardBuilder.BodyStrongText(
                 string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description);
+            titleText.TextWrapping = TextWrapping.Wrap;
             titleText.VerticalAlignment = VerticalAlignment.Center;
-            grid.Children.Add(titleText);
 
             var muteCheck = new CheckBox
             {
@@ -276,11 +355,10 @@ public sealed partial class MediaPage : Page
             muteCheck.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                 deviceId,
                 PluginActions.RemoteVolumeMute(sinkName, muteCheck.IsChecked == true));
-            Grid.SetColumn(muteCheck, 1);
-            grid.Children.Add(muteCheck);
 
             byte currentVol = sink.Volume ?? 50;
             TextBlock volLabel = FluentCardBuilder.MonoText($"{currentVol}%");
+            volLabel.Width = 44;
             volLabel.VerticalAlignment = VerticalAlignment.Center;
 
             var slider = new Slider
@@ -332,16 +410,35 @@ public sealed partial class MediaPage : Page
                 }),
                 handledEventsToo: true);
 
-            Grid.SetColumn(slider, 2);
-            grid.Children.Add(slider);
-            Grid.SetColumn(volLabel, 3);
-            grid.Children.Add(volLabel);
+            if (_compactSinks)
+            {
+                var stack = new StackPanel { Spacing = 8 };
+                stack.Children.Add(FluentCardBuilder.HeaderRow(titleText, muteCheck));
+                stack.Children.Add(FluentCardBuilder.HeaderRow(slider, volLabel, columnSpacing: 10));
+                SinksListPanel.Children.Add(FluentCardBuilder.SubtleCard(stack));
+            }
+            else
+            {
+                var grid = new Grid { ColumnSpacing = 14 };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
 
-            SinksListPanel.Children.Add(FluentCardBuilder.SubtleCard(grid));
+                grid.Children.Add(titleText);
+                Grid.SetColumn(muteCheck, 1);
+                grid.Children.Add(muteCheck);
+                Grid.SetColumn(slider, 2);
+                grid.Children.Add(slider);
+                Grid.SetColumn(volLabel, 3);
+                grid.Children.Add(volLabel);
+
+                SinksListPanel.Children.Add(FluentCardBuilder.SubtleCard(grid));
+            }
         }
     }
 
-    private void RenderCommandsCard(string deviceId, List<RemoteCommandItem> commands)
+    private void RenderCommandsCard(string deviceId, List<RemoteCommandItem> commands, bool advanced)
     {
         if (commands.Count == 0)
         {
@@ -352,7 +449,7 @@ public sealed partial class MediaPage : Page
         }
 
         NoCommandsText.Visibility = Visibility.Collapsed;
-        string key = $"{deviceId}||" + string.Join("|", commands.Select(c => $"{c.Key}:{c.Name}:{c.Command}"));
+        string key = $"{deviceId}#adv={advanced}||" + string.Join("|", commands.Select(c => $"{c.Key}:{c.Name}:{c.Command}"));
         if (!_commandsGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -365,10 +462,12 @@ public sealed partial class MediaPage : Page
             string cmdName = item.Name;
 
             var stack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-            stack.Children.Add(FluentCardBuilder.BodyStrongText(cmdName));
-            if (!string.IsNullOrWhiteSpace(item.Command))
+            TextBlock title = FluentCardBuilder.BodyStrongText(cmdName);
+            title.TextWrapping = TextWrapping.Wrap;
+            stack.Children.Add(title);
+            if (advanced && !string.IsNullOrWhiteSpace(item.Command))
             {
-                stack.Children.Add(FluentCardBuilder.MonoText(item.Command));
+                stack.Children.Add(FluentCardBuilder.MonoText(item.Command, wrap: true));
             }
 
             Button runBtn = FluentCardBuilder.AccentButton(
@@ -388,7 +487,7 @@ public sealed partial class MediaPage : Page
     private void RenderSftpCard(string deviceId, SftpTelemetry? sftp)
     {
         bool running = sftp?.Running == true;
-        SftpStatusPill.Text = running ? "SFTP Server Active" : "Inactive";
+        SftpStatusPill.Text = running ? "SFTP Session Active" : "Inactive";
         SftpStatusPill.Tone = running ? StatusTone.Success : StatusTone.Neutral;
 
         if (sftp is { Host: not null, Port: not null, User: not null })
@@ -402,7 +501,7 @@ public sealed partial class MediaPage : Page
 
         if (!string.IsNullOrWhiteSpace(sftp?.LastError))
         {
-            SftpErrorText.Text = $"Peer SFTP error: {sftp.LastError}";
+            SftpErrorText.Text = $"SFTP error: {sftp.LastError}";
             SftpErrorText.Visibility = Visibility.Visible;
         }
         else
@@ -428,7 +527,7 @@ public sealed partial class MediaPage : Page
                 {
                     var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
                     line.Children.Add(FluentCardBuilder.CaptionText($"{pair.First}:"));
-                    line.Children.Add(FluentCardBuilder.MonoText(pair.Second));
+                    line.Children.Add(FluentCardBuilder.MonoText(pair.Second, wrap: true));
                     SftpPathsPanel.Children.Add(line);
                 }
             }
@@ -443,10 +542,11 @@ public sealed partial class MediaPage : Page
         CopySftpPasswordBtn.Visibility = secretVis;
         RevealSftpPasswordBtn.Visibility = secretVis;
         SftpSecretBox.Visibility = secretVis;
+        LayoutSftpButtons();
 
         if (creds is not null)
         {
-            RevealSftpPasswordBtn.Content = _controller.RevealSftpPassword ? "Hide Password" : "Reveal Password";
+            RevealSftpPasswordBtn.Content = _controller.RevealSftpPassword ? "Hide Password" : "Show Password";
             SftpSecretValueText.Text = _controller.RevealSftpPassword
                 ? creds.Password
                 : "••••••••••••••••";
@@ -457,11 +557,13 @@ public sealed partial class MediaPage : Page
         }
     }
 
-    private void RenderContactsCard(string deviceId, ContactsTelemetry? contactsTel)
+    private void RenderContactsCard(string deviceId, ContactsTelemetry? contactsTel, bool advanced)
     {
         List<ContactSummary> contacts = contactsTel?.Contacts ?? [];
         int totalReported = contactsTel?.TotalReported ?? 0;
-        ContactsSubtitleText.Text = $"{contacts.Count} parsed contact cards ({totalReported} UIDs reported by peer)";
+        ContactsSubtitleText.Text = advanced
+            ? $"{contacts.Count} contacts synced ({totalReported} UIDs reported by peer)"
+            : $"{contacts.Count} contacts synced";
 
         string needle = _controller.ContactsSearch.Trim();
         List<ContactSummary> filtered = contacts
@@ -474,8 +576,8 @@ public sealed partial class MediaPage : Page
         if (filtered.Count == 0)
         {
             NoContactsText.Text = contacts.Count == 0
-                ? "No contacts synchronized yet. Click 'Sync Contacts' to pull vCards from the peer."
-                : "No contacts match your search query.";
+                ? "No contacts synced yet. Click 'Sync Contacts' to pull contacts from your device."
+                : "No contacts match your search.";
             NoContactsText.Visibility = Visibility.Visible;
             ContactsListPanel.Children.Clear();
             _contactsGate.Reset();
@@ -500,34 +602,32 @@ public sealed partial class MediaPage : Page
             foreach (string phone in contact.Phones)
             {
                 string capturedPhone = phone;
-                var phoneRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                TextBlock phoneText = FluentCardBuilder.MonoText(capturedPhone);
+                TextBlock phoneText = FluentCardBuilder.MonoText(capturedPhone, wrap: true);
                 phoneText.VerticalAlignment = VerticalAlignment.Center;
-                phoneRow.Children.Add(phoneText);
 
                 var copyBtn = new Button { Content = "Copy", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
                 copyBtn.Click += (_, _) => _controller.CopyToClipboard(capturedPhone, $"Copied {capturedPhone}.");
-                phoneRow.Children.Add(copyBtn);
 
-                var smsBtn = new Button { Content = "Message in SMS", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+                var smsBtn = new Button { Content = "Send SMS", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
                 smsBtn.Click += (_, _) => _controller.JumpToComposeSms(deviceId, capturedPhone);
-                phoneRow.Children.Add(smsBtn);
 
-                stack.Children.Add(phoneRow);
+                var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                btnRow.Children.Add(copyBtn);
+                btnRow.Children.Add(smsBtn);
+
+                stack.Children.Add(FluentCardBuilder.HeaderRow(phoneText, btnRow, columnSpacing: 8));
             }
 
             foreach (string email in contact.Emails)
             {
                 string capturedEmail = email;
-                var emailRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
                 TextBlock emailText = FluentCardBuilder.CaptionText(capturedEmail);
                 emailText.VerticalAlignment = VerticalAlignment.Center;
-                emailRow.Children.Add(emailText);
 
                 var copyEmBtn = new Button { Content = "Copy Email", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
                 copyEmBtn.Click += (_, _) => _controller.CopyToClipboard(capturedEmail, $"Copied {capturedEmail}.");
-                emailRow.Children.Add(copyEmBtn);
-                stack.Children.Add(emailRow);
+
+                stack.Children.Add(FluentCardBuilder.HeaderRow(emailText, copyEmBtn, columnSpacing: 8));
             }
 
             ContactsListPanel.Children.Add(FluentCardBuilder.SubtleCard(stack, new Thickness(14, 10, 14, 10)));
@@ -565,7 +665,7 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.MprisListPlayers(),
-                "Requested remote MPRIS player list.");
+                "Requested active media players.");
         }
     }
 
@@ -651,7 +751,7 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.RemoteVolumeRequestSinks(),
-                "Requested remote system volume sinks.");
+                "Requested remote system audio outputs.");
         }
     }
 
@@ -662,7 +762,7 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.RemoteCommandsList(),
-                "Requested peer RunCommand list.");
+                "Requested remote command list.");
         }
     }
 
@@ -673,7 +773,7 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.SftpStartBrowsing(),
-                "Requested peer to start SFTP server.");
+                "Requested device to start SFTP session.");
         }
     }
 
@@ -697,7 +797,7 @@ public sealed partial class MediaPage : Page
     {
         if (_controller.CachedSftpCredentials is { } creds)
         {
-            _controller.CopyToClipboard(creds.Password, "Copied ephemeral SFTP password to clipboard.");
+            _controller.CopyToClipboard(creds.Password, "Copied session SFTP password to clipboard.");
         }
     }
 
@@ -717,7 +817,7 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.ContactsSync(),
-                "Requested vCard contact synchronization.");
+                "Requested contact synchronization.");
         }
     }
 

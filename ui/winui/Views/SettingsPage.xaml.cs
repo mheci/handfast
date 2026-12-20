@@ -22,6 +22,8 @@ public sealed partial class SettingsPage : Page
     private readonly List<string> _visibleLogRawLines = [];
     private bool _syncingControls;
     private bool _pickerOpen;
+    private double _viewportWidth = 900;
+    private bool _compactCmdRows;
 
     public SettingsPage()
     {
@@ -46,6 +48,7 @@ public sealed partial class SettingsPage : Page
 
         _controller.StateChanged += Render;
         _controller.LogsChanged += RenderLogs;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : _viewportWidth);
         Render();
         RenderLogs();
     }
@@ -55,6 +58,95 @@ public sealed partial class SettingsPage : Page
         _controller.StateChanged -= Render;
         _controller.LogsChanged -= RenderLogs;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        _viewportWidth = width;
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        LayoutPreferenceSliders();
+
+        // Logs header & filter bar reflow below 740px
+        if (width < 740)
+        {
+            Grid.SetRow(LogsTitlePanel, 0);
+            Grid.SetColumn(LogsTitlePanel, 0);
+            Grid.SetColumnSpan(LogsTitlePanel, 2);
+
+            Grid.SetRow(LogsActionButtonsPanel, 1);
+            Grid.SetColumn(LogsActionButtonsPanel, 0);
+            Grid.SetColumnSpan(LogsActionButtonsPanel, 2);
+
+            Grid.SetRow(LogLevelsPanel, 0);
+            Grid.SetColumn(LogLevelsPanel, 0);
+            Grid.SetColumnSpan(LogLevelsPanel, 2);
+
+            Grid.SetRow(LogAutoScrollCheck, 0);
+            Grid.SetColumn(LogAutoScrollCheck, 2);
+
+            Grid.SetRow(LogSearchBox, 1);
+            Grid.SetColumn(LogSearchBox, 0);
+            Grid.SetColumnSpan(LogSearchBox, 3);
+        }
+        else
+        {
+            Grid.SetRow(LogsTitlePanel, 0);
+            Grid.SetColumn(LogsTitlePanel, 0);
+            Grid.SetColumnSpan(LogsTitlePanel, 1);
+
+            Grid.SetRow(LogsActionButtonsPanel, 0);
+            Grid.SetColumn(LogsActionButtonsPanel, 1);
+            Grid.SetColumnSpan(LogsActionButtonsPanel, 1);
+
+            Grid.SetRow(LogLevelsPanel, 0);
+            Grid.SetColumn(LogLevelsPanel, 0);
+            Grid.SetColumnSpan(LogLevelsPanel, 1);
+
+            Grid.SetRow(LogSearchBox, 0);
+            Grid.SetColumn(LogSearchBox, 1);
+            Grid.SetColumnSpan(LogSearchBox, 1);
+
+            Grid.SetRow(LogAutoScrollCheck, 0);
+            Grid.SetColumn(LogAutoScrollCheck, 2);
+        }
+
+        bool nextCompactCmds = width < 660;
+        if (nextCompactCmds != _compactCmdRows)
+        {
+            _compactCmdRows = nextCompactCmds;
+            _runCmdGate.Reset();
+            Render();
+        }
+    }
+
+    private void LayoutPreferenceSliders()
+    {
+        bool adv = _controller.AdvancedMode;
+        VisiblePollCell.Visibility = adv ? Visibility.Visible : Visibility.Collapsed;
+        HiddenPollCell.Visibility = adv ? Visibility.Visible : Visibility.Collapsed;
+
+        List<FrameworkElement> cells = adv
+            ? [SensSliderCell, VisiblePollCell, HiddenPollCell]
+            : [SensSliderCell];
+
+        int cols = adv ? (_viewportWidth >= 780 ? 3 : 1) : 1;
+        FluentCardBuilder.ApplyResponsiveColumns(
+            SlidersGrid,
+            cells,
+            cols,
+            columnSpacing: 20,
+            rowSpacing: 12);
     }
 
     private void SyncInputsFromDraft(bool force)
@@ -114,6 +206,7 @@ public sealed partial class SettingsPage : Page
         PrefStartMinimizedCheck.IsChecked = p.StartMinimized;
         PrefAutoStartDaemonCheck.IsChecked = p.AutoStartDaemon;
         PrefDesktopAlertsCheck.IsChecked = p.DesktopAlerts;
+        PrefAdvancedModeSwitch.IsOn = p.AdvancedMode;
 
         if (force)
         {
@@ -132,6 +225,24 @@ public sealed partial class SettingsPage : Page
 
     private void Render()
     {
+        bool advanced = _controller.AdvancedMode;
+
+        GuiPrefsCardTitleText.Text = advanced
+            ? "Appearance & Desktop Preferences (gui.toml)"
+            : "Appearance & Desktop Preferences";
+        DaemonCfgCardTitleText.Text = advanced
+            ? "Device & Sharing Settings (plugins.toml)"
+            : "Device & Sharing Settings";
+
+        // Hide Linux-only ModemManager toggle on Windows unless AdvancedMode is enabled
+        CfgMmTelephonyCheck.Visibility = (!OperatingSystem.IsWindows() || advanced)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        ConfigTargetFileText.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
+        DiagnosticsLogsCard.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
+        LayoutPreferenceSliders();
+
         RestartRecommendedBar.IsOpen = _controller.RestartRequired;
         RestartRecommendedBar.Visibility = _controller.RestartRequired ? Visibility.Visible : Visibility.Collapsed;
 
@@ -157,22 +268,25 @@ public sealed partial class SettingsPage : Page
             AddRunCommandButton.IsEnabled = !string.IsNullOrWhiteSpace(draft.NewCmdKey)
                 && !string.IsNullOrWhiteSpace(draft.NewCmdCommand);
             AddNotifAppButton.IsEnabled = !string.IsNullOrWhiteSpace(draft.NewNotifApp);
-            ConfigTargetFileText.Text = $"Target file: {snap.Config.ConfigFile}";
+            ConfigTargetFileText.Text = $"Configuration file: {snap.Config.ConfigFile}";
 
             RenderRunCommandsTable(draft);
             RenderAllowedAppsChips(draft);
         }
 
         SyncPrefsControls(force: false);
-        RenderServiceAndFirewallCard();
+        RenderServiceAndFirewallCard(advanced);
         RenderUpdaterCard(snap);
+
+        if (advanced)
+        {
+            RenderLogs();
+        }
     }
 
     private void RenderRunCommandsTable(ConfigDraft draft)
     {
-        // Rebuild rows only when structural row count or clean snapshot load changes,
-        // preserving keyboard focus during inline row edits.
-        string key = $"{draft.RunCommands.Count}#"
+        string key = $"c={_compactCmdRows}#{draft.RunCommands.Count}#"
             + (draft.Dirty ? "dirty" : string.Join("|", draft.RunCommands.Select(r => $"{r.Key}:{r.Name}:{r.Command}")));
 
         if (!_runCmdGate.TryAdvance(ActualTheme, key))
@@ -186,12 +300,6 @@ public sealed partial class SettingsPage : Page
             int rowIndex = i;
             EditableRunCommand entry = draft.RunCommands[i];
 
-            var rowGrid = new Grid { ColumnSpacing = 8 };
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
             var keyBox = new TextBox { Text = entry.Key, PlaceholderText = "key" };
             keyBox.TextChanged += (_, _) =>
             {
@@ -200,9 +308,8 @@ public sealed partial class SettingsPage : Page
                 UnsavedChangesPill.Visibility = Visibility.Visible;
                 RevertDraftButton.Visibility = Visibility.Visible;
             };
-            rowGrid.Children.Add(keyBox);
 
-            var nameBox = new TextBox { Text = entry.Name, PlaceholderText = "Display Name" };
+            var nameBox = new TextBox { Text = entry.Name, PlaceholderText = "Display name" };
             nameBox.TextChanged += (_, _) =>
             {
                 entry.Name = nameBox.Text ?? string.Empty;
@@ -210,8 +317,6 @@ public sealed partial class SettingsPage : Page
                 UnsavedChangesPill.Visibility = Visibility.Visible;
                 RevertDraftButton.Visibility = Visibility.Visible;
             };
-            Grid.SetColumn(nameBox, 1);
-            rowGrid.Children.Add(nameBox);
 
             var cmdBox = new TextBox { Text = entry.Command, PlaceholderText = "Executable & args" };
             cmdBox.TextChanged += (_, _) =>
@@ -221,8 +326,6 @@ public sealed partial class SettingsPage : Page
                 UnsavedChangesPill.Visibility = Visibility.Visible;
                 RevertDraftButton.Visibility = Visibility.Visible;
             };
-            Grid.SetColumn(cmdBox, 2);
-            rowGrid.Children.Add(cmdBox);
 
             var removeBtn = new Button { Content = "Remove" };
             removeBtn.Click += (_, _) =>
@@ -235,10 +338,40 @@ public sealed partial class SettingsPage : Page
                     Render();
                 }
             };
-            Grid.SetColumn(removeBtn, 3);
-            rowGrid.Children.Add(removeBtn);
 
-            RunCommandsRowsPanel.Children.Add(rowGrid);
+            if (_compactCmdRows)
+            {
+                var topPair = new Grid { ColumnSpacing = 8 };
+                topPair.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                topPair.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                topPair.Children.Add(keyBox);
+                Grid.SetColumn(nameBox, 1);
+                topPair.Children.Add(nameBox);
+
+                var bottomPair = FluentCardBuilder.HeaderRow(cmdBox, removeBtn, columnSpacing: 8);
+                var stack = new StackPanel { Spacing = 6 };
+                stack.Children.Add(topPair);
+                stack.Children.Add(bottomPair);
+                RunCommandsRowsPanel.Children.Add(FluentCardBuilder.SubtleCard(stack, new Thickness(10, 8, 10, 8)));
+            }
+            else
+            {
+                var rowGrid = new Grid { ColumnSpacing = 8 };
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                rowGrid.Children.Add(keyBox);
+                Grid.SetColumn(nameBox, 1);
+                rowGrid.Children.Add(nameBox);
+                Grid.SetColumn(cmdBox, 2);
+                rowGrid.Children.Add(cmdBox);
+                Grid.SetColumn(removeBtn, 3);
+                rowGrid.Children.Add(removeBtn);
+
+                RunCommandsRowsPanel.Children.Add(rowGrid);
+            }
         }
     }
 
@@ -258,6 +391,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var chips = new List<FrameworkElement>(draft.SendNotificationsApps.Count);
         for (int i = 0; i < draft.SendNotificationsApps.Count; i++)
         {
             int idx = i;
@@ -270,9 +404,9 @@ public sealed partial class SettingsPage : Page
 
             var delBtn = new Button
             {
-                Content = "×",
-                Padding = new Thickness(6, 0, 6, 1),
-                FontSize = 12,
+                Content = "Remove",
+                Padding = new Thickness(8, 2, 8, 2),
+                FontSize = 11,
             };
             delBtn.Click += (_, _) =>
             {
@@ -287,34 +421,44 @@ public sealed partial class SettingsPage : Page
             hStack.Children.Add(delBtn);
 
             Border chip = FluentCardBuilder.SubtleCard(hStack, new Thickness(10, 4, 6, 4));
-            chip.CornerRadius = new CornerRadius(14);
-            AllowedAppsChipsPanel.Children.Add(chip);
+            chips.Add(chip);
         }
+
+        AllowedAppsChipsPanel.Children.Add(FluentCardBuilder.BuildWrappedStrip(chips, itemsPerRow: 3, itemSpacing: 8));
     }
 
-    private void RenderServiceAndFirewallCard()
+    private void RenderServiceAndFirewallCard(bool advanced)
     {
         ServiceStatusInfo? info = _controller.ServiceInfo;
         if (info is null)
         {
-            AutostartInstalledPill.Text = "Querying Service...";
+            AutostartInstalledPill.Text = "Checking autostart status...";
             AutostartInstalledPill.Tone = StatusTone.Neutral;
             AutostartRunningPill.Visibility = Visibility.Collapsed;
             FirewallStatusPill.Visibility = Visibility.Collapsed;
+            CopyFirewallBtn.Visibility = Visibility.Collapsed;
+            FirewallCommandsBox.Visibility = Visibility.Collapsed;
         }
         else
         {
             AutostartRunningPill.Visibility = Visibility.Visible;
-            AutostartInstalledPill.Text = info.Installed ? "Autostart Installed" : "Autostart Not Installed";
+            AutostartInstalledPill.Text = info.Installed
+                ? "Logon autostart: Enabled"
+                : "Logon autostart: Not enabled";
             AutostartInstalledPill.Tone = info.Installed ? StatusTone.Success : StatusTone.Neutral;
 
-            AutostartRunningPill.Text = info.Running ? "Service Daemon Running" : "Service Daemon Stopped";
+            AutostartRunningPill.Text = info.Running
+                ? "Background service: Running"
+                : "Background service: Stopped";
             AutostartRunningPill.Tone = info.Running ? StatusTone.Success : StatusTone.Neutral;
 
+            bool firewallMissing = info.FirewallOk == false;
             if (info.FirewallOk is bool fwOk)
             {
                 FirewallStatusPill.Visibility = Visibility.Visible;
-                FirewallStatusPill.Text = fwOk ? "Firewall Rules Present" : "Firewall Rules Not Detected";
+                FirewallStatusPill.Text = fwOk
+                    ? "Windows Firewall: Local discovery & link ports allowed"
+                    : "Windows Firewall: Rules missing (UDP 1716, TCP 1716–1764)";
                 FirewallStatusPill.Tone = fwOk ? StatusTone.Success : StatusTone.Warning;
             }
             else
@@ -323,8 +467,9 @@ public sealed partial class SettingsPage : Page
             }
 
             bool hasFwCmds = !string.IsNullOrWhiteSpace(info.FirewallCommands);
-            CopyFirewallBtn.Visibility = hasFwCmds ? Visibility.Visible : Visibility.Collapsed;
-            FirewallCommandsBox.Visibility = hasFwCmds ? Visibility.Visible : Visibility.Collapsed;
+            bool showFwHelp = hasFwCmds && (firewallMissing || advanced);
+            CopyFirewallBtn.Visibility = showFwHelp ? Visibility.Visible : Visibility.Collapsed;
+            FirewallCommandsBox.Visibility = (hasFwCmds && advanced) ? Visibility.Visible : Visibility.Collapsed;
             FirewallCommandsText.Text = info.FirewallCommands;
         }
 
@@ -345,14 +490,14 @@ public sealed partial class SettingsPage : Page
         InstalledVersionPill.Text = $"Installed v{ver}";
 
         CheckUpdatesBtn.IsEnabled = !_controller.CheckingUpdates;
-        CheckUpdatesBtn.Content = _controller.CheckingUpdates ? "Checking GitHub Releases..." : "Check for Updates";
+        CheckUpdatesBtn.Content = _controller.CheckingUpdates ? "Checking..." : "Check for Updates";
 
         if (_controller.LastUpdateCheck is { } check)
         {
             UpdateCheckStatusPill.Visibility = Visibility.Visible;
             if (check.UpdateAvailable)
             {
-                UpdateCheckStatusPill.Text = $"Update Available: v{check.Latest} ({check.Asset})";
+                UpdateCheckStatusPill.Text = $"Update available: v{check.Latest}";
                 UpdateCheckStatusPill.Tone = StatusTone.Warning;
                 ApplyUpdateBtn.Visibility = Visibility.Visible;
                 ApplyUpdateBtn.IsEnabled = !_controller.ApplyingUpdate;
@@ -362,7 +507,7 @@ public sealed partial class SettingsPage : Page
             }
             else
             {
-                UpdateCheckStatusPill.Text = $"Up to Date (v{check.Current})";
+                UpdateCheckStatusPill.Text = $"Up to date (v{check.Current})";
                 UpdateCheckStatusPill.Tone = StatusTone.Success;
                 ApplyUpdateBtn.Visibility = Visibility.Collapsed;
             }
@@ -399,6 +544,11 @@ public sealed partial class SettingsPage : Page
 
     private void RenderLogs()
     {
+        if (!_controller.AdvancedMode)
+        {
+            return;
+        }
+
         LogLevelFilter lvl = _controller.ActiveLogLevel;
         LogLvlAllBtn.IsChecked = lvl == LogLevelFilter.All;
         LogLvlInfoBtn.IsChecked = lvl == LogLevelFilter.InfoPlus;
@@ -416,8 +566,8 @@ public sealed partial class SettingsPage : Page
                 || e.Target.Contains(needle, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        string truncTag = logSnap.Truncated ? "  •  tail truncated to latest 64 KiB / 400 lines" : string.Empty;
-        LogMetaSubtitle.Text = $"{filtered.Count} / {logSnap.Entries.Count} lines visible  •  {FormattingHelpers.FormatByteSize(logSnap.FileSize)}{truncTag}";
+        string truncTag = logSnap.Truncated ? " · tail truncated to latest 64 KiB / 400 lines" : string.Empty;
+        LogMetaSubtitle.Text = $"{filtered.Count} / {logSnap.Entries.Count} lines visible · {FormattingHelpers.FormatByteSize(logSnap.FileSize)}{truncTag}";
 
         string key = $"{lvl}#{needle}#{logSnap.FileSize}#{filtered.Count}#"
             + (filtered.Count > 0 ? filtered[^1].Raw : "<empty>");
@@ -694,6 +844,21 @@ public sealed partial class SettingsPage : Page
         _ = _controller.UpdatePrefsAsync(next);
     }
 
+    private void OnAdvancedModeSwitchToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncingControls)
+        {
+            return;
+        }
+        bool desired = PrefAdvancedModeSwitch.IsOn;
+        if (desired == _controller.AdvancedMode)
+        {
+            return;
+        }
+        _logsGate.Reset();
+        _ = _controller.SetAdvancedModeAsync(desired);
+    }
+
     private void OnPrefSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_syncingControls)
@@ -734,7 +899,7 @@ public sealed partial class SettingsPage : Page
         string? cmds = _controller.ServiceInfo?.FirewallCommands;
         if (!string.IsNullOrWhiteSpace(cmds))
         {
-            _controller.CopyToClipboard(cmds, "Copied elevated firewall setup commands to clipboard.");
+            _controller.CopyToClipboard(cmds, "Copied administrator firewall commands to clipboard.");
         }
     }
 

@@ -141,16 +141,14 @@ fn run(task: &Task) -> bool {
 }
 
 fn build_release() -> bool {
-    if !run_cargo(&Task::Build) {
-        return false;
-    }
     #[cfg(windows)]
     {
-        if !build_winui() {
-            return false;
-        }
+        run_cargo(&Task::Build) && build_winui()
     }
-    true
+    #[cfg(not(windows))]
+    {
+        run_cargo(&Task::Build)
+    }
 }
 
 fn default_winui_self_contained() -> bool {

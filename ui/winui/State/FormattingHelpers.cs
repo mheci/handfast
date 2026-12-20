@@ -117,21 +117,21 @@ public static class FormattingHelpers
         workspace switch
         {
             NavWorkspace.Overview =>
-                "Daemon health, TLS 1.3 identity, connected device telemetry, and host OS adapter readiness",
+                "Daemon status, connected devices, and quick actions",
             NavWorkspace.Devices =>
-                "Approve SAS pairing prompts, manage trusted certificate pins, and ping or ring peers",
+                "Pair nearby devices, verify pairing keys, and manage trusted connections",
             NavWorkspace.Share =>
-                "Drop files anywhere to stream, push clipboard text or URLs, and monitor payload transfers",
+                "Drop files anywhere to send, share clipboard text, or open links on your device",
             NavWorkspace.Messaging =>
-                "Reply to mirrored phone notifications and browse or compose SMS/MMS conversations",
+                "Reply to phone notifications and read or send SMS messages",
             NavWorkspace.Media =>
-                "Control remote MPRIS playback, audio sinks, remote commands, SFTP storage, and contacts",
+                "Control media playback, system volume, remote commands, SFTP files, and contacts",
             NavWorkspace.RemoteInput =>
-                "Drive remote cursor, scroll wheel, keyboard shortcuts, presentation laser, and screen lock",
+                "Use your desktop as a remote trackpad, keyboard, presentation clicker, or screen lock",
             NavWorkspace.Plugins =>
-                "Configure global defaults and live per-device inclusions across all 31 KDE Connect plugins",
+                "Choose which features are active globally or for a specific paired device",
             NavWorkspace.Settings =>
-                "Manage daemon configuration, tray lifecycle, logon autostart, firewall rules, updates, and logs",
+                "Configure device identity, tray behavior, logon autostart, firewall, and updates",
             _ => string.Empty,
         };
 
@@ -254,13 +254,114 @@ public static class FormattingHelpers
     public static string PluginCategoryLabel(PluginCategory category) =>
         category switch
         {
-            PluginCategory.All => "All (31)",
+            PluginCategory.All => "All Features",
             PluginCategory.SharingStorage => "Sharing & Storage",
             PluginCategory.MessagingContacts => "Messaging & Contacts",
             PluginCategory.MediaAudio => "Media & Audio",
             PluginCategory.InputPresentation => "Input & Slides",
-            PluginCategory.TelemetrySystem => "Telemetry & System",
+            PluginCategory.TelemetrySystem => "Device & System",
             _ => "All",
+        };
+
+    public static string FriendlyDeviceType(string? rawType) =>
+        (rawType ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "phone" or "smartphone" => "Phone",
+            "tablet" => "Tablet",
+            "desktop" => "Desktop",
+            "laptop" => "Laptop",
+            "tv" => "TV",
+            "" => "Device",
+            var other => char.ToUpperInvariant(other[0]) + other[1..],
+        };
+
+    public static string ResolvePeerDisplayName(
+        Interop.GuiSnapshot? snap,
+        string? deviceId,
+        bool includeRawId = false)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return "Unknown device";
+        }
+
+        string? friendly = snap?.Status.Paired
+            .FirstOrDefault(p => string.Equals(p.DeviceId, deviceId, StringComparison.Ordinal))
+            ?.DeviceName
+            ?? snap?.Status.Connected
+                .FirstOrDefault(c => string.Equals(c.DeviceId, deviceId, StringComparison.Ordinal))
+                ?.DeviceName;
+
+        if (!string.IsNullOrWhiteSpace(friendly))
+        {
+            return includeRawId ? $"{friendly} ({deviceId})" : friendly;
+        }
+
+        if (includeRawId || deviceId.Length <= 12)
+        {
+            return deviceId;
+        }
+        return $"{deviceId[..8]}…";
+    }
+
+    public static string FriendlyAdapterLabel(string? requirement) =>
+        (requirement ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "" or "none" or "protocol-core" => "Core KDE Connect protocol",
+            "files" or "filesystem" => "Filesystem & incoming transfers",
+            "clipboard" => "System clipboard sync",
+            "mpris" or "media" => "Media playback controls",
+            "volume" or "audio" => "System audio mixer",
+            "input" => "Mouse & keyboard injection",
+            "contacts" => "Local vCard contacts",
+            "notifications" => "Desktop notifications",
+            "sftp" => "SFTP storage browser",
+            "shell" => "Direct command execution",
+            "telephony" => "Modem telephony (Linux)",
+            "screensaver" or "inhibit" => "Sleep & screensaver inhibit",
+            "virtualmonitor" or "display" => "Virtual display stream",
+            "camera" or "photo" => "Camera photo capture",
+            "battery" => "Host battery reporting",
+            var other => char.ToUpperInvariant(other[0]) + other[1..].Replace('_', ' '),
+        };
+
+    public static string FriendlyPluginTitle(string? pluginName) =>
+        (pluginName ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "battery" => "Battery Status",
+            "bigscreen" => "TV & Bigscreen Remote",
+            "clipboard" => "Clipboard Sync",
+            "connectivity_report" => "Cellular Signal Report",
+            "contacts" => "Contacts Sync",
+            "findmyphone" => "Find My Phone",
+            "findthisdevice" => "Find This Computer",
+            "lockdevice" => "Remote Screen Lock",
+            "mmtelephony" => "ModemManager Telephony",
+            "mousepad" => "Receive Remote Input",
+            "mpriscontrol" => "Expose Local Media Playback",
+            "mprisremote" => "Control Phone Media",
+            "notifications" => "Mirror Phone Notifications",
+            "pausemusic" => "Pause Media During Calls",
+            "photo" => "Request Camera Photo",
+            "ping" => "Ping",
+            "presenter" => "Presentation Pointer",
+            "remotecontrol" => "Send Trackpad & Mouse Input",
+            "remotecommands" => "Trigger Phone Commands",
+            "remotekeyboard" => "Remote Keyboard Typing",
+            "remotesystemvolume" => "Control Remote Volume",
+            "runcommand" => "Expose Local Commands",
+            "screensaver_inhibit" => "Keep Screen Awake",
+            "sendnotifications" => "Forward Desktop Notifications",
+            "sftp" => "Browse Phone Files (SFTP)",
+            "share" => "File, Text & Link Sharing",
+            "shareinputdevices" => "Edge Mouse & Keyboard Share",
+            "shareinputdevicesremote" => "Receive Shared Edge Input",
+            "sms" => "SMS & MMS Messaging",
+            "systemvolume" => "Expose Local System Volume",
+            "telephony" => "Incoming Call Alerts",
+            "virtualmonitor" => "Virtual Second Monitor",
+            "" => "Plugin",
+            var other => char.ToUpperInvariant(other[0]) + other[1..].Replace('_', ' '),
         };
 
     public static string PluginStatusFilterLabel(PluginStatusFilter filter) =>

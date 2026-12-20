@@ -409,6 +409,7 @@ public sealed record GuiPrefs
     [JsonPropertyName("poll_ms_visible")] public ulong PollMsVisible { get; init; } = 1000;
     [JsonPropertyName("poll_ms_hidden")] public ulong PollMsHidden { get; init; } = 3000;
     [JsonPropertyName("touchpad_sensitivity")] public float TouchpadSensitivity { get; init; } = 1.5f;
+    [JsonPropertyName("advanced_mode")] public bool AdvancedMode { get; init; } = false;
 }
 
 public sealed record LogTailSnapshot

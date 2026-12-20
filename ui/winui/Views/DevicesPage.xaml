@@ -4,13 +4,19 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Handfast.WinUI.Controls">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
         <StackPanel Spacing="16">
             <controls:EmptyStateCard
                 x:Name="OfflineEmptyCard"
                 Glyph="&#xE8EA;"
                 Title="Daemon Not Running"
-                Description="Start the Handfast daemon to discover nearby KDE Connect peers and manage trusted pairings."
+                Description="Start the Handfast daemon to discover nearby KDE Connect devices and manage pairings."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"
                 ActionClicked="OnStartDaemonClicked" />
@@ -22,7 +28,7 @@
                 <!-- 2. Pending Inbound Pairing Requests -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -30,10 +36,10 @@
                             <StackPanel Spacing="2">
                                 <TextBlock Text="Pending Pairing Requests" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock
-                                    Text="Compare the 8-character SAS verification key on both screens before accepting"
+                                    Text="Confirm the 8-character security key matches on both screens before accepting"
                                     Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <controls:StatusPill x:Name="PendingCountPill" Grid.Column="1" Text="0 Pending" Tone="Neutral" />
+                            <controls:StatusPill x:Name="PendingCountPill" Grid.Column="1" Text="0 pending" Tone="Neutral" ShowDot="False" />
                         </Grid>
 
                         <TextBlock
@@ -45,14 +51,15 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 3. Search & Custom Ping Toolbar -->
+                <!-- 3. Responsive Search & Custom Ping Toolbar -->
                 <Border Style="{StaticResource FluentCardStyle}">
-                    <Grid ColumnSpacing="16">
+                    <Grid x:Name="FilterToolbarGrid" ColumnSpacing="16" RowSpacing="12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Spacing="6">
+
+                        <StackPanel x:Name="FilterSearchCell" Grid.Column="0" Spacing="6">
                             <TextBlock Text="Filter Devices" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
@@ -61,7 +68,7 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBox
                                     x:Name="SearchBox"
-                                    PlaceholderText="Filter devices by name, ID, or type..."
+                                    PlaceholderText="Filter by device name or type..."
                                     TextChanged="OnSearchTextChanged" />
                                 <Button
                                     x:Name="ClearSearchButton"
@@ -72,7 +79,7 @@
                             </Grid>
                         </StackPanel>
 
-                        <StackPanel Grid.Column="1" Spacing="6">
+                        <StackPanel x:Name="FilterPingCell" Grid.Column="1" Spacing="6">
                             <TextBlock Text="Custom Ping Message (Optional)" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
@@ -81,7 +88,7 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBox
                                     x:Name="CustomPingBox"
-                                    PlaceholderText="Optional text shown in peer Ping toast..."
+                                    PlaceholderText="Optional message sent when clicking Ping..."
                                     TextChanged="OnCustomPingTextChanged" />
                                 <Button
                                     x:Name="ClearPingButton"
@@ -97,7 +104,7 @@
                 <!-- 4. Paired Devices Directory -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -105,10 +112,10 @@
                             <StackPanel Spacing="2">
                                 <TextBlock Text="Paired Devices" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock
-                                    Text="Trusted TLS 1.3 certificate pins stored in state.db"
+                                    Text="Devices trusted to connect automatically on your local network"
                                     Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <controls:StatusPill x:Name="PairedCountPill" Grid.Column="1" Text="0 Paired" Tone="Accent" ShowDot="False" />
+                            <controls:StatusPill x:Name="PairedCountPill" Grid.Column="1" Text="0 paired" Tone="Neutral" ShowDot="False" />
                         </Grid>
 
                         <TextBlock
@@ -124,7 +131,7 @@
                 <!-- 5. Nearby Unpaired Peers on LAN -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
@@ -132,15 +139,15 @@
                             <StackPanel Spacing="2">
                                 <TextBlock Text="Nearby Unpaired Devices" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock
-                                    Text="Connected peers discovered on your local network via UDP 1716"
+                                    Text="Devices discovered on your local network ready to pair"
                                     Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <controls:StatusPill x:Name="NearbyCountPill" Grid.Column="1" Text="0 Nearby" Tone="Info" ShowDot="False" />
+                            <controls:StatusPill x:Name="NearbyCountPill" Grid.Column="1" Text="0 nearby" Tone="Neutral" ShowDot="False" />
                         </Grid>
 
                         <TextBlock
                             x:Name="NoNearbyText"
-                            Text="No unpaired peers currently open on the network."
+                            Text="No unpaired devices currently visible on the network."
                             Style="{StaticResource CaptionSecondaryTextStyle}"
                             Visibility="Collapsed" />
 

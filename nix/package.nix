@@ -3,6 +3,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
+  aws-lc,
   libGL,
   wayland,
   libxkbcommon,
@@ -57,7 +58,7 @@ rustPlatform.buildRustPackage {
     makeWrapper
   ];
 
-  buildInputs = runtimeLibs;
+  buildInputs = runtimeLibs ++ [ aws-lc ];
 
   postInstall = ''
     # Only distribute the `handfast` executable; drop internal cdylib artifacts on Linux.

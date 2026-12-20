@@ -12,6 +12,11 @@ public sealed partial class OverviewPage : Page
     private readonly AppController _controller = App.Controller;
     private readonly RevisionGate _peersGate = new();
     private readonly RevisionGate _adaptersGate = new();
+    private readonly List<FrameworkElement> _adapterCells = [];
+    private double _viewportWidth = 960;
+    private int _kpiCols = 4;
+    private int _adapterCols = 3;
+    private bool _compactCards;
 
     public OverviewPage()
     {
@@ -23,6 +28,7 @@ public sealed partial class OverviewPage : Page
     {
         base.OnNavigatedTo(e);
         _controller.StateChanged += Render;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : _viewportWidth);
         Render();
     }
 
@@ -30,6 +36,93 @@ public sealed partial class OverviewPage : Page
     {
         _controller.StateChanged -= Render;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        _viewportWidth = width;
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        int nextKpiCols = width >= 840 ? 4 : (width >= 440 ? 2 : 1);
+        if (nextKpiCols != _kpiCols || KpiGrid.RowDefinitions.Count == 0)
+        {
+            _kpiCols = nextKpiCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                KpiGrid,
+                [KpiCard0, KpiCard1, KpiCard2, KpiCard3],
+                _kpiCols,
+                columnSpacing: 12,
+                rowSpacing: 12);
+        }
+
+        bool stackCardHeaders = width < 560;
+        PositionHeaderPair(IdentityHeaderGrid, IdentityHeaderLeft, OpenIncomingButton, stackCardHeaders);
+        PositionHeaderPair(AdapterHeaderGrid, AdapterHeaderLeft, InspectPluginsButton, stackCardHeaders);
+
+        int nextAdapterCols = width >= 900 ? 3 : (width >= 560 ? 2 : 1);
+        if (nextAdapterCols != _adapterCols)
+        {
+            _adapterCols = nextAdapterCols;
+            if (_adapterCells.Count > 0)
+            {
+                FluentCardBuilder.ApplyResponsiveColumns(
+                    AdapterCoverageGrid,
+                    _adapterCells,
+                    _adapterCols,
+                    columnSpacing: 10,
+                    rowSpacing: 10);
+            }
+        }
+
+        bool nextCompact = width < 620;
+        if (nextCompact != _compactCards)
+        {
+            _compactCards = nextCompact;
+            _peersGate.Reset();
+            Render();
+        }
+    }
+
+    private static void PositionHeaderPair(
+        Grid grid,
+        FrameworkElement left,
+        FrameworkElement right,
+        bool stacked)
+    {
+        if (stacked)
+        {
+            Grid.SetRow(left, 0);
+            Grid.SetColumn(left, 0);
+            Grid.SetColumnSpan(left, 2);
+
+            Grid.SetRow(right, 1);
+            Grid.SetColumn(right, 0);
+            Grid.SetColumnSpan(right, 2);
+            right.HorizontalAlignment = HorizontalAlignment.Left;
+        }
+        else
+        {
+            Grid.SetRow(left, 0);
+            Grid.SetColumn(left, 0);
+            Grid.SetColumnSpan(left, 1);
+
+            Grid.SetRow(right, 0);
+            Grid.SetColumn(right, 1);
+            Grid.SetColumnSpan(right, 1);
+            right.HorizontalAlignment = HorizontalAlignment.Right;
+        }
     }
 
     private void Render()
@@ -44,13 +137,13 @@ public sealed partial class OverviewPage : Page
             {
                 DaemonConnectionKind.Connecting => (
                     "Connecting to Handfast Daemon",
-                    "Querying the local control channel for status and live telemetry..."),
+                    "Checking local background daemon status and device connections..."),
                 DaemonConnectionKind.Unreachable => (
-                    "Control Channel Unreachable",
-                    _controller.ConnectionError ?? "Local daemon named pipe did not respond."),
+                    "Background Daemon Unreachable",
+                    _controller.ConnectionError ?? "The local daemon control channel did not respond."),
                 _ => (
-                    "Handfast Daemon is Stopped",
-                    "Start the background daemon to advertise this desktop on your LAN, answer pairing prompts, and sync telemetry."),
+                    "Background Daemon Stopped",
+                    "Start the daemon to make this computer discoverable on your network and connect paired devices."),
             };
             OfflineEmptyCard.Title = title;
             OfflineEmptyCard.Description = desc;
@@ -60,33 +153,33 @@ public sealed partial class OverviewPage : Page
         OfflineEmptyCard.Visibility = Visibility.Collapsed;
         RunningContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
         DaemonStatus status = snap.Status;
         List<PairedDevice> connectedPaired = status.Paired.Where(d => d.Connected).ToList();
         int pendingCount = status.PendingPairings.Count;
         int transferCount = status.Transfers.Count + _controller.ActiveOutboundShares;
 
-        // 1. KPI Metric Cards
+        // 1. Summary Metric Cards (restrained, no green pills)
         KpiDaemonValue.Text = "Running";
-        KpiDaemonSub.Text = $"v{status.Version}  •  PID {status.Pid}  •  up {FormattingHelpers.FormatUptime(status.UptimeSecs)}";
+        KpiDaemonSub.Text = advanced
+            ? $"v{status.Version} · PID {status.Pid} · up {FormattingHelpers.FormatUptime(status.UptimeSecs)}"
+            : $"Version {status.Version} · Up {FormattingHelpers.FormatUptime(status.UptimeSecs)}";
 
         KpiPeersValue.Text = $"{connectedPaired.Count} / {status.Paired.Count}";
-        KpiPeersPill.Text = connectedPaired.Count > 0 ? "Active" : "Standby";
-        KpiPeersPill.Tone = connectedPaired.Count > 0 ? StatusTone.Success : StatusTone.Neutral;
+        KpiPeersSub.Text = connectedPaired.Count > 0
+            ? "Connected on local network"
+            : (status.Paired.Count > 0 ? "Paired devices offline" : "No paired devices yet");
 
         KpiPendingValue.Text = pendingCount.ToString();
-        KpiPendingPill.Text = pendingCount > 0 ? "Action Needed" : "Clear";
-        KpiPendingPill.Tone = pendingCount > 0 ? StatusTone.Warning : StatusTone.Neutral;
-        KpiPendingSub.Text = pendingCount > 0 ? "Verify SAS key in Devices" : "No open SAS prompts";
+        KpiPendingPill.Visibility = pendingCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        KpiPendingSub.Text = pendingCount > 0 ? "Awaiting verification" : "No pending requests";
 
         KpiTransfersValue.Text = transferCount.ToString();
-        KpiTransfersPill.Text = transferCount > 0 ? "Streaming" : "Idle";
-        KpiTransfersPill.Tone = transferCount > 0 ? StatusTone.Info : StatusTone.Neutral;
-        KpiTransfersSub.Text = transferCount > 0 ? "Streaming encrypted TLS payload" : "Idle payload channel";
+        KpiTransfersSub.Text = transferCount > 0 ? "Streaming files now" : "Idle";
 
-        // Pending Pairing Callout
         if (pendingCount > 0)
         {
-            PendingPairingBanner.Message = $"{pendingCount} device(s) waiting for SAS pairing verification.";
+            PendingPairingBanner.Message = $"{pendingCount} nearby device(s) waiting for 8-character pairing key verification.";
             PendingPairingBanner.IsOpen = true;
             PendingPairingBanner.Visibility = Visibility.Visible;
         }
@@ -96,15 +189,7 @@ public sealed partial class OverviewPage : Page
             PendingPairingBanner.Visibility = Visibility.Collapsed;
         }
 
-        // 2. Identity Card
-        IdentityNameText.Text = status.Identity.DeviceName;
-        IdentityTypePill.Text = status.Identity.DeviceType;
-        IdentityIdText.Text = status.Identity.DeviceId;
-        IdentityFingerprintText.Text = status.Identity.Fingerprint;
-        IdentityPortText.Text = $"{status.Identity.TcpPort} (UDP 1716 + TCP 1716..1764)";
-        IdentityIncomingDirText.Text = status.IncomingDir;
-
-        // 3. Connected Paired Devices
+        // 2. Connected Paired Devices
         if (connectedPaired.Count == 0)
         {
             NoPeersEmptyCard.Visibility = Visibility.Visible;
@@ -115,14 +200,39 @@ public sealed partial class OverviewPage : Page
         {
             NoPeersEmptyCard.Visibility = Visibility.Collapsed;
             ConnectedDevicesPanel.Visibility = Visibility.Visible;
-            RenderConnectedDevices(snap, connectedPaired);
+            RenderConnectedDevices(snap, connectedPaired, advanced);
         }
 
-        // 4. Host Platform Adapter Coverage
-        RenderAdapterCoverage(snap.RosterPlugins);
+        // 3. This Computer Identity Card
+        string devType = FormattingHelpers.FriendlyDeviceType(status.Identity.DeviceType);
+        IdentityNameText.Text = $"{status.Identity.DeviceName} ({devType})";
+        IdentityIncomingDirText.Text = status.IncomingDir;
+
+        AdvancedIdentityPanel.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
+        if (advanced)
+        {
+            IdentityIdText.Text = status.Identity.DeviceId;
+            IdentityFingerprintText.Text = status.Identity.Fingerprint;
+            IdentityPortText.Text = $"TCP {status.Identity.TcpPort} (UDP 1716 discovery · TCP 1716–1764 dynamic listener)";
+        }
+
+        // 4. Host Platform Adapter Coverage (Hidden unless AdvancedMode is enabled)
+        if (!advanced || snap.RosterPlugins.Count == 0)
+        {
+            AdapterCoverageCard.Visibility = Visibility.Collapsed;
+            _adaptersGate.Reset();
+        }
+        else
+        {
+            AdapterCoverageCard.Visibility = Visibility.Visible;
+            RenderAdapterCoverage(snap.RosterPlugins);
+        }
     }
 
-    private void RenderConnectedDevices(GuiSnapshot snap, List<PairedDevice> connectedPaired)
+    private void RenderConnectedDevices(
+        GuiSnapshot snap,
+        List<PairedDevice> connectedPaired,
+        bool advanced)
     {
         var sigParts = new List<string>(connectedPaired.Count);
         foreach (PairedDevice dev in connectedPaired)
@@ -140,7 +250,8 @@ public sealed partial class OverviewPage : Page
             sigParts.Add($"{dev.DeviceId}|{dev.DeviceName}|{dev.DeviceType}|{bat}|{chg}|{sims}|{enabledCount}|{notifs}|{lockStr}|{track}");
         }
 
-        if (!_peersGate.TryAdvance(ActualTheme, string.Join("||", sigParts)))
+        string sig = $"adv={advanced}#compact={_compactCards}||" + string.Join("||", sigParts);
+        if (!_peersGate.TryAdvance(ActualTheme, sig))
         {
             return;
         }
@@ -153,33 +264,42 @@ public sealed partial class OverviewPage : Page
 
             var stack = new StackPanel { Spacing = 12 };
 
-            var badgesRow = new StackPanel
+            var statusIndicators = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 8,
+                Spacing = 10,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            badgesRow.Children.Add(new StatusPill { Text = "Connected", Tone = StatusTone.Success });
-            if (tel?.PeerLocked is bool locked)
+            statusIndicators.Children.Add(new StatusPill
             {
-                badgesRow.Children.Add(new StatusPill
+                Text = "Connected",
+                Tone = StatusTone.Success,
+            });
+            if (tel?.PeerLocked == true)
+            {
+                statusIndicators.Children.Add(new StatusPill
                 {
-                    Text = locked ? "Peer Locked" : "Unlocked",
-                    Tone = locked ? StatusTone.Warning : StatusTone.Neutral,
+                    Text = "Screen Locked",
+                    Tone = StatusTone.Warning,
                 });
             }
 
-            stack.Children.Add(FluentCardBuilder.HeaderRow(
-                FluentCardBuilder.TitleBlock(device.DeviceName, $"{device.DeviceType}  •  {deviceId}"),
-                badgesRow));
+            string typeLabel = FormattingHelpers.FriendlyDeviceType(device.DeviceType);
+            string subtitle = advanced ? $"{typeLabel} · {deviceId}" : typeLabel;
 
-            var telRow = new StackPanel
+            stack.Children.Add(FluentCardBuilder.ResponsiveHeaderRow(
+                FluentCardBuilder.TitleBlock(device.DeviceName, subtitle),
+                statusIndicators,
+                stacked: _compactCards));
+
+            // Telemetry line: battery + signal + plain secondary summary (no pill clutter)
+            var metersRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 16,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            telRow.Children.Add(new BatteryGauge
+            metersRow.Children.Add(new BatteryGauge
             {
                 Charge = tel?.Battery?.Charge ?? -1,
                 IsCharging = tel?.Battery?.Charging ?? false,
@@ -192,95 +312,87 @@ public sealed partial class OverviewPage : Page
                     string label = conn.Subscriptions.Count > 1
                         ? $"SIM {sub.SlotId}: {sub.NetworkType}"
                         : sub.NetworkType;
-                    telRow.Children.Add(new SignalBarsControl
+                    metersRow.Children.Add(new SignalBarsControl
                     {
                         Bars = sub.SignalStrength,
                         NetworkLabel = label,
                     });
                 }
             }
+            stack.Children.Add(metersRow);
 
             if (tel is not null)
             {
+                var summaryNotes = new List<string>();
                 int enabledPlugins = tel.Plugins.Count(p => p.Enabled);
-                int totalPlugins = tel.Plugins.Count > 0 ? tel.Plugins.Count : snap.RosterPlugins.Count;
-                telRow.Children.Add(new StatusPill
+                if (enabledPlugins > 0)
                 {
-                    Text = $"{enabledPlugins}/{totalPlugins} Plugins",
-                    Tone = StatusTone.Accent,
-                    ShowDot = false,
-                });
-
+                    summaryNotes.Add($"{enabledPlugins} features active");
+                }
                 if (tel.Notifications.Count > 0)
                 {
-                    telRow.Children.Add(new StatusPill
-                    {
-                        Text = $"{tel.Notifications.Count} Notifications",
-                        Tone = StatusTone.Info,
-                    });
+                    summaryNotes.Add(tel.Notifications.Count == 1
+                        ? "1 active notification"
+                        : $"{tel.Notifications.Count} active notifications");
                 }
-
-                RemotePlayerTelemetry? activeTrack = tel.Players.FirstOrDefault(p => p.IsPlaying && !string.IsNullOrWhiteSpace(p.Title));
+                RemotePlayerTelemetry? activeTrack = tel.Players.FirstOrDefault(
+                    p => p.IsPlaying && !string.IsNullOrWhiteSpace(p.Title));
                 if (activeTrack is not null)
                 {
-                    telRow.Children.Add(new StatusPill
-                    {
-                        Text = $"Playing: {activeTrack.Title}",
-                        Tone = StatusTone.Success,
-                    });
+                    summaryNotes.Add($"Playing: {activeTrack.Title}");
+                }
+
+                if (summaryNotes.Count > 0)
+                {
+                    stack.Children.Add(FluentCardBuilder.CaptionText(string.Join("  ·  ", summaryNotes)));
                 }
             }
-            stack.Children.Add(telRow);
 
-            var actionsRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 8,
-            };
+            // Responsive wrapped action buttons
+            var buttons = new List<FrameworkElement>();
+
+            Button shareBtn = FluentCardBuilder.AccentButton(
+                "Send Files...",
+                (_, _) => _controller.JumpToShareFiles(deviceId));
+            buttons.Add(shareBtn);
 
             var pingBtn = new Button { Content = "Ping" };
             pingBtn.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                 deviceId,
                 PluginActions.Ping(),
                 $"Sent Ping to {device.DeviceName}.");
-            actionsRow.Children.Add(pingBtn);
+            buttons.Add(pingBtn);
 
-            var ringBtn = new Button { Content = "Ring Phone" };
+            var ringBtn = new Button { Content = "Ring Device" };
             ringBtn.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                 deviceId,
                 PluginActions.FindMyPhone(),
                 $"Ringing {device.DeviceName}...");
-            actionsRow.Children.Add(ringBtn);
+            buttons.Add(ringBtn);
 
-            actionsRow.Children.Add(FluentCardBuilder.AccentButton(
-                "Share File...",
-                (_, _) => _controller.JumpToShareFiles(deviceId)));
-
-            var pluginsBtn = new Button { Content = "31-Plugin Inclusions" };
+            var pluginsBtn = new Button { Content = "Configure Features" };
             pluginsBtn.Click += (_, _) => _controller.JumpToPluginsForDevice(deviceId);
-            actionsRow.Children.Add(pluginsBtn);
+            buttons.Add(pluginsBtn);
 
-            stack.Children.Add(actionsRow);
+            stack.Children.Add(FluentCardBuilder.BuildWrappedStrip(
+                buttons,
+                itemsPerRow: _compactCards ? 2 : 4));
+
             ConnectedDevicesPanel.Children.Add(FluentCardBuilder.Card(stack));
         }
     }
 
     private void RenderAdapterCoverage(List<PluginSlotStatus> roster)
     {
-        if (roster.Count == 0)
-        {
-            AdapterCoverageCard.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        AdapterCoverageCard.Visibility = Visibility.Visible;
         int supported = roster.Count(p => p.DesktopSupported);
-        AdapterSubtitleText.Text = $"{supported} of {roster.Count} KDE Connect plugins supported natively on this Windows host";
+        AdapterSubtitleText.Text = $"{supported} of {roster.Count} KDE Connect plugins supported natively on this host";
 
         var byReq = new SortedDictionary<string, (int Ok, int Total)>(StringComparer.Ordinal);
         foreach (PluginSlotStatus slot in roster)
         {
-            string key = slot.Requirement == "none" ? "protocol-core" : slot.Requirement;
+            string key = string.IsNullOrWhiteSpace(slot.Requirement) || slot.Requirement == "none"
+                ? "protocol-core"
+                : slot.Requirement;
             byReq.TryGetValue(key, out (int Ok, int Total) counts);
             counts.Total++;
             if (slot.DesktopSupported)
@@ -290,24 +402,50 @@ public sealed partial class OverviewPage : Page
             byReq[key] = counts;
         }
 
-        string sig = string.Join("|", byReq.Select(kv => $"{kv.Key}:{kv.Value.Ok}/{kv.Value.Total}"));
+        string sig = $"cols={_adapterCols}|" + string.Join("|", byReq.Select(kv => $"{kv.Key}:{kv.Value.Ok}/{kv.Value.Total}"));
         if (!_adaptersGate.TryAdvance(ActualTheme, sig))
         {
             return;
         }
 
-        AdapterPillsPanel.Children.Clear();
-        foreach ((string reqTitle, (int okCount, int totalCount)) in byReq)
+        _adapterCells.Clear();
+        AdapterCoverageGrid.Children.Clear();
+
+        foreach ((string reqSlug, (int okCount, int totalCount)) in byReq)
         {
-            StatusTone tone = okCount == totalCount
-                ? StatusTone.Success
-                : (okCount > 0 ? StatusTone.Warning : StatusTone.Neutral);
-            AdapterPillsPanel.Children.Add(new StatusPill
+            bool allSupported = okCount == totalCount;
+            bool noneSupported = okCount == 0;
+
+            var left = new StackPanel { Spacing = 2 };
+            TextBlock friendlyTitle = FluentCardBuilder.BodyStrongText(
+                FormattingHelpers.FriendlyAdapterLabel(reqSlug));
+            friendlyTitle.TextWrapping = TextWrapping.Wrap;
+            left.Children.Add(friendlyTitle);
+            left.Children.Add(FluentCardBuilder.MonoText($"[{reqSlug}]", wrap: true, fontSize: 11));
+
+            var status = new StatusPill
             {
-                Text = $"{reqTitle}: {okCount}/{totalCount}",
-                Tone = tone,
-            });
+                Text = noneSupported
+                    ? $"0/{totalCount} on this OS"
+                    : $"{okCount}/{totalCount} ready",
+                Tone = noneSupported
+                    ? StatusTone.Neutral
+                    : (allSupported ? StatusTone.Success : StatusTone.Warning),
+                ShowDot = true,
+            };
+
+            Border tile = FluentCardBuilder.SubtleCard(
+                FluentCardBuilder.HeaderRow(left, status, columnSpacing: 10),
+                new Thickness(12, 10, 12, 10));
+            _adapterCells.Add(tile);
         }
+
+        FluentCardBuilder.ApplyResponsiveColumns(
+            AdapterCoverageGrid,
+            _adapterCells,
+            _adapterCols,
+            columnSpacing: 10,
+            rowSpacing: 10);
     }
 
     private void OnStartDaemonClicked(object sender, RoutedEventArgs e) =>

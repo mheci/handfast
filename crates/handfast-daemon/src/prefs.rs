@@ -125,6 +125,9 @@ pub struct GuiPrefs {
     pub poll_ms_hidden: u64,
     /// Pointer movement multiplier for the Remote Input virtual touchpad.
     pub touchpad_sensitivity: f32,
+    /// Show verbose diagnostics, adapter coverage, raw IDs/fingerprints, wire packets, and logs.
+    #[serde(default)]
+    pub advanced_mode: bool,
 }
 
 impl Default for GuiPrefs {
@@ -138,6 +141,7 @@ impl Default for GuiPrefs {
             poll_ms_visible: DEFAULT_POLL_MS_VISIBLE,
             poll_ms_hidden: DEFAULT_POLL_MS_HIDDEN,
             touchpad_sensitivity: DEFAULT_TOUCHPAD_SENSITIVITY,
+            advanced_mode: false,
         }
     }
 }
@@ -268,7 +272,8 @@ impl GuiPrefs {
              desktop_alerts = {}\n\
              poll_ms_visible = {}\n\
              poll_ms_hidden = {}\n\
-             touchpad_sensitivity = {:.2}\n",
+             touchpad_sensitivity = {:.2}\n\
+             advanced_mode = {}\n",
             clean.theme.as_str(),
             clean.close_to_tray,
             clean.start_minimized,
@@ -277,6 +282,7 @@ impl GuiPrefs {
             clean.poll_ms_visible,
             clean.poll_ms_hidden,
             clean.touchpad_sensitivity,
+            clean.advanced_mode,
         )
     }
 
@@ -368,6 +374,9 @@ impl GuiPrefs {
                 }
                 "touchpad_sensitivity" => {
                     prefs.touchpad_sensitivity = parse_f32(val_token, line_no)?;
+                }
+                "advanced_mode" => {
+                    prefs.advanced_mode = parse_bool(val_token, line_no)?;
                 }
                 unknown => {
                     validate_any_scalar(val_token, line_no).map_err(|err| {
@@ -495,6 +504,7 @@ mod tests {
         assert_eq!(prefs.poll_ms_visible, 1000);
         assert_eq!(prefs.poll_ms_hidden, 3000);
         assert!((prefs.touchpad_sensitivity - 1.5).abs() < f32::EPSILON);
+        assert!(!prefs.advanced_mode);
     }
 
     #[test]
@@ -508,6 +518,7 @@ mod tests {
             poll_ms_visible: 750,
             poll_ms_hidden: 5000,
             touchpad_sensitivity: 2.25,
+            advanced_mode: true,
         };
         let toml = custom.to_toml();
         let parsed = GuiPrefs::parse(&toml).expect("serialized gui.toml parses cleanly");
@@ -515,8 +526,14 @@ mod tests {
 
         let json = serde_json::to_string(&custom).expect("json serialize");
         assert!(json.contains("\"theme\":\"system\""));
+        assert!(json.contains("\"advanced_mode\":true"));
         let from_json: GuiPrefs = serde_json::from_str(&json).expect("json deserialize");
         assert_eq!(from_json, custom);
+
+        // Legacy JSON without advanced_mode defaults to false via #[serde(default)].
+        let legacy_json = r#"{"theme":"dark","close_to_tray":true,"start_minimized":false,"auto_start_daemon":false,"desktop_alerts":true,"poll_ms_visible":1000,"poll_ms_hidden":3000,"touchpad_sensitivity":1.5}"#;
+        let legacy: GuiPrefs = serde_json::from_str(legacy_json).expect("legacy json deserialize");
+        assert!(!legacy.advanced_mode);
     }
 
     #[test]

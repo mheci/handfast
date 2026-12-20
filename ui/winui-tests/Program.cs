@@ -20,6 +20,7 @@ public static class Program
             Run("IsAllowedShareUrl and TryParseSmsCompose domain validation", TestUrlAndSmsValidation);
             Run("RevisionGate theme invalidation and TouchpadAccumulator sub-pixel math", TestRevisionGateAndTouchpadMath);
             await RunAsync("Tray event dispatch, poll cadence switching, and idempotent shutdown", TestTrayLifecycleAndShutdownAsync);
+            await RunAsync("AdvancedMode default false, toggle persistence, and badge restraint", TestAdvancedModeAndVisualRestraintAsync);
 
             Console.WriteLine($"PASS: {_passed} WinUI 3 headless interface test suites succeeded.");
             return 0;
@@ -426,6 +427,57 @@ public static class Program
         ctrl.ShutdownOnWindowClosed();
         ctrl.ShutdownOnWindowClosed();
         AssertEqual(1, backend.TrayShutdownCount, "TrayShutdown must execute at most once");
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. AdvancedMode Default=False, Persistence & Visual Restraint Rules
+    // -----------------------------------------------------------------------
+    private static async Task TestAdvancedModeAndVisualRestraintAsync()
+    {
+        var defaultPrefs = new GuiPrefs();
+        Assert(!defaultPrefs.AdvancedMode, "GuiPrefs.AdvancedMode must default to false");
+
+        var backend = new InMemoryDaemonBackend();
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+
+        backend.SnapshotResult = RunningSnapshotWithPeers(("86d68225cbf34d16aab465bfddaff47a", "Redmi Note 12", true, false));
+        await ctrl.InitializeAsync(cliMinimized: false);
+        Assert(!ctrl.AdvancedMode, "AppController.AdvancedMode must start false by default");
+
+        int stateChangeNotifications = 0;
+        ctrl.StateChanged += () => stateChangeNotifications++;
+
+        await ctrl.ToggleAdvancedModeAsync();
+        Assert(ctrl.AdvancedMode, "ToggleAdvancedModeAsync enables AdvancedMode");
+        Assert(backend.StoredPrefs.AdvancedMode, "AdvancedMode=true persisted via SaveGuiPrefsAsync");
+        Assert(stateChangeNotifications > 0, "Toggling AdvancedMode notifies active views");
+
+        string serialized = System.Text.Json.JsonSerializer.Serialize(backend.StoredPrefs, BridgeJson.Options);
+        Assert(serialized.Contains("\"advanced_mode\":true", StringComparison.Ordinal), "JSON wire key is advanced_mode");
+
+        await ctrl.SetAdvancedModeAsync(false);
+        Assert(!ctrl.AdvancedMode && !backend.StoredPrefs.AdvancedMode, "SetAdvancedModeAsync(false) persists clean default");
+
+        // Badge restraint: healthy/normal tones must NOT draw colored pill boxes; only Warning & Danger do.
+        Assert(!SemanticPalette.ShouldRenderBadgeBox(StatusTone.Success), "Success must not draw green pill box");
+        Assert(!SemanticPalette.ShouldRenderBadgeBox(StatusTone.Neutral), "Neutral must not draw pill box");
+        Assert(!SemanticPalette.ShouldRenderBadgeBox(StatusTone.Info), "Info must not draw pill box");
+        Assert(!SemanticPalette.ShouldRenderBadgeBox(StatusTone.Accent), "Accent must not draw pill box");
+        Assert(SemanticPalette.ShouldRenderBadgeBox(StatusTone.Warning), "Warning draws actionable badge box");
+        Assert(SemanticPalette.ShouldRenderBadgeBox(StatusTone.Danger), "Danger draws actionable badge box");
+
+        // Clean vs Advanced peer label & human plugin/adapter titles
+        AssertEqual(
+            "Redmi Note 12",
+            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "86d68225cbf34d16aab465bfddaff47a", includeRawId: false),
+            "Default mode hides raw 32-hex DeviceId");
+        Assert(
+            FormattingHelpers.ResolvePeerDisplayName(ctrl.Snapshot, "86d68225cbf34d16aab465bfddaff47a", includeRawId: true)
+                .Contains("86d68225cbf34d16aab465bfddaff47a", StringComparison.Ordinal),
+            "Advanced mode includes raw DeviceId");
+        AssertEqual("File, Text & Link Sharing", FormattingHelpers.FriendlyPluginTitle("share"), "Friendly plugin title");
+        AssertEqual("Core KDE Connect protocol", FormattingHelpers.FriendlyAdapterLabel("none"), "Friendly adapter label");
     }
 
     // -----------------------------------------------------------------------

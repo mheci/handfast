@@ -118,10 +118,116 @@ public static class FluentCardBuilder
         return grid;
     }
 
+    /// <summary>
+    /// Responsive header/action split: side-by-side <c>(*, Auto)</c> when <paramref name="stacked"/>
+    /// is <c>false</c>, and cleanly stacked vertically across two rows when <c>true</c>.
+    /// </summary>
+    public static Grid ResponsiveHeaderRow(
+        FrameworkElement left,
+        FrameworkElement? right,
+        bool stacked,
+        double spacing = 12)
+    {
+        if (!stacked || right is null)
+        {
+            return HeaderRow(left, right, spacing);
+        }
+
+        var grid = new Grid { RowSpacing = Math.Max(8, spacing - 2) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        Grid.SetRow(left, 0);
+        grid.Children.Add(left);
+        Grid.SetRow(right, 1);
+        grid.Children.Add(right);
+        return grid;
+    }
+
+    /// <summary>
+    /// Reflows <paramref name="cells"/> inside <paramref name="grid"/> into <paramref name="columns"/>
+    /// equal star columns and the required number of <c>Auto</c> rows without recreating child controls.
+    /// </summary>
+    public static void ApplyResponsiveColumns(
+        Grid grid,
+        IReadOnlyList<FrameworkElement> cells,
+        int columns,
+        double columnSpacing = 12,
+        double rowSpacing = 12)
+    {
+        int colCount = Math.Max(1, columns);
+        int rowCount = cells.Count == 0 ? 1 : (cells.Count + colCount - 1) / colCount;
+
+        grid.ColumnSpacing = colCount > 1 ? columnSpacing : 0;
+        grid.RowSpacing = rowCount > 1 ? rowSpacing : 0;
+
+        if (grid.ColumnDefinitions.Count != colCount)
+        {
+            grid.ColumnDefinitions.Clear();
+            for (int c = 0; c < colCount; c++)
+            {
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = new GridLength(1, GridUnitType.Star),
+                });
+            }
+        }
+
+        if (grid.RowDefinitions.Count != rowCount)
+        {
+            grid.RowDefinitions.Clear();
+            for (int r = 0; r < rowCount; r++)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            }
+        }
+
+        for (int i = 0; i < cells.Count; i++)
+        {
+            FrameworkElement cell = cells[i];
+            Grid.SetRow(cell, i / colCount);
+            Grid.SetColumn(cell, i % colCount);
+            Grid.SetColumnSpan(cell, 1);
+            if (!grid.Children.Contains(cell))
+            {
+                grid.Children.Add(cell);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Groups horizontal controls into multi-row wrapped horizontal strips so action toolbars
+    /// and keyboard/filter strips never overflow or clip at narrow window widths.
+    /// </summary>
+    public static StackPanel BuildWrappedStrip(
+        IReadOnlyList<FrameworkElement> items,
+        int itemsPerRow,
+        double itemSpacing = 8,
+        double rowSpacing = 6)
+    {
+        int perRow = Math.Max(1, itemsPerRow);
+        var outer = new StackPanel { Spacing = rowSpacing };
+        for (int idx = 0; idx < items.Count; idx += perRow)
+        {
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = itemSpacing,
+            };
+            int end = Math.Min(items.Count, idx + perRow);
+            for (int j = idx; j < end; j++)
+            {
+                row.Children.Add(items[j]);
+            }
+            outer.Children.Add(row);
+        }
+        return outer;
+    }
+
     public static StackPanel TitleBlock(string title, string? subtitle = null)
     {
         var stack = new StackPanel { Spacing = 2 };
-        stack.Children.Add(TitleText(title));
+        stack.Children.Add(TitleText(title, wrap: true));
         if (!string.IsNullOrWhiteSpace(subtitle))
         {
             stack.Children.Add(CaptionText(subtitle));

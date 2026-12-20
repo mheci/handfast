@@ -16,6 +16,8 @@ public sealed partial class DevicesPage : Page
     private readonly RevisionGate _pairedGate = new();
     private readonly RevisionGate _nearbyGate = new();
     private bool _syncingInputs;
+    private int _toolbarCols = 2;
+    private bool _compactRows;
 
     public DevicesPage()
     {
@@ -32,6 +34,7 @@ public sealed partial class DevicesPage : Page
         _syncingInputs = false;
 
         _controller.StateChanged += Render;
+        ApplyResponsiveLayout(PageScroller.ActualWidth > 0 ? PageScroller.ActualWidth : 900);
         Render();
     }
 
@@ -39,6 +42,44 @@ public sealed partial class DevicesPage : Page
     {
         _controller.StateChanged -= Render;
         base.OnNavigatedFrom(e);
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyResponsiveLayout(e.NewSize.Width);
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        if (width <= 0)
+        {
+            return;
+        }
+
+        PageScroller.Padding = width < 680
+            ? new Thickness(16, 14, 16, 24)
+            : new Thickness(24, 18, 24, 28);
+
+        int nextCols = width >= 660 ? 2 : 1;
+        if (nextCols != _toolbarCols || FilterToolbarGrid.RowDefinitions.Count == 0)
+        {
+            _toolbarCols = nextCols;
+            FluentCardBuilder.ApplyResponsiveColumns(
+                FilterToolbarGrid,
+                [FilterSearchCell, FilterPingCell],
+                _toolbarCols,
+                columnSpacing: 16,
+                rowSpacing: 12);
+        }
+
+        bool nextCompact = width < 720;
+        if (nextCompact != _compactRows)
+        {
+            _compactRows = nextCompact;
+            _outboundGate.Reset();
+            _pendingGate.Reset();
+            _pairedGate.Reset();
+            _nearbyGate.Reset();
+            Render();
+        }
     }
 
     private void Render()
@@ -61,16 +102,17 @@ public sealed partial class DevicesPage : Page
         OfflineEmptyCard.Visibility = Visibility.Collapsed;
         RunningContainer.Visibility = Visibility.Visible;
 
+        bool advanced = _controller.AdvancedMode;
         DaemonStatus status = snap.Status;
         string needle = _controller.DevicesSearch.Trim().ToLowerInvariant();
 
-        RenderOutboundSasBanners();
-        RenderPendingPairings(status.PendingPairings);
-        RenderPairedDevices(snap, status.Paired, needle);
-        RenderNearbyUnpaired(status, needle);
+        RenderOutboundSasBanners(snap, advanced);
+        RenderPendingPairings(status.PendingPairings, advanced);
+        RenderPairedDevices(snap, status.Paired, needle, advanced);
+        RenderNearbyUnpaired(status, needle, advanced);
     }
 
-    private void RenderOutboundSasBanners()
+    private void RenderOutboundSasBanners(GuiSnapshot snap, bool advanced)
     {
         if (_controller.OutboundSasKeys.Count == 0)
         {
@@ -81,7 +123,8 @@ public sealed partial class DevicesPage : Page
         }
 
         OutboundSasPanel.Visibility = Visibility.Visible;
-        string key = string.Join("|", _controller.OutboundSasKeys.Select(kv => $"{kv.Key}:{kv.Value}"));
+        string key = $"adv={advanced}#c={_compactRows}|"
+            + string.Join("|", _controller.OutboundSasKeys.Select(kv => $"{kv.Key}:{kv.Value}"));
         if (!_outboundGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -92,19 +135,11 @@ public sealed partial class DevicesPage : Page
 
         foreach ((string devId, string sasKey) in _controller.OutboundSasKeys.ToList())
         {
-            var left = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 10,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            left.Children.Add(new StatusPill { Text = "Outbound Pairing Sent", Tone = StatusTone.Info });
-            left.Children.Add(new TextBlock
-            {
-                Text = $"Confirm this SAS verification key on peer {devId}:",
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
+            string peerLabel = FormattingHelpers.ResolvePeerDisplayName(snap, devId, includeRawId: advanced);
+
+            var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            left.Children.Add(FluentCardBuilder.BodyStrongText($"Outbound pairing request sent to {peerLabel}"));
+            left.Children.Add(FluentCardBuilder.CaptionText("Confirm this 8-character security key matches on the other device:"));
 
             var right = new StackPanel
             {
@@ -116,7 +151,7 @@ public sealed partial class DevicesPage : Page
             {
                 Text = sasKey,
                 FontFamily = FluentCardBuilder.MonoFontFamily(),
-                FontSize = 22,
+                FontSize = 20,
                 FontWeight = Microsoft.UI.Text.FontWeights.Bold,
                 Foreground = new SolidColorBrush(infoColors.Foreground),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -133,14 +168,15 @@ public sealed partial class DevicesPage : Page
             OutboundSasPanel.Children.Add(FluentCardBuilder.TintedCard(
                 StatusTone.Info,
                 ActualTheme,
-                FluentCardBuilder.HeaderRow(left, right, 14)));
+                FluentCardBuilder.ResponsiveHeaderRow(left, right, stacked: _compactRows, spacing: 14)));
         }
     }
 
-    private void RenderPendingPairings(List<PairingSummary> pending)
+    private void RenderPendingPairings(List<PairingSummary> pending, bool advanced)
     {
-        PendingCountPill.Text = $"{pending.Count} Pending";
+        PendingCountPill.Text = pending.Count == 0 ? "None pending" : $"{pending.Count} pending";
         PendingCountPill.Tone = pending.Count > 0 ? StatusTone.Warning : StatusTone.Neutral;
+        PendingCountPill.ShowDot = pending.Count > 0;
 
         if (pending.Count == 0)
         {
@@ -151,7 +187,8 @@ public sealed partial class DevicesPage : Page
         }
 
         NoPendingText.Visibility = Visibility.Collapsed;
-        string key = string.Join("|", pending.Select(p => $"{p.DeviceId}:{p.DeviceName}:{p.Fingerprint}:{p.VerificationKey}"));
+        string key = $"adv={advanced}#c={_compactRows}|"
+            + string.Join("|", pending.Select(p => $"{p.DeviceId}:{p.DeviceName}:{p.Fingerprint}:{p.VerificationKey}"));
         if (!_pendingGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -167,23 +204,25 @@ public sealed partial class DevicesPage : Page
             string sas = string.IsNullOrWhiteSpace(pairing.VerificationKey) ? "--------" : pairing.VerificationKey;
 
             var infoStack = new StackPanel { Spacing = 4 };
-            infoStack.Children.Add(FluentCardBuilder.TitleText(pairing.DeviceName));
-            infoStack.Children.Add(FluentCardBuilder.MonoText(devId));
+            infoStack.Children.Add(FluentCardBuilder.TitleText(pairing.DeviceName, wrap: true));
+            infoStack.Children.Add(FluentCardBuilder.CaptionText("Verify the 8-character pairing key below before trusting this device."));
 
-            var fpRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            TextBlock fpCaption = FluentCardBuilder.CaptionText($"SHA-256: {fingerprint}", maxWidth: 480);
-            fpCaption.VerticalAlignment = VerticalAlignment.Center;
-            fpRow.Children.Add(fpCaption);
+            if (advanced)
+            {
+                infoStack.Children.Add(FluentCardBuilder.MonoText(devId, wrap: true));
 
-            var copyFpBtn = new Button { Content = "Copy", Padding = new Thickness(8, 2, 8, 2), FontSize = 11 };
-            copyFpBtn.Click += (_, _) => _controller.CopyToClipboard(fingerprint, "Copied peer certificate SHA-256 fingerprint.");
-            fpRow.Children.Add(copyFpBtn);
-            infoStack.Children.Add(fpRow);
+                var fpRow = new StackPanel { Spacing = 4 };
+                fpRow.Children.Add(FluentCardBuilder.MonoText($"SHA-256: {fingerprint}", wrap: true, fontSize: 11.5));
+                var copyFpBtn = new Button { Content = "Copy Fingerprint", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+                copyFpBtn.Click += (_, _) => _controller.CopyToClipboard(fingerprint, "Copied peer certificate SHA-256 fingerprint.");
+                fpRow.Children.Add(copyFpBtn);
+                infoStack.Children.Add(fpRow);
+            }
 
             var sasStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             sasStack.Children.Add(new TextBlock
             {
-                Text = "SAS KEY",
+                Text = "PAIRING KEY",
                 FontSize = 10,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -193,7 +232,7 @@ public sealed partial class DevicesPage : Page
             {
                 Text = sas,
                 FontFamily = FluentCardBuilder.MonoFontFamily(),
-                FontSize = 21,
+                FontSize = 20,
                 FontWeight = Microsoft.UI.Text.FontWeights.Bold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Foreground = new SolidColorBrush(warnColors.Foreground),
@@ -203,32 +242,33 @@ public sealed partial class DevicesPage : Page
             sasPlaque.BorderBrush = new SolidColorBrush(warnColors.Border);
             sasPlaque.VerticalAlignment = VerticalAlignment.Center;
 
-            var rightStrip = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            rightStrip.Children.Add(sasPlaque);
-            rightStrip.Children.Add(FluentCardBuilder.AccentButton(
-                "Accept & Pin TLS Cert",
-                (_, _) => _ = _controller.DecidePairingAsync(devId, accept: true, fingerprint)));
+            Button acceptBtn = FluentCardBuilder.AccentButton(
+                "Accept & Trust",
+                (_, _) => _ = _controller.DecidePairingAsync(devId, accept: true, fingerprint));
 
             var rejectBtn = new Button { Content = "Reject" };
             rejectBtn.Click += (_, _) => _ = _controller.DecidePairingAsync(devId, accept: false, fingerprint);
-            rightStrip.Children.Add(rejectBtn);
+
+            StackPanel rightStrip = FluentCardBuilder.BuildWrappedStrip(
+                [sasPlaque, acceptBtn, rejectBtn],
+                itemsPerRow: _compactRows ? 2 : 3,
+                itemSpacing: 10);
 
             PendingRequestsPanel.Children.Add(FluentCardBuilder.TintedCard(
                 StatusTone.Warning,
                 ActualTheme,
-                FluentCardBuilder.HeaderRow(infoStack, rightStrip, 16),
+                FluentCardBuilder.ResponsiveHeaderRow(infoStack, rightStrip, stacked: _compactRows, spacing: 14),
                 new Thickness(16, 14, 16, 14)));
         }
     }
 
-    private void RenderPairedDevices(GuiSnapshot snap, List<PairedDevice> paired, string needle)
+    private void RenderPairedDevices(
+        GuiSnapshot snap,
+        List<PairedDevice> paired,
+        string needle,
+        bool advanced)
     {
-        PairedCountPill.Text = $"{paired.Count} Paired";
+        PairedCountPill.Text = $"{paired.Count} paired";
 
         List<PairedDevice> filtered = paired
             .Where(d => string.IsNullOrEmpty(needle)
@@ -240,8 +280,8 @@ public sealed partial class DevicesPage : Page
         if (filtered.Count == 0)
         {
             NoPairedText.Text = paired.Count == 0
-                ? "No paired devices yet. Pair with a nearby device below or send a pairing request from KDE Connect on your phone."
-                : "No paired devices match the active search filter.";
+                ? "No paired devices yet. Pair a nearby device below or initiate pairing from KDE Connect on your phone."
+                : "No paired devices match your filter.";
             NoPairedText.Visibility = Visibility.Visible;
             PairedDevicesPanel.Children.Clear();
             _pairedGate.Reset();
@@ -249,11 +289,13 @@ public sealed partial class DevicesPage : Page
         }
 
         NoPairedText.Visibility = Visibility.Collapsed;
-        string key = string.Join("|", filtered.Select(d =>
-        {
-            BatteryTelemetry? b = snap.TelemetryFor(d.DeviceId)?.Battery;
-            return $"{d.DeviceId}:{d.DeviceName}:{d.DeviceType}:{d.Connected}:{b?.Charge}:{b?.Charging}";
-        })) + $"#confirm={_controller.ConfirmUnpairDeviceId}";
+        string key = $"adv={advanced}#c={_compactRows}|"
+            + string.Join("|", filtered.Select(d =>
+            {
+                BatteryTelemetry? b = snap.TelemetryFor(d.DeviceId)?.Battery;
+                return $"{d.DeviceId}:{d.DeviceName}:{d.DeviceType}:{d.Connected}:{b?.Charge}:{b?.Charging}";
+            }))
+            + $"#confirm={_controller.ConfirmUnpairDeviceId}";
 
         if (!_pairedGate.TryAdvance(ActualTheme, key))
         {
@@ -265,55 +307,55 @@ public sealed partial class DevicesPage : Page
         {
             string devId = dev.DeviceId;
             DeviceTelemetry? tel = snap.TelemetryFor(devId);
+            string typeLabel = FormattingHelpers.FriendlyDeviceType(dev.DeviceType);
 
             var left = new StackPanel { Spacing = 6 };
-            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            TextBlock nameTitle = FluentCardBuilder.TitleText(dev.DeviceName);
+            var titleRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            TextBlock nameTitle = FluentCardBuilder.TitleText(dev.DeviceName, wrap: true);
             nameTitle.VerticalAlignment = VerticalAlignment.Center;
             titleRow.Children.Add(nameTitle);
             titleRow.Children.Add(new StatusPill
             {
-                Text = dev.Connected ? "Connected" : "Offline",
+                Text = dev.Connected ? $"Connected · {typeLabel}" : $"Offline · {typeLabel}",
                 Tone = SemanticPalette.ConnectionTone(dev.Connected, paired: true),
-            });
-            titleRow.Children.Add(new StatusPill
-            {
-                Text = dev.DeviceType,
-                Tone = StatusTone.Neutral,
-                ShowDot = false,
             });
             left.Children.Add(titleRow);
 
             var metaRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 10,
+                Spacing = 12,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            TextBlock idBlock = FluentCardBuilder.MonoText(devId);
-            idBlock.VerticalAlignment = VerticalAlignment.Center;
-            metaRow.Children.Add(idBlock);
-
-            var copyIdBtn = new Button { Content = "Copy ID", Padding = new Thickness(8, 2, 8, 2), FontSize = 11 };
-            copyIdBtn.Click += (_, _) => _controller.CopyToClipboard(devId, $"Copied Device ID for {dev.DeviceName}.");
-            metaRow.Children.Add(copyIdBtn);
-
-            if (tel?.Battery is { } bat)
+            if (tel?.Battery is { Charge: not null } bat)
             {
                 metaRow.Children.Add(new BatteryGauge
                 {
-                    Charge = bat.Charge ?? -1,
+                    Charge = bat.Charge.Value,
                     IsCharging = bat.Charging,
                 });
             }
-            left.Children.Add(metaRow);
-
-            var actions = new StackPanel
+            if (advanced)
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
+                TextBlock idBlock = FluentCardBuilder.MonoText(devId, wrap: true);
+                idBlock.VerticalAlignment = VerticalAlignment.Center;
+                metaRow.Children.Add(idBlock);
+
+                var copyIdBtn = new Button { Content = "Copy ID", Padding = new Thickness(8, 2, 8, 2), FontSize = 11 };
+                copyIdBtn.Click += (_, _) => _controller.CopyToClipboard(devId, $"Copied Device ID for {dev.DeviceName}.");
+                metaRow.Children.Add(copyIdBtn);
+            }
+            if (metaRow.Children.Count > 0)
+            {
+                left.Children.Add(metaRow);
+            }
+
+            var actionButtons = new List<FrameworkElement>();
 
             var pingBtn = new Button { Content = "Ping", IsEnabled = dev.Connected };
             pingBtn.Click += (_, _) =>
@@ -326,22 +368,22 @@ public sealed partial class DevicesPage : Page
                     PluginActions.Ping(custom),
                     $"Sent Ping to {dev.DeviceName}.");
             };
-            actions.Children.Add(pingBtn);
+            actionButtons.Add(pingBtn);
 
             var ringBtn = new Button { Content = "Ring", IsEnabled = dev.Connected };
             ringBtn.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                 devId,
                 PluginActions.FindMyPhone(),
                 $"Ringing {dev.DeviceName}...");
-            actions.Children.Add(ringBtn);
+            actionButtons.Add(ringBtn);
 
-            var shareBtn = new Button { Content = "Share File", IsEnabled = dev.Connected };
+            var shareBtn = new Button { Content = "Send File", IsEnabled = dev.Connected };
             shareBtn.Click += (_, _) => _controller.JumpToShareFiles(devId);
-            actions.Children.Add(shareBtn);
+            actionButtons.Add(shareBtn);
 
-            var pluginsBtn = new Button { Content = "Plugins" };
+            var pluginsBtn = new Button { Content = "Features" };
             pluginsBtn.Click += (_, _) => _controller.JumpToPluginsForDevice(devId);
-            actions.Children.Add(pluginsBtn);
+            actionButtons.Add(pluginsBtn);
 
             bool confirming = string.Equals(_controller.ConfirmUnpairDeviceId, devId, StringComparison.Ordinal);
             if (confirming)
@@ -355,7 +397,7 @@ public sealed partial class DevicesPage : Page
                     Foreground = new SolidColorBrush(dangerColors.Foreground),
                 };
                 confirmBtn.Click += (_, _) => _ = _controller.UnpairDeviceAsync(devId);
-                actions.Children.Add(confirmBtn);
+                actionButtons.Add(confirmBtn);
 
                 var cancelBtn = new Button { Content = "Cancel" };
                 cancelBtn.Click += (_, _) =>
@@ -363,7 +405,7 @@ public sealed partial class DevicesPage : Page
                     _controller.ConfirmUnpairDeviceId = null;
                     _controller.NotifyViewMutated();
                 };
-                actions.Children.Add(cancelBtn);
+                actionButtons.Add(cancelBtn);
             }
             else
             {
@@ -373,15 +415,20 @@ public sealed partial class DevicesPage : Page
                     _controller.ConfirmUnpairDeviceId = devId;
                     _controller.NotifyViewMutated();
                 };
-                actions.Children.Add(unpairBtn);
+                actionButtons.Add(unpairBtn);
             }
 
+            StackPanel actionsStrip = FluentCardBuilder.BuildWrappedStrip(
+                actionButtons,
+                itemsPerRow: _compactRows ? 3 : 6,
+                itemSpacing: 6);
+
             PairedDevicesPanel.Children.Add(FluentCardBuilder.SubtleCard(
-                FluentCardBuilder.HeaderRow(left, actions)));
+                FluentCardBuilder.ResponsiveHeaderRow(left, actionsStrip, stacked: _compactRows)));
         }
     }
 
-    private void RenderNearbyUnpaired(DaemonStatus status, string needle)
+    private void RenderNearbyUnpaired(DaemonStatus status, string needle, bool advanced)
     {
         List<DeviceSummary> unpaired = status.Connected
             .Where(c => !status.Paired.Any(p => string.Equals(p.DeviceId, c.DeviceId, StringComparison.Ordinal)))
@@ -391,7 +438,7 @@ public sealed partial class DevicesPage : Page
                 || c.DeviceType.Contains(needle, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        NearbyCountPill.Text = $"{unpaired.Count} Nearby";
+        NearbyCountPill.Text = $"{unpaired.Count} nearby";
 
         if (unpaired.Count == 0)
         {
@@ -402,7 +449,8 @@ public sealed partial class DevicesPage : Page
         }
 
         NoNearbyText.Visibility = Visibility.Collapsed;
-        string key = string.Join("|", unpaired.Select(u => $"{u.DeviceId}:{u.DeviceName}:{u.DeviceType}"));
+        string key = $"adv={advanced}#c={_compactRows}|"
+            + string.Join("|", unpaired.Select(u => $"{u.DeviceId}:{u.DeviceName}:{u.DeviceType}"));
         if (!_nearbyGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -413,13 +461,12 @@ public sealed partial class DevicesPage : Page
         {
             string devId = peer.DeviceId;
             string devName = peer.DeviceName;
+            string typeLabel = FormattingHelpers.FriendlyDeviceType(peer.DeviceType);
 
             var left = new StackPanel { Spacing = 4 };
-            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            titleRow.Children.Add(FluentCardBuilder.TitleText(devName));
-            titleRow.Children.Add(new StatusPill { Text = peer.DeviceType, Tone = StatusTone.Info, ShowDot = false });
-            left.Children.Add(titleRow);
-            left.Children.Add(FluentCardBuilder.MonoText(devId));
+            left.Children.Add(FluentCardBuilder.TitleBlock(
+                devName,
+                advanced ? $"{typeLabel} · {devId}" : typeLabel));
 
             Button pairBtn = FluentCardBuilder.AccentButton(
                 "Request Pairing",
@@ -427,7 +474,7 @@ public sealed partial class DevicesPage : Page
             pairBtn.VerticalAlignment = VerticalAlignment.Center;
 
             NearbyDevicesPanel.Children.Add(FluentCardBuilder.SubtleCard(
-                FluentCardBuilder.HeaderRow(left, pairBtn)));
+                FluentCardBuilder.ResponsiveHeaderRow(left, pairBtn, stacked: _compactRows)));
         }
     }
 

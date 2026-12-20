@@ -36,8 +36,8 @@ public sealed partial class MainWindow : Window
 
         _appWindow = WindowInterop.GetAppWindow(this);
         WindowInterop.ApplyAppIcon(this);
-        WindowInterop.SetInitialSizeAndCenter(this, 1200, 790);
-        WindowInterop.SetMinWindowSize(this, 900, 600);
+        WindowInterop.SetInitialSizeAndCenter(this, 1180, 780);
+        WindowInterop.SetMinWindowSize(this, 640, 500);
 
         _appWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
@@ -215,24 +215,31 @@ public sealed partial class MainWindow : Window
         HeaderTitleText.Text = FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace);
         HeaderSubtitleText.Text = FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace);
         ThemeCycleButton.Content = $"Theme: {FormattingHelpers.ThemeDisplayLabel(_controller.Prefs.Theme)}";
+        AdvancedModeButton.IsChecked = _controller.AdvancedMode;
+        AdvancedModeButton.Content = _controller.AdvancedMode ? "Advanced: On" : "Advanced";
         HideToTrayButton.IsEnabled = _controller.TraySupported;
+        UpdatePaneFooterVisibility();
 
         GuiSnapshot? snap = _controller.Snapshot;
         switch (_controller.ConnectionKind)
         {
             case DaemonConnectionKind.Running when snap is not null:
                 int onlineCount = snap.Status.Paired.Count(p => p.Connected);
-                TitleDaemonPill.Text = $"Daemon v{snap.Status.Version}";
+                TitleDaemonPill.Text = _controller.AdvancedMode
+                    ? $"Running · v{snap.Status.Version} · PID {snap.Status.Pid}"
+                    : "Running";
                 TitleDaemonPill.Tone = StatusTone.Success;
-                FooterStatusLine.Text = $"{onlineCount}/{snap.Status.Paired.Count} peers online • up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
+                FooterStatusLine.Text = $"{onlineCount}/{snap.Status.Paired.Count} connected · up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
                 DaemonToggleButton.Content = "Stop Daemon";
-                DaemonRestartButton.Visibility = Visibility.Visible;
+                DaemonRestartButton.Visibility = (_controller.RestartRequired || _controller.AdvancedMode)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
                 break;
 
             case DaemonConnectionKind.Connecting:
                 TitleDaemonPill.Text = "Connecting...";
                 TitleDaemonPill.Tone = StatusTone.Neutral;
-                FooterStatusLine.Text = "Connecting to control pipe...";
+                FooterStatusLine.Text = "Connecting to daemon...";
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
@@ -240,15 +247,15 @@ public sealed partial class MainWindow : Window
             case DaemonConnectionKind.Unreachable:
                 TitleDaemonPill.Text = "Unreachable";
                 TitleDaemonPill.Tone = StatusTone.Danger;
-                FooterStatusLine.Text = "Daemon pipe unreachable";
+                FooterStatusLine.Text = "Daemon unreachable";
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
 
             default:
-                TitleDaemonPill.Text = "Daemon Stopped";
+                TitleDaemonPill.Text = "Stopped";
                 TitleDaemonPill.Tone = StatusTone.Warning;
-                FooterStatusLine.Text = "Background daemon stopped";
+                FooterStatusLine.Text = "Daemon stopped";
                 DaemonToggleButton.Content = "Start Daemon";
                 DaemonRestartButton.Visibility = Visibility.Collapsed;
                 break;
@@ -392,6 +399,83 @@ public sealed partial class MainWindow : Window
 
     private void OnThemeCycleClicked(object sender, RoutedEventArgs e) =>
         _ = _controller.CycleThemeAsync();
+
+    private void OnAdvancedModeClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.SetAdvancedModeAsync(AdvancedModeButton.IsChecked == true);
+
+    private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double w = e.NewSize.Width;
+        TitleSubtitleText.Visibility = w >= 760 ? Visibility.Visible : Visibility.Collapsed;
+        CustomTitleBar.Padding = w < 720
+            ? new Thickness(48, 0, 148, 0)
+            : new Thickness(14, 0, 152, 0);
+        HeaderBarBorder.Padding = w < 720
+            ? new Thickness(16, 12, 16, 12)
+            : new Thickness(24, 14, 24, 14);
+        GlobalDropBanner.Margin = w < 720
+            ? new Thickness(16, 12, 16, 0)
+            : new Thickness(24, 14, 24, 0);
+        UpdatePaneFooterVisibility();
+    }
+
+    private void OnHeaderBarSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double width = e.NewSize.Width;
+        bool stackHeader = width < 860;
+        bool wrapActionGroups = width < 640;
+
+        if (stackHeader)
+        {
+            Grid.SetRow(HeaderTitlePanel, 0);
+            Grid.SetColumn(HeaderTitlePanel, 0);
+            Grid.SetColumnSpan(HeaderTitlePanel, 2);
+
+            Grid.SetRow(HeaderActionsGrid, 1);
+            Grid.SetColumn(HeaderActionsGrid, 0);
+            Grid.SetColumnSpan(HeaderActionsGrid, 2);
+            HeaderActionsGrid.HorizontalAlignment = HorizontalAlignment.Left;
+        }
+        else
+        {
+            Grid.SetRow(HeaderTitlePanel, 0);
+            Grid.SetColumn(HeaderTitlePanel, 0);
+            Grid.SetColumnSpan(HeaderTitlePanel, 1);
+
+            Grid.SetRow(HeaderActionsGrid, 0);
+            Grid.SetColumn(HeaderActionsGrid, 1);
+            Grid.SetColumnSpan(HeaderActionsGrid, 1);
+            HeaderActionsGrid.HorizontalAlignment = HorizontalAlignment.Right;
+        }
+
+        if (wrapActionGroups)
+        {
+            Grid.SetRow(HeaderPeerGroup, 0);
+            Grid.SetColumn(HeaderPeerGroup, 0);
+            Grid.SetRow(HeaderButtonsGroup, 1);
+            Grid.SetColumn(HeaderButtonsGroup, 0);
+        }
+        else
+        {
+            Grid.SetRow(HeaderPeerGroup, 0);
+            Grid.SetColumn(HeaderPeerGroup, 0);
+            Grid.SetRow(HeaderButtonsGroup, 0);
+            Grid.SetColumn(HeaderButtonsGroup, 1);
+        }
+    }
+
+    private void OnNavPaneStateChanged(NavigationView sender, object args) =>
+        UpdatePaneFooterVisibility();
+
+    private void OnNavDisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args) =>
+        UpdatePaneFooterVisibility();
+
+    private void UpdatePaneFooterVisibility()
+    {
+        bool showFullFooter = NavShell.IsPaneOpen
+            || NavShell.DisplayMode == NavigationViewDisplayMode.Expanded;
+        PaneFooterPanel.Visibility = showFullFooter ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     private void OnHideToTrayClicked(object sender, RoutedEventArgs e)
     {

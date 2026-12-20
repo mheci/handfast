@@ -95,6 +95,7 @@ public sealed class AppController
     public string? ConnectionError { get; private set; }
     public GuiSnapshot? Snapshot { get; private set; }
     public GuiPrefs Prefs { get; private set; } = new();
+    public bool AdvancedMode => Prefs.AdvancedMode;
 
     public bool TraySupported { get; private set; }
     public bool WindowVisible { get; private set; } = true;
@@ -1347,6 +1348,12 @@ public sealed class AppController
         string next = FormattingHelpers.NextThemeCycle(Prefs.Theme);
         await UpdatePrefsAsync(Prefs with { Theme = next });
     }
+
+    public Task SetAdvancedModeAsync(bool enabled) =>
+        UpdatePrefsAsync(Prefs with { AdvancedMode = enabled });
+
+    public Task ToggleAdvancedModeAsync() =>
+        SetAdvancedModeAsync(!Prefs.AdvancedMode);
 
     public async Task RefreshServiceStatusAsync()
     {

@@ -8,6 +8,7 @@
     <Grid
         x:Name="RootGrid"
         AllowDrop="True"
+        SizeChanged="OnRootSizeChanged"
         DragOver="OnRootDragOver"
         DragLeave="OnRootDragLeave"
         Drop="OnRootDrop">
@@ -58,7 +59,8 @@
                     FontWeight="SemiBold"
                     VerticalAlignment="Center" />
                 <TextBlock
-                    Text="KDE Connect Studio"
+                    x:Name="TitleSubtitleText"
+                    Text="KDE Connect"
                     FontSize="12"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     VerticalAlignment="Center" />
@@ -69,15 +71,20 @@
             </StackPanel>
         </Grid>
 
-        <!-- Left NavigationView + Top Command Bar + Active Workspace Frame -->
+        <!-- Adaptive NavigationView + Top Command Bar + Active Workspace Frame -->
         <NavigationView
             x:Name="NavShell"
             Grid.Row="1"
-            PaneDisplayMode="Left"
-            OpenPaneLength="246"
+            PaneDisplayMode="Auto"
+            CompactModeThresholdWidth="720"
+            ExpandedModeThresholdWidth="1040"
+            OpenPaneLength="232"
             IsBackButtonVisible="Collapsed"
             IsSettingsVisible="False"
             IsPaneToggleButtonVisible="True"
+            PaneOpened="OnNavPaneStateChanged"
+            PaneClosed="OnNavPaneStateChanged"
+            DisplayModeChanged="OnNavDisplayModeChanged"
             SelectionChanged="OnNavSelectionChanged">
 
             <NavigationView.MenuItems>
@@ -126,13 +133,13 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem x:Name="NavPlugins" Content="Features &amp; Plugins" Tag="Plugins" ToolTipService.ToolTip="31-Plugin Feature Inclusions (Ctrl+7)">
+                <NavigationViewItem x:Name="NavPlugins" Content="Features &amp; Plugins" Tag="Plugins" ToolTipService.ToolTip="Feature Inclusions (Ctrl+7)">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xEA86;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem x:Name="NavSettings" Content="Settings &amp; Logs" Tag="Settings" ToolTipService.ToolTip="Settings, Service, Updates &amp; Logs (Ctrl+8)">
+                <NavigationViewItem x:Name="NavSettings" Content="Settings" Tag="Settings" ToolTipService.ToolTip="Settings, Autostart &amp; Updates (Ctrl+8)">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE713;" />
                     </NavigationViewItem.Icon>
@@ -140,7 +147,7 @@
             </NavigationView.MenuItems>
 
             <NavigationView.PaneFooter>
-                <StackPanel Spacing="6" Padding="10,6,10,10">
+                <StackPanel x:Name="PaneFooterPanel" Spacing="6" Padding="10,6,10,10">
                     <Border
                         Padding="10,8"
                         CornerRadius="6"
@@ -150,10 +157,18 @@
                         <StackPanel Spacing="6">
                             <TextBlock
                                 x:Name="FooterStatusLine"
-                                Text="Daemon Connecting..."
+                                Text="Connecting..."
                                 FontSize="11.5"
-                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                 TextTrimming="CharacterEllipsis" />
+                            <Button
+                                x:Name="ThemeCycleButton"
+                                Content="Theme: System"
+                                HorizontalAlignment="Stretch"
+                                FontSize="11.5"
+                                Padding="8,4"
+                                ToolTipService.ToolTip="Cycle Dark, Light, and Follow Windows System theme"
+                                Click="OnThemeCycleClicked" />
                             <Grid ColumnSpacing="6">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -190,73 +205,118 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
-                <!-- Top Command & Active-Peer Selector Bar -->
+
+                <!-- Adaptive Top Command & Active-Peer Selector Bar -->
                 <Border
+                    x:Name="HeaderBarBorder"
                     Grid.Row="0"
                     Padding="24,14,24,14"
+                    SizeChanged="OnHeaderBarSizeChanged"
                     BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     BorderThickness="0,0,0,1"
                     Background="{ThemeResource LayerFillColorDefaultBrush}">
-                    <Grid ColumnSpacing="16">
+                    <Grid x:Name="HeaderBarGrid" ColumnSpacing="16" RowSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel x:Name="HeaderTitlePanel" Grid.Row="0" Grid.Column="0" Spacing="2" VerticalAlignment="Center">
                             <TextBlock
                                 x:Name="HeaderTitleText"
                                 Text="Overview"
-                                Style="{StaticResource PageTitleTextStyle}" />
+                                Style="{StaticResource PageTitleTextStyle}"
+                                TextTrimming="CharacterEllipsis" />
                             <TextBlock
                                 x:Name="HeaderSubtitleText"
-                                Text="Daemon health, TLS 1.3 identity, connected device telemetry, and host OS adapter readiness"
+                                Text="Daemon status, connected devices, and quick actions"
                                 Style="{StaticResource CaptionSecondaryTextStyle}"
-                                MaxLines="1"
+                                MaxLines="2"
                                 TextTrimming="CharacterEllipsis" />
                         </StackPanel>
 
-                        <StackPanel
+                        <Grid
+                            x:Name="HeaderActionsGrid"
+                            Grid.Row="0"
                             Grid.Column="1"
-                            Orientation="Horizontal"
-                            Spacing="8"
+                            ColumnSpacing="8"
+                            RowSpacing="8"
                             VerticalAlignment="Center">
-                            <ComboBox
-                                x:Name="TargetDeviceCombo"
-                                MinWidth="220"
-                                PlaceholderText="No paired devices"
-                                ToolTipService.ToolTip="Active target paired device across workspaces"
-                                SelectionChanged="OnTargetDeviceSelectionChanged" />
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
 
-                            <controls:BatteryGauge
-                                x:Name="TopBarBatteryGauge"
-                                Visibility="Collapsed" />
+                            <!-- Group A: Target Device Selector & Battery -->
+                            <StackPanel
+                                x:Name="HeaderPeerGroup"
+                                Grid.Row="0"
+                                Grid.Column="0"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <ComboBox
+                                    x:Name="TargetDeviceCombo"
+                                    MinWidth="165"
+                                    MaxWidth="240"
+                                    PlaceholderText="No paired devices"
+                                    ToolTipService.ToolTip="Active target paired device across workspaces"
+                                    SelectionChanged="OnTargetDeviceSelectionChanged" />
 
-                            <Button
-                                x:Name="DaemonToggleButton"
-                                Content="Start Daemon"
-                                Click="OnDaemonToggleClicked" />
+                                <controls:BatteryGauge
+                                    x:Name="TopBarBatteryGauge"
+                                    Visibility="Collapsed" />
+                            </StackPanel>
 
-                            <Button
-                                x:Name="DaemonRestartButton"
-                                ToolTipService.ToolTip="Restart background daemon"
-                                Visibility="Collapsed"
-                                Click="OnDaemonRestartClicked">
-                                <FontIcon Glyph="&#xE777;" FontSize="13" />
-                            </Button>
+                            <!-- Group B: Regular-Text Action Buttons (No Ambiguous Duplicate Refresh Icons) -->
+                            <StackPanel
+                                x:Name="HeaderButtonsGroup"
+                                Grid.Row="0"
+                                Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="6"
+                                VerticalAlignment="Center">
+                                <Button
+                                    x:Name="RefreshButton"
+                                    Content="Sync Status"
+                                    Padding="10,5"
+                                    FontSize="12.5"
+                                    ToolTipService.ToolTip="Poll latest daemon status, device telemetry, and logs (Ctrl+R)"
+                                    Click="OnRefreshClicked" />
 
-                            <Button
-                                x:Name="RefreshButton"
-                                ToolTipService.ToolTip="Refresh live snapshot and logs (Ctrl+R)"
-                                Click="OnRefreshClicked">
-                                <FontIcon Glyph="&#xE72C;" FontSize="13" />
-                            </Button>
+                                <Button
+                                    x:Name="DaemonRestartButton"
+                                    Content="Restart Daemon"
+                                    Padding="10,5"
+                                    FontSize="12.5"
+                                    ToolTipService.ToolTip="Restart the background Handfast daemon process"
+                                    Visibility="Collapsed"
+                                    Click="OnDaemonRestartClicked" />
 
-                            <Button
-                                x:Name="ThemeCycleButton"
-                                Content="Theme: System"
-                                ToolTipService.ToolTip="Cycle Dark, Light, and Follow Windows System theme"
-                                Click="OnThemeCycleClicked" />
-                        </StackPanel>
+                                <Button
+                                    x:Name="DaemonToggleButton"
+                                    Content="Start Daemon"
+                                    Padding="10,5"
+                                    FontSize="12.5"
+                                    Click="OnDaemonToggleClicked" />
+
+                                <ToggleButton
+                                    x:Name="AdvancedModeButton"
+                                    Content="Advanced"
+                                    Padding="10,5"
+                                    FontSize="12.5"
+                                    ToolTipService.ToolTip="Toggle advanced &amp; verbose technical diagnostics across all views"
+                                    Click="OnAdvancedModeClicked" />
+                            </StackPanel>
+                        </Grid>
                     </Grid>
                 </Border>
 
@@ -275,8 +335,9 @@
                         <FontIcon Glyph="&#xE898;" FontSize="18" Foreground="{ThemeResource HandfastTealBrush}" />
                         <TextBlock
                             x:Name="GlobalDropBannerText"
-                            Text="Release anywhere on the window to send files immediately to the selected peer."
+                            Text="Release anywhere on the window to send files immediately to the selected device."
                             FontWeight="SemiBold"
+                            TextWrapping="Wrap"
                             VerticalAlignment="Center" />
                     </StackPanel>
                 </Border>
@@ -294,9 +355,9 @@
             Grid.Row="1"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
-            Margin="0,0,22,20"
+            Margin="16,0,18,16"
             Spacing="8"
-            Width="372"
+            MaxWidth="360"
             Canvas.ZIndex="60" />
     </Grid>
 </Window>

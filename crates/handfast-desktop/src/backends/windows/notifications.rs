@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -22,6 +23,7 @@ const APP_ID: &str = "Handfast";
 const GROUP: &str = "handfast";
 const MAX_TRACKED_IDS: usize = 1024;
 const MAX_FIELD_BYTES: usize = 4 * 1024;
+const TOAST_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Static PowerShell script that displays an XML toast payload read exclusively
 /// from environment variables. No user text is ever interpolated into code.
@@ -152,7 +154,14 @@ impl ToastRunner for PowerShellToastRunner {
         for &(key, value) in envs {
             command.env(key, value);
         }
-        let output = command.output().await?;
+        let output = tokio::time::timeout(TOAST_TIMEOUT, command.output())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows toast PowerShell runner timed out after 2.5s",
+                )
+            })??;
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Ok((output.status.success(), stderr))
     }

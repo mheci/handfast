@@ -4,85 +4,76 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Handfast.WinUI.Controls">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
         <StackPanel Spacing="16">
             <!-- Stopped / Connecting / Unreachable Empty State -->
             <controls:EmptyStateCard
                 x:Name="OfflineEmptyCard"
                 Glyph="&#xE703;"
                 Title="Connecting to Handfast Daemon"
-                Description="Querying the local named-pipe control channel for status and live telemetry..."
+                Description="Checking local background daemon status..."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"
                 ActionClicked="OnStartDaemonClicked" />
 
             <!-- Running Workspace Container -->
             <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
-                <!-- 1. Four-Card KPI Metric Strip -->
-                <Grid ColumnSpacing="12">
+                <!-- 1. Responsive Summary Strip (4 cols -> 2x2 -> 1 col) -->
+                <Grid x:Name="KpiGrid" ColumnSpacing="12" RowSpacing="12">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Style="{StaticResource FluentCardStyle}" Padding="16,14">
-                        <StackPanel Spacing="6">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="Daemon Engine" Style="{StaticResource CaptionSecondaryTextStyle}" />
-                                <controls:StatusPill x:Name="KpiDaemonPill" Grid.Column="1" Text="Running" Tone="Success" />
-                            </Grid>
+
+                    <Border x:Name="KpiCard0" Grid.Column="0" Style="{StaticResource FluentCardStyle}" Padding="16,14">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Background Service" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <TextBlock x:Name="KpiDaemonValue" Text="Running" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock x:Name="KpiDaemonSub" Text="v0.3.0" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <TextBlock x:Name="KpiDaemonSub" Text="Version 0.3.0" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
                     </Border>
 
-                    <Border Grid.Column="1" Style="{StaticResource FluentCardStyle}" Padding="16,14">
-                        <StackPanel Spacing="6">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="Connected Peers" Style="{StaticResource CaptionSecondaryTextStyle}" />
-                                <controls:StatusPill x:Name="KpiPeersPill" Grid.Column="1" Text="TLS 1.3" Tone="Neutral" />
-                            </Grid>
+                    <Border x:Name="KpiCard1" Grid.Column="1" Style="{StaticResource FluentCardStyle}" Padding="16,14">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Connected Devices" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <TextBlock x:Name="KpiPeersValue" Text="0 / 0" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock Text="Pinned certificate links" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <TextBlock x:Name="KpiPeersSub" Text="Encrypted local links" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
                     </Border>
 
-                    <Border Grid.Column="2" Style="{StaticResource FluentCardStyle}" Padding="16,14">
-                        <StackPanel Spacing="6">
+                    <Border x:Name="KpiCard2" Grid.Column="2" Style="{StaticResource FluentCardStyle}" Padding="16,14">
+                        <StackPanel Spacing="4">
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="Pending Pairings" Style="{StaticResource CaptionSecondaryTextStyle}" />
-                                <controls:StatusPill x:Name="KpiPendingPill" Grid.Column="1" Text="Clear" Tone="Neutral" />
+                                <TextBlock Text="Pairing Requests" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <controls:StatusPill
+                                    x:Name="KpiPendingPill"
+                                    Grid.Column="1"
+                                    Text="Review"
+                                    Tone="Warning"
+                                    Visibility="Collapsed" />
                             </Grid>
                             <TextBlock x:Name="KpiPendingValue" Text="0" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock x:Name="KpiPendingSub" Text="No open SAS prompts" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <TextBlock x:Name="KpiPendingSub" Text="No pending requests" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
                     </Border>
 
-                    <Border Grid.Column="3" Style="{StaticResource FluentCardStyle}" Padding="16,14">
-                        <StackPanel Spacing="6">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="Active Transfers" Style="{StaticResource CaptionSecondaryTextStyle}" />
-                                <controls:StatusPill x:Name="KpiTransfersPill" Grid.Column="1" Text="Idle" Tone="Neutral" />
-                            </Grid>
+                    <Border x:Name="KpiCard3" Grid.Column="3" Style="{StaticResource FluentCardStyle}" Padding="16,14">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Active Transfers" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <TextBlock x:Name="KpiTransfersValue" Text="0" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock x:Name="KpiTransfersSub" Text="Idle payload channel" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <TextBlock x:Name="KpiTransfersSub" Text="Idle" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -93,112 +84,120 @@
                     IsOpen="False"
                     IsClosable="False"
                     Severity="Warning"
-                    Title="SAS Pairing Approval Needed"
-                    Message="One or more nearby devices are waiting for SAS verification.">
+                    Title="Pairing Approval Needed"
+                    Message="One or more nearby devices are waiting for verification.">
                     <InfoBar.ActionButton>
-                        <Button Content="Review Pairing Prompts" Click="OnReviewPairingsClicked" />
+                        <Button Content="Review Pairing Requests" Click="OnReviewPairingsClicked" />
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <!-- 2. This Device Identity Card -->
+                <!-- 2. Connected Paired Devices Section -->
+                <TextBlock Text="Connected Devices" Style="{StaticResource SectionTitleTextStyle}" Margin="0,2,0,0" />
+
+                <controls:EmptyStateCard
+                    x:Name="NoPeersEmptyCard"
+                    Glyph="&#xE8EA;"
+                    Title="No Devices Connected"
+                    Description="Make sure your phone or computer is on the same network with KDE Connect open, or pair a new device."
+                    ActionText="Open Devices &amp; Pairing"
+                    Visibility="Collapsed"
+                    ActionClicked="OnReviewPairingsClicked" />
+
+                <StackPanel x:Name="ConnectedDevicesPanel" Spacing="12" />
+
+                <!-- 3. This Computer Identity Card -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="14">
-                        <Grid>
+                        <Grid x:Name="IdentityHeaderGrid" ColumnSpacing="12" RowSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <StackPanel Spacing="2">
-                                <TextBlock Text="This Device" Style="{StaticResource CardTitleTextStyle}" />
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <StackPanel x:Name="IdentityHeaderLeft" Spacing="2">
+                                <TextBlock Text="This Computer" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock
-                                    Text="Local KDE Connect protocol v8 TLS 1.3 identity and incoming storage"
+                                    Text="Visible name on your local network and incoming downloads folder"
                                     Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
                             <Button
+                                x:Name="OpenIncomingButton"
                                 Grid.Column="1"
                                 Content="Open Incoming Folder"
                                 VerticalAlignment="Center"
                                 Click="OnOpenIncomingClicked" />
                         </Grid>
 
-                        <Grid RowSpacing="10" ColumnSpacing="16">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="190" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Display Name" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                            <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <TextBlock x:Name="IdentityNameText" Style="{StaticResource BodyStrongTextStyle}" VerticalAlignment="Center" />
-                                <controls:StatusPill x:Name="IdentityTypePill" Text="desktop" Tone="Info" ShowDot="False" />
+                        <StackPanel Spacing="10">
+                            <!-- Clean Essential Rows (Always Visible) -->
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Display Name" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock x:Name="IdentityNameText" Style="{StaticResource BodyStrongTextStyle}" TextWrapping="Wrap" />
                             </StackPanel>
 
-                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Device ID" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                            <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                <TextBlock x:Name="IdentityIdText" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
-                                <Button Content="Copy ID" Padding="8,3" FontSize="11.5" Click="OnCopyLocalIdClicked" />
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Incoming Downloads Folder" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock x:Name="IdentityIncomingDirText" FontSize="13" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </StackPanel>
 
-                            <TextBlock Grid.Row="2" Grid.Column="0" Text="TLS SHA-256 Fingerprint" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                            <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                <TextBlock x:Name="IdentityFingerprintText" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" MaxWidth="620" VerticalAlignment="Center" />
-                                <Button Content="Copy Fingerprint" Padding="8,3" FontSize="11.5" Click="OnCopyLocalFingerprintClicked" />
+                            <!-- Verbose Technical Identity Details (Visible Only in Advanced Mode) -->
+                            <StackPanel x:Name="AdvancedIdentityPanel" Spacing="10" Visibility="Collapsed">
+                                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="0,2,0,2" />
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Device ID" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock x:Name="IdentityIdText" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <Button Content="Copy ID" Padding="8,3" FontSize="11.5" Click="OnCopyLocalIdClicked" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="TLS 1.3 Certificate Fingerprint (SHA-256)" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                    <TextBlock x:Name="IdentityFingerprintText" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" />
+                                    <Button Content="Copy Fingerprint" Padding="8,3" FontSize="11.5" Click="OnCopyLocalFingerprintClicked" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Discovery &amp; Session Ports" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                    <TextBlock x:Name="IdentityPortText" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
                             </StackPanel>
-
-                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Discovery &amp; Link Port" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="IdentityPortText" Grid.Row="3" Grid.Column="1" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
-
-                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Incoming Downloads" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="IdentityIncomingDirText" Grid.Row="4" Grid.Column="1" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
-                        </Grid>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 
-                <!-- 3. Connected Paired Devices Section -->
-                <TextBlock Text="Connected Paired Devices" Style="{StaticResource SectionTitleTextStyle}" Margin="0,4,0,0" />
-
-                <controls:EmptyStateCard
-                    x:Name="NoPeersEmptyCard"
-                    Glyph="&#xE8EA;"
-                    Title="No Active Peer Sessions"
-                    Description="Ensure your phone or desktop peer is on the same network with KDE Connect open, or pair a new device."
-                    ActionText="Manage Devices &amp; Pairing"
-                    Visibility="Collapsed"
-                    ActionClicked="OnReviewPairingsClicked" />
-
-                <StackPanel x:Name="ConnectedDevicesPanel" Spacing="12" />
-
-                <!-- 4. Host Platform Adapter Coverage Card -->
-                <Border x:Name="AdapterCoverageCard" Style="{StaticResource FluentCardStyle}">
-                    <StackPanel Spacing="12">
-                        <Grid>
+                <!-- 4. Host Platform Adapter Coverage Card (Hidden by Default; Responsive Grid in Advanced Mode) -->
+                <Border x:Name="AdapterCoverageCard" Style="{StaticResource FluentCardStyle}" Visibility="Collapsed">
+                    <StackPanel Spacing="14">
+                        <Grid x:Name="AdapterHeaderGrid" ColumnSpacing="12" RowSpacing="8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <StackPanel Spacing="2">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <StackPanel x:Name="AdapterHeaderLeft" Spacing="2">
                                 <TextBlock Text="Host Platform Adapter Coverage" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock x:Name="AdapterSubtitleText" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
                             <Button
+                                x:Name="InspectPluginsButton"
                                 Grid.Column="1"
-                                Content="Inspect All 31 Plugins"
+                                Content="Configure Features"
                                 VerticalAlignment="Center"
                                 Click="OnInspectPluginsClicked" />
                         </Grid>
 
-                        <ScrollViewer HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto" VerticalScrollBarVisibility="Disabled" VerticalScrollMode="Disabled">
-                            <StackPanel x:Name="AdapterPillsPanel" Orientation="Horizontal" Spacing="8" />
-                        </ScrollViewer>
+                        <Grid x:Name="AdapterCoverageGrid" ColumnSpacing="10" RowSpacing="10" />
 
                         <TextBlock
-                            Text="Tip: Opt-in host adapters such as [runcommand], [sendnotifications], and [contacts] can be configured visually in Settings &amp; Logs."
+                            Text="Opt-in host adapters such as local command execution, desktop notification forwarding, and vCard folders can be configured in Settings."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
                     </StackPanel>
                 </Border>

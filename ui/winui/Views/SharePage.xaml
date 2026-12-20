@@ -4,13 +4,19 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Handfast.WinUI.Controls">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
         <StackPanel Spacing="16">
             <controls:EmptyStateCard
                 x:Name="OfflineEmptyCard"
                 Glyph="&#xE72D;"
                 Title="Daemon Not Running"
-                Description="Start the daemon to stream files, push clipboard snippets, or open URLs on paired devices."
+                Description="Start the daemon to send files, share clipboard text, or open links on paired devices."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"
                 ActionClicked="OnStartDaemonClicked" />
@@ -21,23 +27,23 @@
                     IsOpen="False"
                     IsClosable="False"
                     Severity="Warning"
-                    Title="No Connected Target Peer"
-                    Message="Select a connected paired device in the top bar before sending files, text, or URLs." />
+                    Title="No Connected Device Selected"
+                    Message="Select a connected device in the top bar before sending files, text, or links." />
 
                 <!-- 1. Drag-and-Drop & Multi-File Picker Dropzone Card -->
                 <Border
                     x:Name="DropzoneBorder"
                     Style="{StaticResource FluentCardStyle}"
-                    Padding="28,26">
+                    Padding="24,24">
                     <StackPanel HorizontalAlignment="Center" Spacing="10" MaxWidth="620">
-                        <Grid Width="46" Height="46" HorizontalAlignment="Center">
+                        <Grid Width="44" Height="44" HorizontalAlignment="Center">
                             <Ellipse
                                 Fill="{ThemeResource HandfastTealMutedBgBrush}"
                                 Stroke="{ThemeResource HandfastTealBorderBrush}"
                                 StrokeThickness="1.2" />
                             <FontIcon
                                 Glyph="&#xE898;"
-                                FontSize="20"
+                                FontSize="19"
                                 Foreground="{ThemeResource HandfastTealBrush}"
                                 HorizontalAlignment="Center"
                                 VerticalAlignment="Center" />
@@ -45,15 +51,16 @@
 
                         <TextBlock
                             x:Name="DropzoneTitleText"
-                            Text="Drag &amp; Drop Files Anywhere on Window"
+                            Text="Drop Files Anywhere on Window"
                             FontSize="16"
                             FontWeight="SemiBold"
+                            TextWrapping="Wrap"
                             HorizontalAlignment="Center"
                             TextAlignment="Center" />
 
                         <TextBlock
                             x:Name="DropzoneSubtitleText"
-                            Text="Connect a paired peer to enable instant encrypted TLS 1.3 file streaming"
+                            Text="Connect a paired device to send files over an encrypted local connection"
                             Style="{StaticResource CaptionSecondaryTextStyle}"
                             HorizontalAlignment="Center"
                             TextAlignment="Center" />
@@ -65,7 +72,7 @@
                             Margin="0,6,0,0">
                             <Button
                                 x:Name="BrowseFilesButton"
-                                Content="Browse Files..."
+                                Content="Choose Files..."
                                 Style="{StaticResource AccentButtonStyle}"
                                 Click="OnBrowseFilesClicked" />
                             <Button
@@ -75,27 +82,31 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 2. Two-Column Push Text/Clipboard & Open URL -->
-                <Grid ColumnSpacing="16">
+                <!-- 2. Responsive Two-Column Send Text & Open Link -->
+                <Grid x:Name="ShareColumnsGrid" ColumnSpacing="16" RowSpacing="16">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
+
                     <!-- Left: Push Text or Clipboard -->
-                    <Border Grid.Column="0" Style="{StaticResource FluentCardStyle}">
+                    <Border x:Name="PushTextCard" Grid.Column="0" Style="{StaticResource FluentCardStyle}">
                         <StackPanel Spacing="12">
-                            <Grid>
+                            <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2">
-                                    <TextBlock Text="Push Text or Clipboard" Style="{StaticResource CardTitleTextStyle}" />
-                                    <TextBlock Text="Dispatches kdeconnect.share.request { text }" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                    <TextBlock Text="Send Text or Clipboard" Style="{StaticResource CardTitleTextStyle}" />
+                                    <TextBlock
+                                        x:Name="PushTextSubText"
+                                        Text="Send plain text or clipboard snippets directly to your device"
+                                        Style="{StaticResource CaptionSecondaryTextStyle}" />
                                 </StackPanel>
                                 <Button
                                     Grid.Column="1"
-                                    Content="Use Local Clipboard"
+                                    Content="Paste Clipboard"
                                     VerticalAlignment="Center"
                                     Click="OnUseClipboardClicked" />
                             </Grid>
@@ -106,13 +117,13 @@
                                 TextWrapping="Wrap"
                                 MinHeight="96"
                                 MaxHeight="160"
-                                PlaceholderText="Type or paste plain text to send directly to the peer..."
+                                PlaceholderText="Type or paste plain text to send..."
                                 TextChanged="OnTextPayloadChanged" />
 
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <Button
                                     x:Name="SendTextButton"
-                                    Content="Send Text to Peer"
+                                    Content="Send Text"
                                     Style="{StaticResource AccentButtonStyle}"
                                     Click="OnSendTextClicked" />
                                 <Button
@@ -125,11 +136,13 @@
                     </Border>
 
                     <!-- Right: Open URL on Peer -->
-                    <Border Grid.Column="1" Style="{StaticResource FluentCardStyle}">
+                    <Border x:Name="OpenUrlCard" Grid.Column="1" Style="{StaticResource FluentCardStyle}">
                         <StackPanel Spacing="12">
                             <StackPanel Spacing="2">
-                                <TextBlock Text="Open URL on Peer" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="Supports safe https://, http://, and mailto: links" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="Open Link on Device" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    Text="Opens https://, http://, or mailto: links in the default app on your device"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
 
                             <TextBox
@@ -139,15 +152,16 @@
 
                             <TextBlock
                                 x:Name="UrlValidationText"
-                                Text="URL must start with https://, http://, or mailto:"
+                                Text="Link must start with https://, http://, or mailto:"
                                 FontSize="12"
+                                TextWrapping="Wrap"
                                 Foreground="{ThemeResource SystemFillColorCautionBrush}"
                                 Visibility="Collapsed" />
 
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <Button
                                     x:Name="OpenUrlButton"
-                                    Content="Open URL on Peer"
+                                    Content="Open Link"
                                     Style="{StaticResource AccentButtonStyle}"
                                     Click="OnOpenUrlClicked" />
                                 <Button
@@ -163,21 +177,21 @@
                 <!-- 3. In-Flight Payload Transfers -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="In-Flight Payload Transfers" Style="{StaticResource CardTitleTextStyle}" />
-                                <TextBlock Text="Live byte progress from active TLS 1.3 payload streams" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock Text="Active Transfers" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Live progress for files currently streaming" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
-                            <controls:StatusPill x:Name="ActiveTransfersPill" Grid.Column="1" Text="0 Active" Tone="Neutral" />
+                            <controls:StatusPill x:Name="ActiveTransfersPill" Grid.Column="1" Text="Idle" Tone="Neutral" ShowDot="False" />
                         </Grid>
 
                         <TextBlock
                             x:Name="NoTransfersText"
-                            Text="No transfers currently in flight."
+                            Text="No transfers currently in progress."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
                         <StackPanel x:Name="TransfersListPanel" Spacing="10" />
@@ -187,13 +201,13 @@
                 <!-- 4. Session Outbound History -->
                 <Border Style="{StaticResource FluentCardStyle}">
                     <StackPanel Spacing="12">
-                        <Grid>
+                        <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Spacing="2">
-                                <TextBlock Text="Session Outbound History" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Recent Outbound Transfers" Style="{StaticResource CardTitleTextStyle}" />
                                 <TextBlock x:Name="IncomingHintText" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             </StackPanel>
                             <Button
@@ -206,7 +220,7 @@
 
                         <TextBlock
                             x:Name="NoHistoryText"
-                            Text="Files streamed from this window during the current session appear here."
+                            Text="Files sent from this window during the current session appear here."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
                         <StackPanel x:Name="HistoryListPanel" Spacing="8" />
