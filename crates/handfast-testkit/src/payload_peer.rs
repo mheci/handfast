@@ -32,6 +32,10 @@ pub const DEFAULT_RECEIVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BUFFER_SIZE: usize = 64 * 1024;
+/// Chunk granularity for sender write deadlines so OS TCP persist-timer window
+/// updates (64 KiB) during a multi-second receiver stall cannot reset the
+/// sender's idle deadline.
+const WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 /// Configuration for one testkit payload sender.
@@ -691,7 +695,7 @@ async fn write_payload<W: AsyncWrite + Unpin>(
     payload: &[u8],
     idle_timeout: Duration,
 ) -> Result<()> {
-    for chunk in payload.chunks(BUFFER_SIZE) {
+    for chunk in payload.chunks(WRITE_CHUNK_SIZE) {
         timeout(idle_timeout, stream.write_all(chunk))
             .await
             .map_err(|_| TestkitError::Timeout)??;

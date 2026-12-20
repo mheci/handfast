@@ -473,7 +473,7 @@ async fn pause_second_until_first_completes_delays_the_second_payload() {
 
 #[tokio::test]
 async fn the_eight_second_peer_timeout_fires_before_the_ten_second_receiver_timeout() {
-    let payload = vec![4u8; 8 * 1024 * 1024];
+    let payload = vec![4u8; 16 * 1024 * 1024];
     let sender = PayloadSender::new(PayloadSenderConfig {
         idle_timeout: Duration::from_secs(8),
         socket_buffer_size: Some(16 * 1024),
