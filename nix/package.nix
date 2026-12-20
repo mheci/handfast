@@ -12,7 +12,10 @@
   libXcursor ? xorg.libXcursor,
   libXi ? xorg.libXi,
   libXrandr ? xorg.libXrandr,
-  doCheck ? true,
+  # Workspace `[profile.release]` enables `lto = "fat"` and `codegen-units = 1`;
+  # unit tests run in dedicated CI jobs, while `installCheckPhase` verifies the
+  # wrapped binary inside the Nix sandbox. Callers may override `doCheck = true`.
+  doCheck ? false,
 }:
 let
   cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
@@ -57,6 +60,13 @@ rustPlatform.buildRustPackage {
 
   preCheck = ''
     export HOME="$(mktemp -d)"
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    "$out/bin/handfast" --version
+    runHook postInstallCheck
   '';
 
   nativeBuildInputs = [

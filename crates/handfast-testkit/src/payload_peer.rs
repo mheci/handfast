@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
@@ -65,6 +65,9 @@ pub struct PayloadSenderConfig {
     pub pause_second_until_first_completes: bool,
     /// Reject a peer certificate other than this DER certificate.
     pub expected_peer_certificate: Option<Vec<u8>>,
+    /// Optional explicit `SO_SNDBUF` / `SO_RCVBUF` cap in bytes (disables OS
+    /// dynamic loopback buffer auto-tuning in stalled-receiver timeout tests).
+    pub socket_buffer_size: Option<u32>,
 }
 
 impl PayloadSenderConfig {
@@ -94,6 +97,7 @@ impl Default for PayloadSenderConfig {
             stall_before_write: None,
             pause_second_until_first_completes: false,
             expected_peer_certificate: None,
+            socket_buffer_size: None,
         }
     }
 }
@@ -125,11 +129,16 @@ impl PayloadSender {
         )?;
         let acceptor = TlsAcceptor::from(Arc::new(tls.server_config()?));
         let cert_der = tls.cert_der().to_vec();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", config.bind_port.unwrap_or(0)))?;
-        let port = listener.local_addr()?.port();
+        let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.bind_port.unwrap_or(0)));
+        let socket = TcpSocket::new_v4()?;
+        if let Some(buf) = config.socket_buffer_size {
+            socket.set_send_buffer_size(buf)?;
+            socket.set_recv_buffer_size(buf)?;
+        }
+        socket.bind(bind_addr)?;
         let bound_at = Instant::now();
-        listener.set_nonblocking(true)?;
-        let listener = TcpListener::from_std(listener)?;
+        let listener = socket.listen(128)?;
+        let port = listener.local_addr()?.port();
         let gate = if config.pause_second_until_first_completes {
             Some(Mutex::new(()))
         } else {
@@ -274,6 +283,9 @@ pub struct PayloadReceiverConfig {
     pub stall_before_read: Option<Duration>,
     /// Reject a peer certificate other than this DER certificate.
     pub expected_peer_certificate: Option<Vec<u8>>,
+    /// Optional explicit `SO_SNDBUF` / `SO_RCVBUF` cap in bytes applied before
+    /// `connect` so TCP window auto-tuning cannot expand during a test stall.
+    pub socket_buffer_size: Option<u32>,
 }
 
 impl PayloadReceiverConfig {
@@ -300,6 +312,7 @@ impl Default for PayloadReceiverConfig {
             read_timeout: DEFAULT_RECEIVER_TIMEOUT,
             stall_before_read: None,
             expected_peer_certificate: None,
+            socket_buffer_size: None,
         }
     }
 }
@@ -372,7 +385,7 @@ impl PayloadReceiver {
         W: AsyncWrite + Unpin + Send,
     {
         if let Some(connector) = &self.connector {
-            let tcp = connect(address).await?;
+            let tcp = connect(address, self.config.socket_buffer_size).await?;
             let server_name = ServerName::try_from("localhost")
                 .map_err(|error| TestkitError::Protocol(format!("server name: {error}")))?;
             let stream = timeout(
@@ -406,7 +419,7 @@ impl PayloadReceiver {
                 peer_certificate_der,
             })
         } else {
-            let mut tcp = connect(address).await?;
+            let mut tcp = connect(address, self.config.socket_buffer_size).await?;
             let first_read_timeout =
                 stall_within_timeout(self.config.stall_before_read, self.config.read_timeout)
                     .await?;
@@ -611,8 +624,17 @@ fn tls_config(
     }
 }
 
-async fn connect(address: SocketAddr) -> Result<TcpStream> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+async fn connect(address: SocketAddr, socket_buffer_size: Option<u32>) -> Result<TcpStream> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if let Some(buf) = socket_buffer_size {
+        socket.set_send_buffer_size(buf)?;
+        socket.set_recv_buffer_size(buf)?;
+    }
+    let tcp = timeout(CONNECT_TIMEOUT, socket.connect(address))
         .await
         .map_err(|_| TestkitError::Timeout)??;
     tcp.set_nodelay(true)?;
