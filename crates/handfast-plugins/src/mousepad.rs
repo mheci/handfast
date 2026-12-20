@@ -69,7 +69,7 @@ fn number_field(body: &Map<String, Value>, field: &str) -> Result<Option<f64>, &
         None => Ok(None),
         Some(value) => value
             .as_f64()
-            .filter(|value| value.is_finite())
+            .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
             .map(Some)
             .ok_or("mousepad delta is not a number"),
     }
@@ -118,6 +118,23 @@ fn button_action(body: &Map<String, Value>) -> Result<Option<PointerEvent>, &'st
 
 fn parse(packet: &Packet) -> Result<Action, &'static str> {
     let body = &packet.body;
+    // Fast path for 60-240 Hz relative pointer movement (`{"dx": ..., "dy": ...}`):
+    // when the body has exactly 2 fields and both are `dx` and `dy`, no click,
+    // scroll, key, or modifier fields can exist.
+    if body.len() == 2 {
+        if let (Some(dx_val), Some(dy_val)) = (body.get("dx"), body.get("dy")) {
+            let dx = dx_val
+                .as_f64()
+                .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
+                .ok_or("mousepad delta is not a number")?;
+            let dy = dy_val
+                .as_f64()
+                .filter(|value| value.is_finite() && value.abs() <= 1_000_000.0)
+                .ok_or("mousepad delta is not a number")?;
+            return Ok(Action::Pointer(PointerEvent::movement(dx, dy)));
+        }
+    }
+
     let scroll = bool_field(body, "scroll")?.unwrap_or(false);
     let modifiers = parse_modifiers(body)?;
 
@@ -194,6 +211,14 @@ impl Plugin for MousepadPlugin {
         &roster::MOUSEPAD
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_connect(
         &mut self,
         ctx: &mut PluginContext<'_>,
@@ -223,10 +248,9 @@ impl Plugin for MousepadPlugin {
         };
         match action {
             Action::Pointer(event) => {
-                input
-                    .pointer(event)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                if let Err(error) = input.pointer(event).await {
+                    return Ok(warn(&format!("pointer injection failed: {error}")));
+                }
                 Ok(PluginOutput::new())
             }
             Action::Key { event, ack } => {
@@ -235,10 +259,9 @@ impl Plugin for MousepadPlugin {
                 } else {
                     None
                 };
-                input
-                    .key(event)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                if let Err(error) = input.key(event).await {
+                    return Ok(warn(&format!("key injection failed: {error}")));
+                }
                 Ok(echo.map_or_else(PluginOutput::new, |packet| {
                     PluginOutput::new().with_packet(packet)
                 }))
@@ -492,21 +515,21 @@ mod tests {
             request(json!({"key": "a", "sendAck": true})),
         )
         .await;
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].ptype, types::MOUSEPAD_ECHO);
         assert_eq!(
-            output.packets,
-            vec![Packet::from_body(
-                types::MOUSEPAD_ECHO,
-                &json!({
-                    "isAck": true,
-                    "key": "a",
-                    "specialKey": 0,
-                    "alt": false,
-                    "ctrl": false,
-                    "shift": false,
-                    "super": false,
-                }),
-            )
-            .unwrap()]
+            output.packets[0].body,
+            *json!({
+                "isAck": true,
+                "key": "a",
+                "specialKey": 0,
+                "alt": false,
+                "ctrl": false,
+                "shift": false,
+                "super": false,
+            })
+            .as_object()
+            .unwrap()
         );
     }
 
@@ -514,11 +537,11 @@ mod tests {
     async fn connect_reports_keyboard_support() {
         let mock = MockDesktop::new();
         let output = connect(&mock.desktop()).await;
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].ptype, types::MOUSEPAD_KEYBOARDSTATE);
         assert_eq!(
-            output.packets,
-            vec![
-                Packet::from_body(types::MOUSEPAD_KEYBOARDSTATE, &json!({"state": true}),).unwrap()
-            ]
+            output.packets[0].body,
+            *json!({"state": true}).as_object().unwrap()
         );
     }
 
@@ -559,5 +582,30 @@ mod tests {
     fn meta_matches_the_roster() {
         assert_eq!(MousepadPlugin::new().meta(), &roster::MOUSEPAD);
         assert_eq!(MousepadFactory.meta(), &roster::MOUSEPAD);
+        let plugin = MousepadPlugin::new();
+        assert!(!plugin.has_tick_work());
+        assert!(!plugin.has_telemetry());
+    }
+
+    #[tokio::test]
+    async fn two_field_dx_dy_fast_path_and_non_move_fallback_both_work() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+
+        let move_out = run(&desktop, request(json!({"dx": -12.5, "dy": 7.25}))).await;
+        assert!(move_out.events.is_empty());
+
+        let scroll_out = run(&desktop, request(json!({"scroll": true, "dy": -120.0}))).await;
+        assert!(scroll_out.events.is_empty());
+
+        let bad_out = run(&desktop, request(json!({"dx": "not-a-number", "dy": 1.0}))).await;
+        assert!(matches!(
+            bad_out.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
+        assert_eq!(mock.input_events().len(), 2);
     }
 }

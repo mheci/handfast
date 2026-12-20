@@ -14,14 +14,17 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
+use std::path::Path;
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
-use tokio::sync::{mpsc, oneshot};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_PIPE_BUSY};
+use tokio::sync::{mpsc, oneshot, watch};
+use windows_sys::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -31,27 +34,88 @@ use handfast_desktop::winacl::current_user_sid_string;
 
 use super::{serve, ControlError, ControlServerHandle, DaemonCommand, CONTROL_IO_TIMEOUT};
 
-/// Named-pipe path prefix. The rest of the name is the current-user SID.
+/// Named-pipe path prefix. The rest of the name is the current-user SID and a
+/// hash of the normalized data directory.
 pub(super) const PIPE_PREFIX: &str = r"\\.\pipe\handfast-";
 
-/// The control pipe name for `sid`.
-pub(super) fn pipe_name(sid: &str) -> String {
-    format!("{PIPE_PREFIX}{sid}")
+/// Normalize a Windows data directory path so daemon and CLI agree on the same
+/// key whether or not the directory already exists on disk.
+fn normalize_data_dir(data_dir: &Path) -> String {
+    let absolute = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut text = absolute.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_string();
+    }
+    // Preserve drive roots like `C:\`, strip trailing slashes elsewhere.
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text.to_lowercase()
+}
+
+/// Short hex hash of the normalized `data_dir` for per-data-dir pipe isolation.
+fn data_dir_hash(data_dir: &Path) -> String {
+    let normalized = normalize_data_dir(data_dir);
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Cached current-user SID for this process. A process token's user SID is
+/// immutable for the lifetime of the process, so caching avoids repeated
+/// `OpenProcessToken` / `GetTokenInformation` / `ConvertSidToStringSidW` syscalls.
+fn cached_user_sid() -> io::Result<&'static str> {
+    static SID: OnceLock<String> = OnceLock::new();
+    if let Some(sid) = SID.get() {
+        return Ok(sid.as_str());
+    }
+    let sid = current_user_sid_string()?;
+    Ok(SID.get_or_init(|| sid).as_str())
+}
+
+/// Resolve the per-user, per-`data_dir` named pipe path.
+pub(super) fn resolve_pipe_name(data_dir: &Path) -> Result<String, ControlError> {
+    let sid = cached_user_sid()?;
+    Ok(pipe_name(sid, data_dir))
+}
+
+/// The control pipe name for `sid` and `data_dir`.
+pub(super) fn pipe_name(sid: &str, data_dir: &Path) -> String {
+    let hash = data_dir_hash(data_dir);
+    format!("{PIPE_PREFIX}{sid}-{hash}")
 }
 
 pub(super) async fn start(
+    data_dir: &Path,
     commands: mpsc::Sender<DaemonCommand>,
 ) -> Result<ControlServerHandle, ControlError> {
-    let sid = current_user_sid_string()?;
-    let name = pipe_name(&sid);
-    let security = PipeSecurity::new(&sid)?;
+    let sid = cached_user_sid()?;
+    let name = pipe_name(sid, data_dir);
+    let security = PipeSecurity::new(sid)?;
 
     let mut options = ServerOptions::new();
     options.first_pipe_instance(true);
     options.reject_remote_clients(true);
-    let mut server = create_server(&options, &name, &security)?;
+    let mut server = match create_server(&options, &name, &security) {
+        Ok(server) => server,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(code)
+                    if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32
+            ) =>
+        {
+            return Err(ControlError::AlreadyRunning);
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     let (shutdown, mut shutdown_rx) = oneshot::channel();
+    let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -61,7 +125,8 @@ pub(super) async fn start(
                         Ok(()) => {
                             let connected = server;
                             let commands = commands.clone();
-                            tokio::spawn(async move { serve(connected, commands).await; });
+                            let stop = conn_stop_rx.clone();
+                            tokio::spawn(async move { serve(connected, commands, stop).await; });
                         }
                         Err(error) => {
                             tracing::warn!(%error, "control pipe accept failed");
@@ -79,16 +144,15 @@ pub(super) async fn start(
                 }
             }
         }
+        let _ = conn_stop_tx.send(true);
     });
     Ok(ControlServerHandle { task, shutdown })
 }
 
-pub(super) async fn connect() -> Result<NamedPipeClient, ControlError> {
-    let sid = current_user_sid_string()?;
-    let name = pipe_name(&sid);
+pub(super) async fn connect_named(name: &str) -> Result<NamedPipeClient, ControlError> {
     let deadline = tokio::time::Instant::now() + CONTROL_IO_TIMEOUT;
     loop {
-        match ClientOptions::new().open(&name) {
+        match ClientOptions::new().open(name) {
             Ok(client) => return Ok(client),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(ControlError::NotRunning);
@@ -102,6 +166,11 @@ pub(super) async fn connect() -> Result<NamedPipeClient, ControlError> {
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+pub(super) async fn connect(data_dir: &Path) -> Result<NamedPipeClient, ControlError> {
+    let name = resolve_pipe_name(data_dir)?;
+    connect_named(&name).await
 }
 
 /// A protected security descriptor for the current-user SID.

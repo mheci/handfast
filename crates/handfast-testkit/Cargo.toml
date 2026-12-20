@@ -24,3 +24,6 @@ tokio-rustls.workspace = true
 handfast-plugins = { path = "../handfast-plugins", version = "0.3.0" }
 handfast-proto = { path = "../handfast-proto", version = "0.3.0" }
 handfast-runtime = { path = "../handfast-runtime", version = "0.3.0" }
+
+[lints]
+workspace = true

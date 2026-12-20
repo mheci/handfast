@@ -1,10 +1,12 @@
 {
-  "id": 0,
+  "id": 1731691234573,
   "type": "kdeconnect.virtualmonitor.request",
   "body": {
-    "start": true,
-    "width": 1280,
-    "height": 720,
-    "scale": 100
+    "resolutions": [
+      {
+        "resolution": "1280x720",
+        "scale": 1.0
+      }
+    ]
   }
 }

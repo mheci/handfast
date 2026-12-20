@@ -81,7 +81,14 @@ try {
 
     if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
         $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $controlPath = "\\.\pipe\handfast-$sid"
+        $normalized = [System.IO.Path]::GetFullPath($dataDir).TrimEnd('\', '/').Replace('/', '\').ToLowerInvariant()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($normalized)) | ForEach-Object { $_.ToString('x2') }) -join ''
+        } finally {
+            $sha.Dispose()
+        }
+        $controlPath = "\\.\pipe\handfast-$sid-$($hash.Substring(0, 16))"
     } elseif ([string]::IsNullOrEmpty($env:XDG_RUNTIME_DIR)) {
         $controlPath = Join-Path $dataDir 'handfast.sock'
     } else {

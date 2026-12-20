@@ -507,15 +507,12 @@ impl Files for LocalFiles {
             if path.extension().and_then(|extension| extension.to_str()) != Some("part") {
                 continue;
             }
-            let Ok(file_type) = entry.file_type().await else {
+            let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
                 continue;
             };
-            if !file_type.is_file() {
+            if is_symlink_or_reparse(&metadata) || !metadata.is_file() {
                 continue;
             }
-            let Ok(metadata) = entry.metadata().await else {
-                continue;
-            };
             let Ok(modified) = metadata.modified() else {
                 continue;
             };
@@ -626,10 +623,24 @@ fn environment_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 fn ensure_root(root: &Path) -> Result<(), FilesError> {
     match std::fs::symlink_metadata(root) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_symlink_or_reparse(&metadata) {
                 return Err(FilesError::RootSymlink(root.to_path_buf()));
             }
             if !metadata.is_dir() {
@@ -648,7 +659,7 @@ fn ensure_root(root: &Path) -> Result<(), FilesError> {
 fn ensure_temp_dir(temp_dir: &Path) -> Result<(), FilesError> {
     match std::fs::symlink_metadata(temp_dir) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_symlink_or_reparse(&metadata) {
                 return Err(FilesError::TempSymlink(temp_dir.to_path_buf()));
             }
             if !metadata.is_dir() {
@@ -1724,5 +1735,44 @@ mod tests {
             Some(local.join("handfast").join("incoming"))
         );
         assert_eq!(windows_incoming_dir(None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reparse_point_root_and_temp_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = dir.path().join("junction-root");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let error = LocalFiles::new(&junction, limits()).unwrap_err();
+        assert!(
+            matches!(error, FilesError::RootSymlink(_)),
+            "expected RootSymlink for junction, got {error:?}"
+        );
+
+        let root = dir.path().join("real-root");
+        std::fs::create_dir(&root).unwrap();
+        let temp_junction = root.join(TEMP_DIR_NAME);
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&temp_junction)
+            .arg(&target)
+            .status()
+            .expect("run mklink /J for temp");
+        assert!(status.success(), "mklink /J for temp must succeed");
+
+        let error = LocalFiles::new(&root, limits()).unwrap_err();
+        assert!(
+            matches!(error, FilesError::TempSymlink(_)),
+            "expected TempSymlink for junction, got {error:?}"
+        );
     }
 }

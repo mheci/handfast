@@ -71,11 +71,25 @@ impl Default for XdgOpenShell {
 #[async_trait]
 impl Shell for XdgOpenShell {
     async fn open_url(&self, url: &str) -> Result<()> {
-        // The URL arrives from a peer, so it must not reach xdg-open as an option.
-        if url.is_empty() || url.starts_with('-') {
+        // Defense-in-depth validation: never pass empty, option-like, control-
+        // character-bearing, or unsafe-scheme URLs (such as file://) to xdg-open.
+        if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
             return Err(DesktopError::Backend(
-                "refusing to open an empty or option-like URL".to_string(),
+                "refusing to open an empty, option-like, or control-char URL".to_string(),
             ));
+        }
+        let Some((scheme, _)) = url.split_once(':') else {
+            return Err(DesktopError::Backend(
+                "refusing to open a URL without a scheme".to_string(),
+            ));
+        };
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "mailto"
+        ) {
+            return Err(DesktopError::Backend(format!(
+                "refusing to open disallowed URL scheme: {scheme}"
+            )));
         }
         self.spawner.spawn(PROGRAM, &[url]).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -161,5 +175,14 @@ mod tests {
             matches!(&error, DesktopError::Unsupported(message) if message.contains("xdg-open")),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn unsafe_scheme_and_control_chars_are_refused() {
+        let (shell, spawner) = shell(None);
+        assert!(shell.open_url("file:///etc/passwd").await.is_err());
+        assert!(shell.open_url("javascript:alert(1)").await.is_err());
+        assert!(shell.open_url("https://example.com/\nfoo").await.is_err());
+        assert!(spawner.calls().is_empty());
     }
 }

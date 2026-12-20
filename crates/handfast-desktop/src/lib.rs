@@ -15,7 +15,11 @@ pub mod traits;
 #[cfg(windows)]
 pub mod winacl;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 pub use error::{DesktopError, Result};
 pub use files::{
@@ -33,7 +37,7 @@ pub use traits::{
 };
 
 /// Presence of desktop adapters on the current host.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopCapabilities {
     /// Clipboard read/write is available.
     pub clipboard: bool,
@@ -63,6 +67,64 @@ pub struct DesktopCapabilities {
     pub contacts: bool,
     /// A virtual display can be created.
     pub display: bool,
+}
+
+/// Configuration inputs for [`Desktop::detect`].
+#[derive(Clone, Default)]
+pub struct DesktopOptions {
+    /// File receive and send adapter, if incoming storage is configured.
+    pub files: Option<Arc<dyn Files>>,
+    /// Optional vCard directory enabling the contacts adapter.
+    pub contacts_dir: Option<PathBuf>,
+    /// Whether the opt-in ModemManager telephony adapter is enabled.
+    pub telephony_enabled: bool,
+}
+
+impl std::fmt::Debug for DesktopOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopOptions")
+            .field("files", &self.files.is_some())
+            .field("contacts_dir", &self.contacts_dir)
+            .field("telephony_enabled", &self.telephony_enabled)
+            .finish()
+    }
+}
+
+/// Event-driven signal emitted by native OS desktop listeners (such as Win32
+/// `WM_CLIPBOARDUPDATE` and `WM_POWERBROADCAST`) whenever polled desktop state
+/// changes.
+#[derive(Clone, Debug)]
+pub struct DesktopChangeWatch {
+    tx: Arc<watch::Sender<u64>>,
+}
+
+impl DesktopChangeWatch {
+    /// Create a fresh desktop change watch initialized at sequence `0`.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Notify every subscribed session that desktop state (clipboard or power)
+    /// may have changed.
+    pub fn notify(&self) {
+        self.tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
+    /// Subscribe to future desktop change notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for DesktopChangeWatch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A composed desktop backend.
@@ -96,6 +158,9 @@ pub struct Desktop {
     pub contacts: Option<Arc<dyn Contacts>>,
     /// Virtual display adapter.
     pub display: Option<Arc<dyn Display>>,
+    /// Optional OS-level push notifier waking sessions immediately on clipboard
+    /// or power changes so idle polling timers can back off.
+    pub change_watch: Option<DesktopChangeWatch>,
 }
 
 impl std::fmt::Debug for Desktop {
@@ -107,6 +172,45 @@ impl std::fmt::Debug for Desktop {
 }
 
 impl Desktop {
+    /// Detect available desktop adapters for the current host and apply opt-in
+    /// configuration options.
+    #[must_use]
+    pub fn detect(options: DesktopOptions) -> Self {
+        Self::detect_with_probe(
+            options,
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            backends::program_available,
+        )
+    }
+
+    /// Reconfigure opt-in configuration adapters (`contacts` and `telephony`)
+    /// after settings change without re-probing host tools.
+    pub fn reconfigure_opt_in(&mut self, contacts_dir: Option<&Path>, telephony_enabled: bool) {
+        self.reconfigure_opt_in_with_probe(
+            contacts_dir,
+            telephony_enabled,
+            backends::program_available,
+        );
+    }
+
+    #[must_use]
+    pub(crate) fn detect_with_probe(
+        options: DesktopOptions,
+        wayland: bool,
+        available: impl Fn(&str) -> bool,
+    ) -> Self {
+        backends::detect_desktop(options, wayland, available)
+    }
+
+    pub(crate) fn reconfigure_opt_in_with_probe(
+        &mut self,
+        contacts_dir: Option<&Path>,
+        telephony_enabled: bool,
+        available: impl Fn(&str) -> bool,
+    ) {
+        backends::apply_opt_in_adapters(self, contacts_dir, telephony_enabled, available);
+    }
+
     /// Install a notification adapter.
     #[must_use]
     pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
@@ -191,6 +295,21 @@ impl Desktop {
         self
     }
 
+    /// Install an event-driven desktop change watch.
+    #[must_use]
+    pub fn with_change_watch(mut self, watch: DesktopChangeWatch) -> Self {
+        self.change_watch = Some(watch);
+        self
+    }
+
+    /// Subscribe to OS-pushed desktop change events, if this host provides them.
+    #[must_use]
+    pub fn subscribe_changes(&self) -> Option<watch::Receiver<u64>> {
+        self.change_watch
+            .as_ref()
+            .map(DesktopChangeWatch::subscribe)
+    }
+
     /// Report which adapters are present.
     #[must_use]
     pub fn capabilities(&self) -> DesktopCapabilities {
@@ -210,5 +329,131 @@ impl Desktop {
             contacts: self.contacts.is_some(),
             display: self.display.is_some(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn detect_selects_linux_adapters_by_session_and_available_tools() {
+        // Battery is tool-independent; presenter stub is never installed.
+        let bare = DesktopCapabilities {
+            battery: true,
+            ..DesktopCapabilities::default()
+        };
+
+        let none = Desktop::detect_with_probe(DesktopOptions::default(), false, |_| false);
+        assert_eq!(none.capabilities(), bare);
+
+        let all = Desktop::detect_with_probe(DesktopOptions::default(), false, |_| true);
+        assert_eq!(
+            all.capabilities(),
+            DesktopCapabilities {
+                clipboard: true,
+                notifications: true,
+                media: true,
+                volume: true,
+                input: true,
+                screensaver: true,
+                lock: true,
+                shell: true,
+                files: false,
+                battery: true,
+                presenter: false,
+                telephony: false,
+                contacts: false,
+                display: false,
+            }
+        );
+
+        let wayland = Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
+            program == "wl-paste" || program == "wl-copy"
+        });
+        assert!(wayland.capabilities().clipboard);
+
+        let missing_wl_copy =
+            Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
+                program == "wl-paste"
+            });
+        assert!(!missing_wl_copy.capabilities().clipboard);
+
+        let x11 = Desktop::detect_with_probe(DesktopOptions::default(), false, |program| {
+            program == "xclip"
+        });
+        assert!(x11.capabilities().clipboard);
+
+        let xclip_on_wayland =
+            Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
+                program == "xclip"
+            });
+        assert!(!xclip_on_wayland.capabilities().clipboard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detect_installs_native_windows_adapters_without_presenter_stub() {
+        let detected = Desktop::detect(DesktopOptions::default());
+        assert_eq!(
+            detected.capabilities(),
+            DesktopCapabilities {
+                clipboard: true,
+                notifications: true,
+                media: false,
+                volume: false,
+                input: true,
+                screensaver: true,
+                lock: true,
+                shell: true,
+                files: false,
+                battery: true,
+                presenter: false,
+                telephony: false,
+                contacts: false,
+                display: false,
+            }
+        );
+    }
+
+    #[test]
+    fn detect_and_reconfigure_opt_in_control_contacts_and_telephony() {
+        let mut desktop = Desktop::detect_with_probe(DesktopOptions::default(), false, |_| false);
+        assert!(!desktop.capabilities().contacts);
+        assert!(!desktop.capabilities().telephony);
+        assert!(!desktop.capabilities().display);
+
+        // Blank or whitespace-only contacts directories stay disabled.
+        desktop.reconfigure_opt_in_with_probe(Some(Path::new("   ")), false, |_| true);
+        assert!(!desktop.capabilities().contacts);
+
+        // Non-empty directory enables contacts; None clears it back.
+        desktop.reconfigure_opt_in_with_probe(Some(Path::new("/tmp/contacts")), false, |_| false);
+        assert!(desktop.capabilities().contacts);
+        assert!(!desktop.capabilities().telephony);
+
+        desktop.reconfigure_opt_in_with_probe(None, true, |program| {
+            program == backends::telephony::PROGRAM
+        });
+        assert!(!desktop.capabilities().contacts);
+        assert_eq!(desktop.capabilities().telephony, cfg!(unix));
+
+        // Disabling telephony clears it cleanly.
+        desktop.reconfigure_opt_in_with_probe(None, false, |_| true);
+        assert!(!desktop.capabilities().telephony);
+    }
+
+    #[test]
+    fn detect_preserves_injected_files_adapter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = Arc::new(LocalFiles::new(dir.path(), FileLimits::default()).expect("files"));
+        let desktop = Desktop::detect(DesktopOptions {
+            files: Some(files),
+            contacts_dir: Some(dir.path().to_path_buf()),
+            telephony_enabled: false,
+        });
+        assert!(desktop.capabilities().files);
+        assert!(desktop.capabilities().contacts);
     }
 }

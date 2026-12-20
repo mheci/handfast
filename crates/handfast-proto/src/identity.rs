@@ -681,6 +681,16 @@ impl PairingRequest {
         }
     }
 
+    /// Build a new pairing request stamped with the current Unix timestamp in seconds.
+    #[must_use]
+    pub fn request_now() -> Self {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        Self::request(timestamp)
+    }
+
     /// Build an acceptance response.
     #[must_use]
     pub fn accept() -> Self {
@@ -697,6 +707,12 @@ impl PairingRequest {
             pair: false,
             timestamp: None,
         }
+    }
+
+    /// Build an explicit outbound unpair packet (`{"pair": false}`).
+    #[must_use]
+    pub fn unpair() -> Self {
+        Self::reject()
     }
 
     /// Whether this is a new request rather than an acceptance.

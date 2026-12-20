@@ -8,13 +8,19 @@ use crate::packet::Packet;
 /// Maximum accepted frame size, including the header.
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
+#[inline]
+fn estimate_frame_capacity(packet: &Packet) -> usize {
+    let payload_extra = if packet.payload_size.is_some() { 64 } else { 0 };
+    (48 + packet.ptype.len() + packet.body.len().saturating_mul(48) + payload_extra).min(4096)
+}
+
 /// Encode a packet into a complete frame.
 ///
 /// # Errors
 ///
 /// Fails when the packet cannot be serialized or exceeds the frame limit.
 pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
-    let mut frame = Vec::new();
+    let mut frame = Vec::with_capacity(estimate_frame_capacity(packet));
     encode_into(packet, &mut frame)?;
     Ok(frame)
 }
@@ -32,6 +38,9 @@ pub fn encode_into(packet: &Packet, frame: &mut Vec<u8>) -> Result<()> {
     let capacity = frame.capacity();
     frame.clear();
     packet.validate()?;
+    if capacity == 0 {
+        frame.reserve(estimate_frame_capacity(packet));
+    }
     frame.extend_from_slice(&[0u8; 4]);
     if let Err(error) = serde_json::to_writer(&mut *frame, packet) {
         frame.clear();
@@ -94,11 +103,30 @@ pub fn decode(frame: &[u8]) -> Result<Packet> {
 ///
 /// Fails on a truncated header or body, an oversized frame or malformed JSON.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Packet>> {
+    let mut scratch = Vec::new();
+    read_frame_into(reader, &mut scratch).await
+}
+
+/// Read one frame from an async stream, reusing `scratch` to avoid per-frame
+/// heap allocations.
+///
+/// Returns `Ok(None)` on a clean EOF before the header.
+///
+/// # Errors
+///
+/// Fails on a truncated header or body, an oversized frame or malformed JSON.
+pub async fn read_frame_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Packet>> {
     let mut header = [0u8; 4];
-    if reader.read(&mut header[..1]).await? == 0 {
+    let first = reader.read(&mut header).await?;
+    if first == 0 {
         return Ok(None);
     }
-    reader.read_exact(&mut header[1..]).await?;
+    if first < 4 {
+        reader.read_exact(&mut header[first..]).await?;
+    }
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 {
         return Err(ProtoError::EmptyFrame);
@@ -109,9 +137,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<P
             max: MAX_FRAME_SIZE,
         });
     }
-    let mut payload = vec![0u8; size];
-    reader.read_exact(&mut payload).await?;
-    let packet: Packet = serde_json::from_slice(&payload)?;
+    scratch.clear();
+    scratch.resize(size, 0);
+    reader.read_exact(scratch).await?;
+    let packet: Packet = serde_json::from_slice(scratch)?;
     packet.validate()?;
     Ok(Some(packet))
 }
@@ -198,5 +227,45 @@ mod tests {
         let (client, mut server) = duplex(64);
         drop(client);
         assert!(read_frame(&mut server).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_frame_into_reuses_scratch_across_split_header_and_multi_field_packets() {
+        let (mut client, mut server) = duplex(4096);
+        let rich = Packet::from_body(
+            types::PING,
+            &json!({
+                "a": "alpha",
+                "b": "bravo",
+                "c": "charlie",
+                "d": [1, 2, 3, 4],
+            }),
+        )
+        .unwrap();
+        let ping_pkt = ping();
+        let raw = encode(&rich).unwrap();
+        client.write_all(&raw[..2]).await.unwrap();
+        client.flush().await.unwrap();
+        client.write_all(&raw[2..]).await.unwrap();
+        write_frame(&mut client, &ping_pkt).await.unwrap();
+        drop(client);
+
+        let mut scratch = Vec::with_capacity(512);
+        let first = read_frame_into(&mut server, &mut scratch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, rich);
+        let cap_after_first = scratch.capacity();
+        let second = read_frame_into(&mut server, &mut scratch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, ping_pkt);
+        assert_eq!(scratch.capacity(), cap_after_first);
+        assert!(read_frame_into(&mut server, &mut scratch)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

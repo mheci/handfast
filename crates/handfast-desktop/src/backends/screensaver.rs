@@ -116,7 +116,19 @@ impl Screensaver for SystemdInhibitor {
             active.holders += 1;
             return Ok(());
         }
-        let why = format!("--why={reason}");
+        let clean_reason: String = reason
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(256)
+            .collect();
+        let why = format!(
+            "--why={}",
+            if clean_reason.is_empty() {
+                "Handfast"
+            } else {
+                clean_reason.as_str()
+            }
+        );
         // `cat` exits when the daemon's stdin pipe closes, so the lock is released even on SIGKILL.
         let args = ["--what=idle", "--who=handfast", why.as_str(), "cat"];
         let inhibition = self.inhibitor.inhibit(&args).map_err(|error| {
@@ -351,5 +363,20 @@ mod tests {
             matches!(&error, DesktopError::Backend(message) if message.contains("systemd-inhibit")),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn inhibit_reason_strips_control_chars_and_defaults_when_empty() {
+        let (first, inhibitor) = screensaver(None);
+        first.inhibit("playing\n\rmedia\0").await.unwrap();
+        let calls = inhibitor.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains(&"--why=playingmedia".to_string()));
+        first.release().await.unwrap();
+
+        let (second, inhibitor2) = screensaver(None);
+        second.inhibit("\n\0").await.unwrap();
+        assert!(inhibitor2.calls()[0].contains(&"--why=Handfast".to_string()));
+        second.release().await.unwrap();
     }
 }

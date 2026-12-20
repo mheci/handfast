@@ -1,5 +1,7 @@
 //! Golden share vectors shared with the independent testkit peer.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::{Path, PathBuf};
 
 use handfast_proto::{Packet, PayloadOffer, PayloadSize, ShareBatch, ShareFile, ShareRequest};

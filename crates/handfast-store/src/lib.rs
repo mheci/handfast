@@ -8,7 +8,7 @@
 
 #![deny(missing_docs)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
@@ -164,9 +164,52 @@ impl Drop for IdentityRecord {
 
 impl ZeroizeOnDrop for IdentityRecord {}
 
+/// Consolidated snapshot of GUI-relevant persistent state read in one `redb`
+/// read transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuiStateSnapshot {
+    /// All paired (certificate-pinned) devices sorted by device ID.
+    pub paired_devices: Vec<DeviceRecord>,
+    /// Global default plugin enable/disable overrides.
+    pub global_plugin_overrides: Vec<(String, bool)>,
+    /// Per-device plugin enable/disable overrides for paired devices.
+    pub device_plugin_overrides: Vec<(String, Vec<(String, bool)>)>,
+    /// Optional persisted custom device name.
+    pub configured_device_name: Option<String>,
+    /// Optional persisted custom incoming directory path string.
+    pub configured_incoming_dir: Option<String>,
+}
+
+/// Compact diagnostic summary of the embedded database, read in one `redb`
+/// read transaction without exposing private keys or peer secrets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreStats {
+    /// Database file size in bytes on disk (`0` if metadata cannot be read).
+    pub file_bytes: u64,
+    /// Total device rows stored (paired and discovered).
+    pub device_count: usize,
+    /// Devices with a cryptographic certificate pin.
+    pub paired_count: usize,
+    /// Total plugin override rows (global and per-device).
+    pub plugin_override_count: usize,
+    /// Total key-value setting rows.
+    pub setting_count: usize,
+    /// Whether a daemon identity record is present.
+    pub has_identity: bool,
+}
+
+/// Default file-size threshold (`2 MiB`) above which startup opens compact the
+/// embedded database in place to reclaim freelist pages.
+pub const AUTO_COMPACT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Embedded `redb` page cache budget (`512 KiB` instead of `redb`'s `1 GiB`
+/// default) to keep resident memory minimal for small device/plugin tables.
+const STORE_CACHE_BYTES: usize = 512 * 1024;
+
 /// Embedded state.
 pub struct Store {
     database: Database,
+    path: PathBuf,
 }
 
 impl Store {
@@ -176,10 +219,113 @@ impl Store {
     ///
     /// Fails when the database cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let database = Database::create(path)?;
-        let store = Self { database };
+        let path = path.as_ref().to_path_buf();
+        let database = Database::builder()
+            .set_cache_size(STORE_CACHE_BYTES)
+            .create(&path)?;
+        let store = Self { database, path };
         store.initialize()?;
         Ok(store)
+    }
+
+    /// Open or create a database file and compact it in place when its current
+    /// on-disk size exceeds `compact_threshold_bytes`.
+    ///
+    /// Returns `(store, compacted)` where `compacted` is `true` when the file
+    /// exceeded the threshold and `redb` reclaimed unused pages.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be opened, initialized, or compacted.
+    pub fn open_with_auto_compact(
+        path: impl AsRef<Path>,
+        compact_threshold_bytes: u64,
+    ) -> Result<(Self, bool)> {
+        let mut store = Self::open(path)?;
+        let file_bytes = std::fs::metadata(&store.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if file_bytes > compact_threshold_bytes {
+            let compacted = store.compact()?;
+            return Ok((store, compacted));
+        }
+        Ok((store, false))
+    }
+
+    /// Return the path to the backing `redb` database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read compact database statistics in one `redb` read transaction.
+    ///
+    /// No private keys, certificate bytes, or peer secrets are included.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read transaction or table scan fails.
+    pub fn stats(&self) -> Result<StoreStats> {
+        let read = self.database.begin_read()?;
+        let mut device_count = 0usize;
+        let mut paired_count = 0usize;
+        {
+            let table = read.open_table(DEVICES)?;
+            for entry in table.iter()? {
+                let (_, value) = entry?;
+                let device: DeviceRecord = serde_json::from_slice(value.value())?;
+                device_count += 1;
+                if device.certificate_fingerprint.is_some() {
+                    paired_count += 1;
+                }
+            }
+        }
+        let plugin_override_count = {
+            let table = read.open_table(PLUGIN_STATE)?;
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                let _ = entry?;
+                count += 1;
+            }
+            count
+        };
+        let setting_count = {
+            let table = read.open_table(SETTINGS)?;
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                let _ = entry?;
+                count += 1;
+            }
+            count
+        };
+        let has_identity = {
+            let table = read.open_table(IDENTITY)?;
+            let present = table.get(&1u8)?.is_some();
+            present
+        };
+        let file_bytes = std::fs::metadata(&self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Ok(StoreStats {
+            file_bytes,
+            device_count,
+            paired_count,
+            plugin_override_count,
+            setting_count,
+            has_identity,
+        })
+    }
+
+    /// Reclaim unused database pages in place when no other transaction holds
+    /// exclusive access. Returns `true` if compaction freed space.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `redb` cannot compact the database file.
+    pub fn compact(&mut self) -> Result<bool> {
+        self.database
+            .compact(redb::CompactionMode::Balanced)
+            .map_err(|error| StoreError::Data(format!("compaction failed: {error}")))
     }
 
     /// Create every table if it does not exist.
@@ -437,6 +583,118 @@ impl Store {
         format!("{device_id}\u{1f}{plugin}")
     }
 
+    fn global_plugin_key(plugin: &str) -> String {
+        format!("*\u{1f}{plugin}")
+    }
+
+    fn plugin_prefix_range(prefix: &str) -> (String, String) {
+        let start = format!("{prefix}\u{1f}");
+        let end = format!("{prefix}\u{20}");
+        (start, end)
+    }
+
+    /// List every paired (certificate-pinned) device in one read transaction,
+    /// sorted by device ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn paired_devices(&self) -> Result<Vec<DeviceRecord>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(DEVICES)?;
+        let mut paired = Vec::new();
+        for entry in table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            if device.certificate_fingerprint.is_some() {
+                paired.push(device);
+            }
+        }
+        paired.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(paired)
+    }
+
+    /// Read all paired devices, global/per-device plugin overrides, and
+    /// configurable daemon settings in a single `redb` read transaction using
+    /// B-tree prefix range scans on `PLUGIN_STATE`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn gui_state_snapshot(&self) -> Result<GuiStateSnapshot> {
+        let read = self.database.begin_read()?;
+        let devices_table = read.open_table(DEVICES)?;
+        let mut paired_devices = Vec::new();
+        for entry in devices_table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            if device.certificate_fingerprint.is_some() {
+                paired_devices.push(device);
+            }
+        }
+        paired_devices.sort_by(|left, right| left.id.cmp(&right.id));
+
+        let plugins_table = read.open_table(PLUGIN_STATE)?;
+        let (global_start, global_end) = Self::plugin_prefix_range("*");
+        let mut global_plugin_overrides = Vec::new();
+        for entry in plugins_table.range(global_start.as_str()..global_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(global_start.as_str()) {
+                global_plugin_overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+
+        let mut device_plugin_overrides = Vec::with_capacity(paired_devices.len());
+        for device in &paired_devices {
+            let (dev_start, dev_end) = Self::plugin_prefix_range(&device.id);
+            let mut overrides = Vec::new();
+            for entry in plugins_table.range(dev_start.as_str()..dev_end.as_str())? {
+                let (key, value) = entry?;
+                if let Some(plugin) = key.value().strip_prefix(dev_start.as_str()) {
+                    overrides.push((plugin.to_string(), value.value() != 0));
+                }
+            }
+            if !overrides.is_empty() {
+                device_plugin_overrides.push((device.id.clone(), overrides));
+            }
+        }
+
+        let settings_table = read.open_table(SETTINGS)?;
+        let configured_device_name = settings_table
+            .get("device_name")?
+            .map(|value| value.value().trim().to_string())
+            .filter(|value| !value.is_empty());
+        let configured_incoming_dir = settings_table
+            .get("incoming_dir")?
+            .map(|value| value.value().trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        Ok(GuiStateSnapshot {
+            paired_devices,
+            global_plugin_overrides,
+            device_plugin_overrides,
+            configured_device_name,
+            configured_incoming_dir,
+        })
+    }
+
+    /// List all stored device records sorted by device ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn devices(&self) -> Result<Vec<DeviceRecord>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(DEVICES)?;
+        let mut records = Vec::new();
+        for entry in table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            records.push(device);
+        }
+        Ok(records)
+    }
+
     /// Set per-device plugin enablement.
     ///
     /// # Errors
@@ -456,6 +714,24 @@ impl Store {
         Ok(())
     }
 
+    /// Clear a per-device plugin enablement override so it falls back to global
+    /// or registry defaults.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn clear_plugin_enabled(&self, device_id: &str, plugin: &str) -> Result<bool> {
+        let key = Self::plugin_key(device_id, plugin);
+        let write = self.database.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(PLUGIN_STATE)?;
+            let existed = table.remove(key.as_str())?.is_some();
+            existed
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
     /// Read per-device plugin enablement.
     ///
     /// # Errors
@@ -467,6 +743,153 @@ impl Store {
         let table = read.open_table(PLUGIN_STATE)?;
         let enabled = table.get(key.as_str())?.map(|value| value.value() != 0);
         Ok(enabled)
+    }
+
+    /// List all per-device plugin overrides for `device_id`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn device_plugin_overrides(&self, device_id: &str) -> Result<Vec<(String, bool)>> {
+        let (start, end) = Self::plugin_prefix_range(device_id);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let mut overrides = Vec::new();
+        for entry in table.range(start.as_str()..end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(start.as_str()) {
+                overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Read global default enablement for `plugin`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn global_plugin_enabled(&self, plugin: &str) -> Result<Option<bool>> {
+        let key = Self::global_plugin_key(plugin);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let enabled = table.get(key.as_str())?.map(|value| value.value() != 0);
+        Ok(enabled)
+    }
+
+    /// Set or clear global default enablement for `plugin`.
+    ///
+    /// Accepts `true`/`false` directly as well as `Some(bool)` or `None` (which
+    /// clears the global override).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn set_global_plugin_enabled(
+        &self,
+        plugin: &str,
+        enabled: impl Into<Option<bool>>,
+    ) -> Result<()> {
+        if plugin.is_empty() || plugin.chars().any(char::is_control) {
+            return Err(StoreError::Data("invalid plugin name".to_string()));
+        }
+        let key = Self::global_plugin_key(plugin);
+        let write = self.database.begin_write()?;
+        {
+            let mut table = write.open_table(PLUGIN_STATE)?;
+            match enabled.into() {
+                Some(flag) => {
+                    table.insert(key.as_str(), u8::from(flag))?;
+                }
+                None => {
+                    let _ = table.remove(key.as_str())?;
+                }
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// List all global plugin enablement overrides.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn global_plugin_overrides(&self) -> Result<Vec<(String, bool)>> {
+        let (start, end) = Self::plugin_prefix_range("*");
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let mut overrides = Vec::new();
+        for entry in table.range(start.as_str()..end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(start.as_str()) {
+                overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Resolve effective persisted enablement for `(device_id, plugin)`:
+    /// per-device override wins over global default, returning `None` when
+    /// neither is set.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn effective_plugin_enabled(&self, device_id: &str, plugin: &str) -> Result<Option<bool>> {
+        let device_key = Self::plugin_key(device_id, plugin);
+        let global_key = Self::global_plugin_key(plugin);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        if let Some(value) = table.get(device_key.as_str())? {
+            return Ok(Some(value.value() != 0));
+        }
+        let enabled = table
+            .get(global_key.as_str())?
+            .map(|value| value.value() != 0);
+        Ok(enabled)
+    }
+
+    /// Resolve all effective persisted plugin overrides for `device_id` across
+    /// `plugin_names` in one single `redb` read transaction (per-device override
+    /// takes precedence over global default).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn effective_plugin_overrides(
+        &self,
+        device_id: &str,
+        plugin_names: &[&'static str],
+    ) -> Result<Vec<(&'static str, bool)>> {
+        let (global_start, global_end) = Self::plugin_prefix_range("*");
+        let (dev_start, dev_end) = Self::plugin_prefix_range(device_id);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+
+        let mut global = std::collections::HashMap::new();
+        for entry in table.range(global_start.as_str()..global_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(global_start.as_str()) {
+                global.insert(plugin.to_string(), value.value() != 0);
+            }
+        }
+
+        let mut per_device = std::collections::HashMap::new();
+        for entry in table.range(dev_start.as_str()..dev_end.as_str())? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(dev_start.as_str()) {
+                per_device.insert(plugin.to_string(), value.value() != 0);
+            }
+        }
+
+        let mut overrides = Vec::new();
+        for &name in plugin_names {
+            if let Some(&enabled) = per_device.get(name).or_else(|| global.get(name)) {
+                overrides.push((name, enabled));
+            }
+        }
+        Ok(overrides)
     }
 
     /// Read a setting.
@@ -481,19 +904,60 @@ impl Store {
         Ok(setting)
     }
 
-    /// Write a setting.
+    /// Write or clear a setting.
+    ///
+    /// Accepts `"value"`, `Some("value")`, or `None` (which removes `key`).
     ///
     /// # Errors
     ///
     /// Fails when the write fails.
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+    pub fn set_setting<'a>(&self, key: &str, value: impl Into<Option<&'a str>>) -> Result<()> {
         let write = self.database.begin_write()?;
         {
             let mut table = write.open_table(SETTINGS)?;
-            table.insert(key, value)?;
+            match value.into() {
+                Some(val) => {
+                    table.insert(key, val)?;
+                }
+                None => {
+                    let _ = table.remove(key)?;
+                }
+            }
         }
         write.commit()?;
         Ok(())
+    }
+
+    /// Remove a setting by key, returning whether an entry existed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn remove_setting(&self, key: &str) -> Result<bool> {
+        let write = self.database.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(SETTINGS)?;
+            let existed = table.remove(key)?.is_some();
+            existed
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// List all stored `(key, value)` settings in sorted key order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn settings(&self) -> Result<Vec<(String, String)>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(SETTINGS)?;
+        let mut entries = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            entries.push((key.value().to_string(), value.value().to_string()));
+        }
+        Ok(entries)
     }
 
     /// Run a blocking store operation on the blocking pool.
@@ -609,6 +1073,42 @@ mod tests {
         assert_eq!(record.name, "Phone");
         assert_eq!(record.device_type, "phone");
         assert_eq!(record.last_seen, Some(1_700_000_100));
+    }
+
+    #[test]
+    fn paired_devices_and_gui_state_snapshot_read_in_single_txn() {
+        let (_directory, store) = test_store();
+        store.upsert_device(&device("b_dev", "Phone B")).unwrap();
+        store.upsert_device(&device("a_dev", "Phone A")).unwrap();
+        store.upsert_device(&device("u_dev", "Unpaired")).unwrap();
+        store.set_trusted("b_dev", Some([0xBB; 32])).unwrap();
+        store.set_trusted("a_dev", Some([0xAA; 32])).unwrap();
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store.set_plugin_enabled("a_dev", "ping", true).unwrap();
+        store.set_plugin_enabled("a_dev", "battery", false).unwrap();
+        store.set_setting("device_name", "Lab Box").unwrap();
+        store.set_setting("incoming_dir", "  /tmp/in  ").unwrap();
+
+        let paired = store.paired_devices().unwrap();
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].id, "a_dev");
+        assert_eq!(paired[1].id, "b_dev");
+
+        let snap = store.gui_state_snapshot().unwrap();
+        assert_eq!(snap.paired_devices, paired);
+        assert_eq!(
+            snap.global_plugin_overrides,
+            vec![("ping".to_string(), false)]
+        );
+        assert_eq!(
+            snap.device_plugin_overrides,
+            vec![(
+                "a_dev".to_string(),
+                vec![("battery".to_string(), false), ("ping".to_string(), true)]
+            )]
+        );
+        assert_eq!(snap.configured_device_name.as_deref(), Some("Lab Box"));
+        assert_eq!(snap.configured_incoming_dir.as_deref(), Some("/tmp/in"));
     }
 
     #[test]
@@ -960,13 +1460,79 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip() {
+    fn settings_round_trip_and_removal() {
         let (_directory, store) = test_store();
         assert_eq!(store.setting("device_id").unwrap(), None);
         store.set_setting("device_id", "abc").unwrap();
         assert_eq!(store.setting("device_id").unwrap().as_deref(), Some("abc"));
-        store.set_setting("device_id", "def").unwrap();
+        store.set_setting("device_id", Some("def")).unwrap();
         assert_eq!(store.setting("device_id").unwrap().as_deref(), Some("def"));
+        store.set_setting("device_name", "Workstation").unwrap();
+        assert_eq!(
+            store.settings().unwrap(),
+            vec![
+                ("device_id".to_string(), "def".to_string()),
+                ("device_name".to_string(), "Workstation".to_string()),
+            ]
+        );
+        store.set_setting("device_id", None).unwrap();
+        assert_eq!(store.setting("device_id").unwrap(), None);
+        assert!(store.remove_setting("device_name").unwrap());
+        assert!(!store.remove_setting("device_name").unwrap());
+        assert!(store.settings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn global_and_per_device_plugin_defaults_precedence() {
+        let (_directory, store) = test_store();
+        store.upsert_device(&device("dev1", "Phone")).unwrap();
+
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), None);
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            None
+        );
+
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store
+            .set_global_plugin_enabled("share", Some(true))
+            .unwrap();
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), Some(false));
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            store.global_plugin_overrides().unwrap(),
+            vec![("ping".to_string(), false), ("share".to_string(), true)]
+        );
+
+        // Per-device override takes precedence over global default.
+        store.set_plugin_enabled("dev1", "ping", true).unwrap();
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.device_plugin_overrides("dev1").unwrap(),
+            vec![("ping".to_string(), true)]
+        );
+
+        // Clearing per-device override falls back to global default.
+        assert!(store.clear_plugin_enabled("dev1", "ping").unwrap());
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(false)
+        );
+
+        // Clearing global override returns None.
+        store.set_global_plugin_enabled("ping", None).unwrap();
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), None);
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            None
+        );
+        assert!(store.set_global_plugin_enabled("", true).is_err());
     }
 
     #[tokio::test]
@@ -991,5 +1557,167 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.device("a").unwrap().unwrap().name, "Phone");
+    }
+
+    #[test]
+    fn store_reopens_recovers_and_compacts_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let mut dev = device("dev-paired", "Phone");
+            dev.paired = true;
+            dev.certificate_fingerprint = Some([7u8; 32]);
+            store.upsert_device(&dev).unwrap();
+            store
+                .set_global_plugin_enabled("ping", Some(false))
+                .unwrap();
+            store
+                .set_global_plugin_enabled("share", Some(true))
+                .unwrap();
+            store
+                .set_plugin_enabled("dev-paired", "ping", true)
+                .unwrap();
+
+            // Churn temporary settings + global overrides to create free pages.
+            for idx in 0..80 {
+                let id = format!("churn-{idx:03}");
+                store.set_setting(&id, "payload-data-padding").unwrap();
+                store.set_global_plugin_enabled(&id, Some(true)).unwrap();
+            }
+            for idx in 0..80 {
+                let id = format!("churn-{idx:03}");
+                store.set_setting(&id, None).unwrap();
+                store.set_global_plugin_enabled(&id, None).unwrap();
+            }
+        }
+
+        let mut reopened = Store::open(&path).unwrap();
+        let _compacted = reopened.compact().expect("compaction succeeds");
+
+        assert_eq!(reopened.paired_devices().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .effective_plugin_overrides("dev-paired", &["ping", "share", "battery"])
+                .unwrap(),
+            vec![("ping", true), ("share", true)]
+        );
+        assert_eq!(reopened.devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn store_concurrent_reads_and_writes_stay_consistent() {
+        let (_directory, store) = test_store();
+        let store = Arc::new(store);
+        let mut dev = device("dev-conc", "Phone");
+        dev.paired = true;
+        dev.certificate_fingerprint = Some([3u8; 32]);
+        store.upsert_device(&dev).unwrap();
+        store
+            .set_global_plugin_enabled("ping", Some(false))
+            .unwrap();
+
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            for idx in 0..40u32 {
+                let val = format!("Desktop-{idx}");
+                writer_store
+                    .set_setting("device_name", val.as_str())
+                    .unwrap();
+                writer_store
+                    .set_plugin_enabled("dev-conc", "ping", idx % 2 == 0)
+                    .unwrap();
+            }
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let reader_store = Arc::clone(&store);
+            readers.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let snap = reader_store.gui_state_snapshot().unwrap();
+                    assert_eq!(snap.paired_devices.len(), 1);
+                    assert_eq!(snap.paired_devices[0].id, "dev-conc");
+                    let eff = reader_store
+                        .effective_plugin_overrides("dev-conc", &["ping", "share"])
+                        .unwrap();
+                    assert_eq!(eff.len(), 1);
+                    assert_eq!(eff[0].0, "ping");
+                }
+            }));
+        }
+
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stats_reports_counts_and_file_size_in_one_txn() {
+        let (_directory, store) = test_store();
+        let initial = store.stats().unwrap();
+        assert!(initial.file_bytes > 0);
+        assert_eq!(initial.device_count, 0);
+        assert_eq!(initial.paired_count, 0);
+        assert_eq!(initial.plugin_override_count, 0);
+        assert_eq!(initial.setting_count, 0);
+        assert!(!initial.has_identity);
+
+        store.upsert_device(&device("paired-1", "Phone")).unwrap();
+        store.set_trusted("paired-1", Some([0x11; 32])).unwrap();
+        store
+            .upsert_device(&device("unpaired-1", "Tablet"))
+            .unwrap();
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store.set_plugin_enabled("paired-1", "ping", true).unwrap();
+        store.set_setting("device_name", "Workstation").unwrap();
+        store.set_identity(&identity_record()).unwrap();
+
+        let stats = store.stats().unwrap();
+        assert!(stats.file_bytes > 0);
+        assert_eq!(stats.device_count, 2);
+        assert_eq!(stats.paired_count, 1);
+        assert_eq!(stats.plugin_override_count, 2);
+        assert_eq!(stats.setting_count, 1);
+        assert!(stats.has_identity);
+    }
+
+    #[test]
+    fn open_with_auto_compact_respects_threshold_and_preserves_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_device(&device("keep-me", "Phone")).unwrap();
+            store.set_trusted("keep-me", Some([0x22; 32])).unwrap();
+            for idx in 0..40 {
+                let key = format!("temp-{idx:03}");
+                store.set_setting(&key, "padding-bytes-0123456789").unwrap();
+            }
+            for idx in 0..40 {
+                let key = format!("temp-{idx:03}");
+                store.set_setting(&key, None).unwrap();
+            }
+        }
+
+        // High threshold skips compaction cleanly.
+        {
+            let (store, compacted) =
+                Store::open_with_auto_compact(&path, u64::MAX).expect("open high threshold");
+            assert!(!compacted);
+            assert_eq!(store.stats().unwrap().paired_count, 1);
+        }
+
+        // Low threshold invokes compaction without losing persisted records.
+        {
+            let (store, _compacted) =
+                Store::open_with_auto_compact(&path, 1).expect("open low threshold");
+            let stats = store.stats().unwrap();
+            assert_eq!(stats.device_count, 1);
+            assert_eq!(stats.paired_count, 1);
+            assert_eq!(stats.setting_count, 0);
+            assert_eq!(store.device("keep-me").unwrap().unwrap().name, "Phone");
+        }
     }
 }

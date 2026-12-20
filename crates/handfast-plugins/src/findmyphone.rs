@@ -12,7 +12,8 @@
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta, PluginOutput,
+    Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
+    PluginOutput,
 };
 
 use crate::roster;
@@ -63,6 +64,22 @@ impl Plugin for FindMyPhonePlugin {
         Ok(PluginOutput::new())
     }
 
+    fn has_tick_work(&self) -> bool {
+        self.pending > 0
+    }
+
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.pending > 0 {
+            Some(std::time::Duration::ZERO)
+        } else {
+            None
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if self.pending == 0 {
             return Ok(PluginOutput::new());
@@ -80,6 +97,26 @@ impl Plugin for FindMyPhonePlugin {
             level: handfast_runtime::LogLevel::Info,
             message: format!("asked the peer to ring {rings} time(s)"),
         }))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::FindMyPhone => {
+                let packet = Packet::new(types::FINDMYPHONE_REQUEST, serde_json::json!({}))
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new()
+                    .with_packet(packet)
+                    .with_event(PluginEvent::Log {
+                        level: handfast_runtime::LogLevel::Info,
+                        message: "asked the peer to ring 1 time(s)".to_string(),
+                    }))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
     }
 }
 
@@ -148,6 +185,25 @@ mod tests {
             .all(|packet| packet.ptype == types::FINDMYPHONE_REQUEST));
         // The request body is empty upstream; a payload-free packet is the
         // whole wire format.
+        assert!(output.packets[0].body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbound_find_my_phone_action_emits_request_immediately() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = FindMyPhonePlugin::new();
+        let output = plugin
+            .on_action(&mut ctx, &PluginAction::FindMyPhone)
+            .await
+            .unwrap();
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].ptype, types::FINDMYPHONE_REQUEST);
         assert!(output.packets[0].body.is_empty());
     }
 }

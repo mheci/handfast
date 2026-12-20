@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Reliable share channel tests at the daemon boundary.
 //!
 //! These drive the public manager API with the independent testkit peer. The

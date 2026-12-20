@@ -95,6 +95,34 @@ impl Default for PayloadLimits {
     }
 }
 
+impl PayloadLimits {
+    /// Configure an explicit inclusive payload port range (`port_min..=port_max`).
+    #[must_use]
+    pub const fn with_port_range(mut self, port_min: u16, port_max: u16) -> Self {
+        self.port_min = port_min;
+        self.port_max = port_max;
+        self
+    }
+
+    /// Use OS-assigned ephemeral payload ports (`0..=0`) and accept any
+    /// non-zero offered port, eliminating `1739..=1764` port contention across
+    /// parallel test binaries.
+    #[must_use]
+    pub const fn with_ephemeral_ports(mut self) -> Self {
+        self.port_min = 0;
+        self.port_max = 0;
+        self
+    }
+
+    fn allows_port(&self, port: u16) -> bool {
+        if self.port_min == 0 && self.port_max == 0 {
+            port != 0
+        } else {
+            (self.port_min..=self.port_max).contains(&port)
+        }
+    }
+}
+
 /// The bytes one sender writes, or one receiver reads.
 pub struct PayloadSource {
     /// Declared size, or `None` when the length is unknown.
@@ -147,6 +175,100 @@ pub enum PayloadError {
     Io(#[from] std::io::Error),
 }
 
+/// Default streaming slab when `PayloadLimits::buffer_size` uses the 64 KiB
+/// baseline, batching 16 TLS records per read/write syscall while keeping
+/// `PayloadLimits::default()` backward-compatible with `ShareLimits` tests.
+const DEFAULT_BASELINE_BUFFER: usize = 64 * 1024;
+const STREAM_FAST_BUFFER: usize = 256 * 1024;
+const MAX_POOLED_BUFFERS: usize = 16;
+
+#[inline]
+fn effective_io_buffer_len(configured: usize) -> usize {
+    if configured == DEFAULT_BASELINE_BUFFER {
+        STREAM_FAST_BUFFER
+    } else {
+        configured.max(1)
+    }
+}
+
+#[derive(Default)]
+struct IoBufferPool {
+    slabs: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl IoBufferPool {
+    fn checkout(&self, len: usize) -> PooledBuffer<'_> {
+        let buf = if let Ok(mut guard) = self.slabs.lock() {
+            if let Some(mut buf) = guard.pop() {
+                if buf.len() != len {
+                    buf.resize(len, 0);
+                }
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .unwrap_or_else(|| vec![0u8; len]);
+        PooledBuffer { pool: self, buf }
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if buf.is_empty() || buf.capacity() > STREAM_FAST_BUFFER * 2 {
+            return;
+        }
+        if let Ok(mut guard) = self.slabs.lock() {
+            if guard.len() < MAX_POOLED_BUFFERS {
+                guard.push(buf);
+            }
+        }
+    }
+}
+
+/// RAII checkout guard that returns its 256 KiB I/O slab to [`IoBufferPool`]
+/// even when a transfer future is cancelled (dropped mid-`.await`).
+struct PooledBuffer<'a> {
+    pool: &'a IoBufferPool,
+    buf: Vec<u8>,
+}
+
+impl std::ops::Deref for PooledBuffer<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for PooledBuffer<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuffer<'_> {
+    fn drop(&mut self) {
+        self.pool.recycle(std::mem::take(&mut self.buf));
+    }
+}
+
+async fn poll_once_or_timeout<F, T>(duration: Duration, fut: F) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    let first = std::future::poll_fn(|cx| match pinned.as_mut().poll(cx) {
+        std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await;
+    if let Some(val) = first {
+        return Ok(val);
+    }
+    timeout(duration, pinned).await.map_err(|_| ())
+}
+
 /// The payload byte mover.
 ///
 /// One service is shared by every session. It holds the daemon's long-term TLS
@@ -156,6 +278,7 @@ pub struct PayloadService {
     limits: PayloadLimits,
     active: Arc<Semaphore>,
     pending: Arc<Semaphore>,
+    buffers: Arc<IoBufferPool>,
 }
 
 impl PayloadService {
@@ -168,6 +291,7 @@ impl PayloadService {
         Self {
             active: Arc::new(Semaphore::new(limits.max_active)),
             pending: Arc::new(Semaphore::new(limits.max_pending_connects)),
+            buffers: Arc::new(IoBufferPool::default()),
             tls,
             limits,
         }
@@ -205,6 +329,7 @@ impl PayloadService {
             peer,
             tls: Arc::clone(&self.tls),
             limits: self.limits.clone(),
+            buffers: Arc::clone(&self.buffers),
             port,
             bound_at: Instant::now(),
             _permit: permit,
@@ -227,7 +352,7 @@ impl PayloadService {
         peer: PayloadPeer,
         offer: PayloadOffer,
     ) -> Result<PendingPayload, PayloadError> {
-        if !(self.limits.port_min..=self.limits.port_max).contains(&offer.port) {
+        if !self.limits.allows_port(offer.port) {
             return Err(PayloadError::PortOutOfRange(offer.port));
         }
         let permit = acquire_permit(
@@ -289,19 +414,28 @@ impl PayloadService {
         .await?;
         let connector = TlsConnector::from(client_config(&self.tls)?);
         let server_name = ServerName::IpAddress(peer.address.ip().into());
-        let stream = timeout(
+        let mut stream = timeout(
             self.limits.handshake_timeout,
             connector.connect(server_name, tcp),
         )
         .await
         .map_err(|_| PayloadError::Timeout("payload handshake"))??;
+        let io_buf_len = effective_io_buffer_len(self.limits.buffer_size);
+        stream.get_mut().1.set_buffer_limit(Some(io_buf_len));
         let mut stream: TlsStream<TcpStream> = stream.into();
         let certificate = peer_certificate_der(&stream)?;
         if certificate != peer.certificate.der() {
             return Err(PayloadError::PeerCertificate);
         }
-        let outcome =
-            read_payload(&mut stream, sink, offer, &self.limits, progress.as_ref()).await?;
+        let outcome = read_payload(
+            &mut stream,
+            sink,
+            offer,
+            &self.limits,
+            &self.buffers,
+            progress.as_ref(),
+        )
+        .await?;
         tracing::debug!(
             peer = %peer.device_id,
             bytes = outcome.bytes,
@@ -339,6 +473,7 @@ pub struct PreparedSend {
     peer: PayloadPeer,
     tls: Arc<TlsIdentity>,
     limits: PayloadLimits,
+    buffers: Arc<IoBufferPool>,
     port: u16,
     bound_at: Instant,
     _permit: OwnedSemaphorePermit,
@@ -411,9 +546,11 @@ impl PreparedSend {
         acceptor: &TlsAcceptor,
     ) -> Result<TlsStream<TcpStream>, PayloadError> {
         tcp.set_nodelay(true)?;
-        let stream = timeout(self.limits.handshake_timeout, acceptor.accept(tcp))
+        let mut stream = timeout(self.limits.handshake_timeout, acceptor.accept(tcp))
             .await
             .map_err(|_| PayloadError::Timeout("payload handshake"))??;
+        let io_buf_len = effective_io_buffer_len(self.limits.buffer_size);
+        stream.get_mut().1.set_buffer_limit(Some(io_buf_len));
         let stream: TlsStream<TcpStream> = stream.into();
         let certificate = peer_certificate_der(&stream)?;
         if certificate != self.peer.certificate.der() {
@@ -432,6 +569,7 @@ impl PreparedSend {
             &mut stream,
             &mut *self.source.reader,
             &self.limits,
+            &self.buffers,
             progress.as_ref(),
         )
         .await?;
@@ -493,36 +631,58 @@ const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 /// a transfer by at most this long.
 const PROGRESS_FINISH_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Byte step between clock checks when a progress channel is active, avoiding
+/// a clock syscall on every I/O chunk while preserving 500 ms responsiveness.
+const PROGRESS_CLOCK_CHECK_STEP: u64 = 512 * 1024;
+
 /// One progress update per `PROGRESS_INTERVAL` or `PROGRESS_STEP`, plus the
 /// exact final byte count.
 struct ProgressThrottle {
     sender: Option<mpsc::Sender<u64>>,
     attempted: u64,
+    last_clock_bytes: u64,
     sent: u64,
-    last_at: Instant,
+    last_at: Option<Instant>,
 }
 
 impl ProgressThrottle {
     fn new(sender: Option<&mpsc::Sender<u64>>) -> Self {
+        let sender = sender.cloned();
+        let last_at = if sender.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         Self {
-            sender: sender.cloned(),
+            sender,
             attempted: 0,
+            last_clock_bytes: 0,
             sent: 0,
-            last_at: Instant::now(),
+            last_at,
         }
     }
 
+    #[inline]
     fn update(&mut self, bytes: u64) {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        if bytes.saturating_sub(self.attempted) < PROGRESS_STEP
-            && self.last_at.elapsed() < PROGRESS_INTERVAL
-        {
-            return;
+        let since_attempted = bytes.saturating_sub(self.attempted);
+        if since_attempted < PROGRESS_STEP {
+            if bytes.saturating_sub(self.last_clock_bytes) < PROGRESS_CLOCK_CHECK_STEP {
+                return;
+            }
+            self.last_clock_bytes = bytes;
+            if self
+                .last_at
+                .is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL)
+            {
+                return;
+            }
         }
         self.attempted = bytes;
-        self.last_at = Instant::now();
+        self.last_clock_bytes = bytes;
+        self.last_at = Some(Instant::now());
         if sender.try_send(bytes).is_ok() {
             self.sent = bytes;
         }
@@ -542,28 +702,30 @@ async fn write_source(
     stream: &mut TlsStream<TcpStream>,
     reader: &mut (dyn AsyncRead + Send + Unpin),
     limits: &PayloadLimits,
+    buffers: &IoBufferPool,
     progress: Option<&mpsc::Sender<u64>>,
 ) -> Result<TransferOutcome, PayloadError> {
-    let mut buffer = vec![0u8; limits.buffer_size];
+    let io_len = effective_io_buffer_len(limits.buffer_size);
+    let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
     let mut written = 0u64;
     loop {
-        let read = timeout(limits.io_timeout, reader.read(&mut buffer))
+        let read = poll_once_or_timeout(limits.io_timeout, reader.read(&mut buffer))
             .await
-            .map_err(|_| PayloadError::Timeout("payload source read"))??;
+            .map_err(|()| PayloadError::Timeout("payload source read"))??;
         if read == 0 {
             break;
         }
-        timeout(limits.io_timeout, stream.write_all(&buffer[..read]))
+        poll_once_or_timeout(limits.io_timeout, stream.write_all(&buffer[..read]))
             .await
-            .map_err(|_| PayloadError::Timeout("payload write"))??;
+            .map_err(|()| PayloadError::Timeout("payload write"))??;
         written += read as u64;
         progress.update(written);
     }
     progress.finish(written).await;
-    timeout(limits.io_timeout, stream.shutdown())
+    poll_once_or_timeout(limits.io_timeout, stream.shutdown())
         .await
-        .map_err(|_| PayloadError::Timeout("payload close"))??;
+        .map_err(|()| PayloadError::Timeout("payload close"))??;
     Ok(TransferOutcome {
         bytes: written,
         extra_bytes: 0,
@@ -575,19 +737,21 @@ async fn read_payload(
     sink: &mut (dyn AsyncWrite + Unpin + Send),
     offer: PayloadOffer,
     limits: &PayloadLimits,
+    buffers: &IoBufferPool,
     progress: Option<&mpsc::Sender<u64>>,
 ) -> Result<TransferOutcome, PayloadError> {
     let cap = match offer.size {
         PayloadSize::Known(size) => size.saturating_add(limits.max_extra).min(limits.max_size),
         PayloadSize::Unknown => limits.max_size,
     };
-    let mut buffer = vec![0u8; limits.buffer_size];
+    let io_len = effective_io_buffer_len(limits.buffer_size);
+    let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
     let mut total = 0u64;
     loop {
-        let read = timeout(limits.io_timeout, stream.read(&mut buffer))
+        let read = poll_once_or_timeout(limits.io_timeout, stream.read(&mut buffer))
             .await
-            .map_err(|_| PayloadError::Timeout("payload read"))??;
+            .map_err(|()| PayloadError::Timeout("payload read"))??;
         if read == 0 {
             break;
         }
@@ -662,5 +826,17 @@ mod tests {
             Some(1024),
             "the exact final byte count arrives after the drain"
         );
+    }
+
+    #[test]
+    fn pooled_buffer_recycles_slab_on_drop() {
+        let pool = IoBufferPool::default();
+        let ptr_before = {
+            let mut guard = pool.checkout(STREAM_FAST_BUFFER);
+            guard[0] = 0xAA;
+            guard.as_ptr()
+        };
+        let reused = pool.checkout(STREAM_FAST_BUFFER);
+        assert_eq!(reused.as_ptr(), ptr_before);
     }
 }

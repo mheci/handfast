@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use handfast_desktop::{KeyEvent, PointerAction, PointerButton, PointerEvent};
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory,
+    PluginMeta, PluginOutput,
 };
 use serde_json::{json, Value};
 
@@ -112,7 +112,7 @@ impl ShareInputDevicesRemotePlugin {
             return false;
         }
         let field = match button {
-            PointerButton::Left => "leftclick",
+            PointerButton::Left => "singleclick",
             PointerButton::Middle => "middleclick",
             PointerButton::Right => "rightclick",
         };
@@ -156,11 +156,19 @@ impl Plugin for ShareInputDevicesRemotePlugin {
         if packet.ptype != types::SHAREINPUTDEVICES {
             return Ok(PluginOutput::new());
         }
-        let Some(share) = packet.body.get("share").and_then(Value::as_bool) else {
-            return Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Warn,
-                message: "peer answered a share request without a share flag".to_string(),
-            }));
+        // Upstream releases capture via `releaseDeltax` / `releaseDeltay`;
+        // explicit `{"share": bool}` is also supported.
+        let released =
+            packet.body.contains_key("releaseDeltax") || packet.body.contains_key("releaseDeltay");
+        let share = match packet.body.get("share").and_then(Value::as_bool) {
+            Some(share) => share,
+            None if released => false,
+            None => {
+                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: "peer answered a share request without a share flag".to_string(),
+                }));
+            }
         };
         self.state = if share {
             ShareState::Granted
@@ -175,6 +183,35 @@ impl Plugin for ShareInputDevicesRemotePlugin {
                 "peer declined or stopped input sharing".to_string()
             },
         }))
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.state = ShareState::Idle;
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.input_share_granted = self.state == ShareState::Granted;
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::time::Duration::ZERO)
+        }
     }
 
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
@@ -208,14 +245,17 @@ impl PluginFactory for ShareInputDevicesRemoteFactory {
 #[must_use]
 pub fn body_for_pointer(event: PointerEvent) -> Option<Value> {
     match event.action {
-        PointerAction::Move | PointerAction::Scroll => {
-            Some(json!({ "dx": event.dx, "dy": event.dy }))
+        PointerAction::Move if event.scroll => {
+            Some(json!({ "dx": event.dx, "dy": event.dy, "scroll": true }))
         }
-        PointerAction::Click { button, .. } => {
-            let field = match button {
-                PointerButton::Left => "leftclick",
-                PointerButton::Middle => "middleclick",
-                PointerButton::Right => "rightclick",
+        PointerAction::Move => Some(json!({ "dx": event.dx, "dy": event.dy })),
+        PointerAction::Scroll => Some(json!({ "dx": event.dx, "dy": event.dy, "scroll": true })),
+        PointerAction::Click { button, count } => {
+            let field = match (button, count) {
+                (PointerButton::Left, count) if count >= 2 => "doubleclick",
+                (PointerButton::Left, _) => "singleclick",
+                (PointerButton::Middle, _) => "middleclick",
+                (PointerButton::Right, _) => "rightclick",
             };
             Some(json!({ field: true }))
         }
@@ -225,11 +265,40 @@ pub fn body_for_pointer(event: PointerEvent) -> Option<Value> {
     }
 }
 
-/// Convert a text key event into the mousepad body.
+fn insert_modifiers(
+    body: &mut serde_json::Map<String, Value>,
+    modifiers: handfast_desktop::Modifiers,
+) {
+    if modifiers.alt {
+        body.insert("alt".to_string(), Value::Bool(true));
+    }
+    if modifiers.ctrl {
+        body.insert("ctrl".to_string(), Value::Bool(true));
+    }
+    if modifiers.shift {
+        body.insert("shift".to_string(), Value::Bool(true));
+    }
+    if modifiers.sup {
+        body.insert("super".to_string(), Value::Bool(true));
+    }
+}
+
+/// Convert a key event into the mousepad body (`key` or `specialKey` plus modifiers).
 #[must_use]
 pub fn body_for_key(event: &KeyEvent) -> Option<Value> {
     match event {
-        KeyEvent::Text { text, .. } if !text.is_empty() => Some(json!({ "key": text })),
+        KeyEvent::Text { text, modifiers } if !text.is_empty() => {
+            let mut body = serde_json::Map::new();
+            body.insert("key".to_string(), Value::String(text.clone()));
+            insert_modifiers(&mut body, *modifiers);
+            Some(Value::Object(body))
+        }
+        KeyEvent::Special { code, modifiers } if (1..=32).contains(code) => {
+            let mut body = serde_json::Map::new();
+            body.insert("specialKey".to_string(), json!(*code));
+            insert_modifiers(&mut body, *modifiers);
+            Some(Value::Object(body))
+        }
         KeyEvent::Text { .. } | KeyEvent::Special { .. } => None,
     }
 }
@@ -393,6 +462,18 @@ mod tests {
             Some(json!({ "dx": 3.0, "dy": 4.0 }))
         );
         assert_eq!(
+            body_for_pointer(PointerEvent::scroll(0.0, -2.0)),
+            Some(json!({ "dx": 0.0, "dy": -2.0, "scroll": true }))
+        );
+        assert_eq!(
+            body_for_pointer(PointerEvent::click(PointerButton::Left, 1)),
+            Some(json!({ "singleclick": true }))
+        );
+        assert_eq!(
+            body_for_pointer(PointerEvent::click(PointerButton::Left, 2)),
+            Some(json!({ "doubleclick": true }))
+        );
+        assert_eq!(
             body_for_pointer(PointerEvent::click(PointerButton::Middle, 1)),
             Some(json!({ "middleclick": true }))
         );
@@ -412,12 +493,18 @@ mod tests {
     }
 
     #[test]
-    fn key_bodies_only_cover_typed_text() {
+    fn key_bodies_cover_typed_text_special_keys_and_modifiers() {
         let text = KeyEvent::Text {
             text: "hi".to_string(),
-            modifiers: Modifiers::default(),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
         };
-        assert_eq!(body_for_key(&text), Some(json!({ "key": "hi" })));
+        assert_eq!(
+            body_for_key(&text),
+            Some(json!({ "key": "hi", "ctrl": true }))
+        );
         let empty = KeyEvent::Text {
             text: String::new(),
             modifiers: Modifiers::default(),
@@ -425,7 +512,17 @@ mod tests {
         assert_eq!(body_for_key(&empty), None);
         assert_eq!(
             body_for_key(&KeyEvent::Special {
-                code: 1,
+                code: 12,
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                }
+            }),
+            Some(json!({ "specialKey": 12, "alt": true }))
+        );
+        assert_eq!(
+            body_for_key(&KeyEvent::Special {
+                code: 0,
                 modifiers: Modifiers::default()
             }),
             None

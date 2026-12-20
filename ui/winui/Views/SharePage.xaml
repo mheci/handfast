@@ -1,0 +1,261 @@
+<Page
+    x:Class="Handfast.WinUI.Views.SharePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls"
+    KeyDown="OnPageKeyDown">
+
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="OfflineEmptyCard"
+                Glyph="&#xE72D;"
+                Title="Daemon Not Running"
+                Description="Start the daemon to send files, share clipboard text, or open links on paired devices."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
+                <InfoBar
+                    x:Name="NoTargetWarningBar"
+                    IsOpen="False"
+                    IsClosable="False"
+                    Severity="Warning"
+                    Title="No Connected Device Selected"
+                    Message="Select a connected device in the top bar before sending files, text, or links." />
+
+                <!-- 1. Drag-and-Drop & Multi-File Picker Dropzone Card -->
+                <Border
+                    x:Name="DropzoneBorder"
+                    Style="{StaticResource FluentCardStyle}"
+                    Padding="24,24">
+                    <StackPanel HorizontalAlignment="Center" Spacing="10" MaxWidth="620">
+                        <Border
+                            Width="44"
+                            Height="44"
+                            CornerRadius="22"
+                            HorizontalAlignment="Center"
+                            Background="{ThemeResource HandfastTealMutedBgBrush}"
+                            BorderBrush="{ThemeResource HandfastTealBorderBrush}"
+                            BorderThickness="1.2">
+                            <FontIcon
+                                Glyph="&#xE898;"
+                                FontSize="19"
+                                Foreground="{ThemeResource HandfastTealBrush}"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+                        </Border>
+
+                        <TextBlock
+                            x:Name="DropzoneTitleText"
+                            Text="Drop Files Anywhere on Window"
+                            FontSize="16"
+                            FontWeight="SemiBold"
+                            TextWrapping="Wrap"
+                            HorizontalAlignment="Center"
+                            TextAlignment="Center" />
+
+                        <TextBlock
+                            x:Name="DropzoneSubtitleText"
+                            Text="Connect a paired device to send files over an encrypted local connection"
+                            Style="{StaticResource CaptionSecondaryTextStyle}"
+                            HorizontalAlignment="Center"
+                            TextAlignment="Center" />
+
+                        <StackPanel
+                            Orientation="Horizontal"
+                            Spacing="10"
+                            HorizontalAlignment="Center"
+                            Margin="0,6,0,0">
+                            <Button
+                                x:Name="BrowseFilesButton"
+                                Content="Choose Files..."
+                                AutomationProperties.Name="Choose files to send"
+                                ToolTipService.ToolTip="Pick one or more files to send"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Click="OnBrowseFilesClicked" />
+                            <Button
+                                x:Name="QuickPasteShareButton"
+                                Content="Quick-Share Clipboard"
+                                AutomationProperties.Name="Quick-share clipboard files, link, or text"
+                                ToolTipService.ToolTip="Send copied files, URL, or text from clipboard (Ctrl+V)"
+                                Click="OnQuickShareClipboardClicked" />
+                            <Button
+                                Content="Open Incoming Folder"
+                                AutomationProperties.Name="Open incoming downloads folder"
+                                ToolTipService.ToolTip="Open folder where received files are saved"
+                                Click="OnOpenIncomingClicked" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Responsive Two-Column Send Text & Open Link -->
+                <Grid x:Name="ShareColumnsGrid" ColumnSpacing="16" RowSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: Push Text or Clipboard -->
+                    <Border x:Name="PushTextCard" Grid.Column="0" Style="{StaticResource FluentCardStyle}">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Send Text or Clipboard" Style="{StaticResource CardTitleTextStyle}" />
+                                    <TextBlock
+                                        x:Name="PushTextSubText"
+                                        Text="Send plain text or clipboard snippets directly to your device"
+                                        Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                </StackPanel>
+                                <Button
+                                    Grid.Column="1"
+                                    Content="Paste Clipboard"
+                                    VerticalAlignment="Center"
+                                    Click="OnUseClipboardClicked" />
+                            </Grid>
+
+                            <TextBox
+                                x:Name="TextPayloadBox"
+                                AutomationProperties.Name="Plain text to send to device"
+                                AcceptsReturn="True"
+                                TextWrapping="Wrap"
+                                MinHeight="96"
+                                MaxHeight="160"
+                                PlaceholderText="Type or paste plain text to send..."
+                                TextChanged="OnTextPayloadChanged" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button
+                                    x:Name="SendTextButton"
+                                    Content="Send Text"
+                                    AutomationProperties.Name="Send plain text to selected device"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSendTextClicked" />
+                                <Button
+                                    x:Name="ClearTextButton"
+                                    Content="Clear"
+                                    AutomationProperties.Name="Clear plain text draft"
+                                    Visibility="Collapsed"
+                                    Click="OnClearTextClicked" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Right: Open URL on Peer -->
+                    <Border x:Name="OpenUrlCard" Grid.Column="1" Style="{StaticResource FluentCardStyle}">
+                        <StackPanel Spacing="12">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Open Link on Device" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    Text="Opens https://, http://, or mailto: links in the default app on your device"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+
+                            <TextBox
+                                x:Name="UrlPayloadBox"
+                                AutomationProperties.Name="Link URL to open on device"
+                                PlaceholderText="https://example.com or mailto:team@example.com"
+                                TextChanged="OnUrlPayloadChanged" />
+
+                            <TextBlock
+                                x:Name="UrlValidationText"
+                                Text="Link must start with https://, http://, or mailto:"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                Visibility="Collapsed" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button
+                                    x:Name="OpenUrlButton"
+                                    Content="Open Link"
+                                    AutomationProperties.Name="Open link URL on selected device"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnOpenUrlClicked" />
+                                <Button
+                                    x:Name="ClearUrlButton"
+                                    Content="Clear"
+                                    AutomationProperties.Name="Clear link URL draft"
+                                    Visibility="Collapsed"
+                                    Click="OnClearUrlClicked" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 3. In-Flight Payload Transfers -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Active Transfers" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock Text="Live progress for files currently streaming" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Button
+                                    x:Name="CancelBatchButton"
+                                    Content="Cancel Remaining"
+                                    AutomationProperties.Name="Cancel remaining queued outbound files"
+                                    ToolTipService.ToolTip="Stop sending remaining queued files in the current batch"
+                                    Visibility="Collapsed"
+                                    Click="OnCancelBatchClicked" />
+                                <controls:StatusPill x:Name="ActiveTransfersPill" Text="Idle" Tone="Neutral" ShowDot="False" />
+                            </StackPanel>
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="NoTransfersText"
+                            Text="No transfers currently in progress."
+                            Style="{StaticResource CaptionSecondaryTextStyle}" />
+
+                        <StackPanel x:Name="TransfersListPanel" Spacing="10" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 4. Session Outbound History -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Recent Outbound Transfers" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock x:Name="IncomingHintText" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <Button
+                                x:Name="ClearHistoryButton"
+                                Grid.Column="1"
+                                Content="Clear History"
+                                Visibility="Collapsed"
+                                Click="OnClearHistoryClicked" />
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="NoHistoryText"
+                            Text="Files sent from this window during the current session appear here."
+                            Style="{StaticResource CaptionSecondaryTextStyle}" />
+
+                        <StackPanel x:Name="HistoryListPanel" Spacing="8" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
-    echo "usage: $0 <version> <glibc-min> <label> <out-dir>" >&2
+    echo "usage: $0 <version> <glibc-min|auto> <label> <out-dir>" >&2
     exit 2
 fi
 
@@ -11,6 +11,19 @@ glibc=$2
 label=$3
 out=$4
 
+if [ ! -f target/release/handfast ]; then
+    echo "error: missing target/release/handfast; run 'cargo run -p xtask -- build' first" >&2
+    exit 1
+fi
+
+if [ "$glibc" = "auto" ]; then
+    glibc=$(dpkg-query -W -f='${Version}' libc6 | sed 's/^[0-9]*://; s/-.*//')
+    if [ -z "$glibc" ]; then
+        echo "error: failed to detect installed libc6 version via dpkg-query" >&2
+        exit 1
+    fi
+fi
+
 arch=$(dpkg --print-architecture)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -18,9 +31,13 @@ trap 'rm -rf "$root"' EXIT
 install -d "$root/DEBIAN" \
     "$root/usr/bin" \
     "$root/usr/lib/systemd/user" \
+    "$root/usr/share/applications" \
+    "$root/usr/share/icons/hicolor/scalable/apps" \
     "$root/usr/share/doc/handfast"
 install -m 0755 target/release/handfast "$root/usr/bin/handfast"
 install -m 0644 packaging/linux/handfast.service "$root/usr/lib/systemd/user/handfast.service"
+install -m 0644 packaging/linux/handfast.desktop "$root/usr/share/applications/handfast.desktop"
+install -m 0644 packaging/linux/handfast.svg "$root/usr/share/icons/hicolor/scalable/apps/handfast.svg"
 install -m 0644 README.md "$root/usr/share/doc/handfast/README.md"
 install -m 0644 LICENSE-MIT "$root/usr/share/doc/handfast/copyright"
 install -m 0644 THIRD-PARTY-NOTICES.md "$root/usr/share/doc/handfast/THIRD-PARTY-NOTICES.md"
@@ -34,6 +51,7 @@ Architecture: ${arch}
 Depends: libc6 (>= ${glibc}), libgcc-s1, libegl1, libgl1,
  libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6,
  libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Recommends: wl-clipboard | xclip, libnotify-bin, playerctl, wireplumber, xdotool, xdg-utils
 Conflicts: handfastd
 Replaces: handfastd
 Provides: handfastd

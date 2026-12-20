@@ -106,6 +106,7 @@ impl MockDesktop {
             telephony: Some(Arc::clone(&backend) as Arc<dyn Telephony>),
             contacts: Some(Arc::clone(&backend) as Arc<dyn Contacts>),
             display: Some(Arc::clone(&backend) as Arc<dyn Display>),
+            change_watch: None,
         };
         Self {
             state,

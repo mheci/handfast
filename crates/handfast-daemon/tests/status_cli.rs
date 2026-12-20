@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,12 +69,15 @@ fn sample_status() -> DaemonStatus {
             device_id: device_id(PEER),
             device_name: "Tablet".to_string(),
             fingerprint: "cd".repeat(32),
+            verification_key: Some("1A2B3C4D".to_string()),
         }],
         transfers: vec![TransferSummary {
             device_id: device_id(PEER),
             transfer_id: 7,
             bytes: 1024,
             total: Some(4096),
+            filename: Some("report.pdf".to_string()),
+            direction: Some("inbound".to_string()),
         }],
         truncated: false,
     }

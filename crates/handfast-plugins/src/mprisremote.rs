@@ -7,12 +7,13 @@
 //! owns the players, and the desktop only needs to remember what it was told.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, RemotePlayerTelemetry,
 };
 use serde_json::{json, Map, Value};
 
@@ -23,6 +24,9 @@ use crate::roster;
 /// MPRIS identities are short service suffixes. The cap keeps a hostile packet
 /// from filling the cache with one oversized key.
 const MAX_PLAYER_BYTES: usize = 256;
+const MAX_PLAYERS: usize = 32;
+const MAX_METADATA_BYTES: usize = 1024;
+const LOOP_STATUSES: &[&str] = &["None", "Track", "Playlist"];
 
 /// Transport actions the phone accepts, in wire spelling.
 const ACTIONS: &[&str] = &[
@@ -43,7 +47,7 @@ const ACTIONS: &[&str] = &[
 const MAX_SEEK_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What one `kdeconnect.mpris` packet told us about one player.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RemotePlayer {
     /// Whether the phone reports the player as playing.
     playing: bool,
@@ -51,12 +55,59 @@ struct RemotePlayer {
     title: Option<String>,
     /// Track artist, when the phone sent one.
     artist: Option<String>,
+    /// Track album, when the phone sent one.
+    album: Option<String>,
     /// Playback position, in milliseconds.
     position_ms: i64,
     /// Track length, in milliseconds.
     length_ms: i64,
     /// Player volume, 0-100.
     volume: Option<u8>,
+    /// Transport capability flags (defaulting to `true` when omitted by peer).
+    can_play: bool,
+    can_pause: bool,
+    can_go_next: bool,
+    can_go_previous: bool,
+    can_seek: bool,
+    loop_status: Option<String>,
+    shuffle: Option<bool>,
+}
+
+impl Default for RemotePlayer {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            title: None,
+            artist: None,
+            album: None,
+            position_ms: 0,
+            length_ms: 0,
+            volume: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            can_seek: true,
+            loop_status: None,
+            shuffle: None,
+        }
+    }
+}
+
+fn clean_metadata(raw: &str) -> String {
+    let bounded = if raw.len() <= MAX_METADATA_BYTES {
+        raw
+    } else {
+        let mut end = MAX_METADATA_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    };
+    bounded
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\t')
+        .collect()
 }
 
 impl RemotePlayer {
@@ -64,24 +115,57 @@ impl RemotePlayer {
     ///
     /// A packet is partial by design: the phone answers a `requestNowPlaying`
     /// with a subset of the fields, so absent keys keep the cached value.
+    /// `albumArtUrl` and `transferringAlbumArt` are intentionally not fetched
+    /// so untrusted remote URLs are never dialed automatically.
     fn merge(&mut self, body: &Map<String, Value>) {
         if let Some(playing) = body.get("isPlaying").and_then(Value::as_bool) {
             self.playing = playing;
         }
         if let Some(title) = body.get("title").and_then(Value::as_str) {
-            self.title = Some(title.to_string());
+            self.title = Some(clean_metadata(title));
         }
         if let Some(artist) = body.get("artist").and_then(Value::as_str) {
-            self.artist = Some(artist.to_string());
+            self.artist = Some(clean_metadata(artist));
         }
-        if let Some(position) = body.get("pos").and_then(Value::as_i64) {
-            self.position_ms = position.max(0);
+        if let Some(album) = body.get("album").and_then(Value::as_str) {
+            self.album = Some(clean_metadata(album));
         }
         if let Some(length) = body.get("length").and_then(Value::as_i64) {
             self.length_ms = length.max(0);
         }
+        if let Some(position) = body.get("pos").and_then(Value::as_i64) {
+            let clamped = position.max(0);
+            self.position_ms = if self.length_ms > 0 {
+                clamped.min(self.length_ms)
+            } else {
+                clamped
+            };
+        }
         if let Some(volume) = body.get("volume").and_then(Value::as_i64) {
             self.volume = Some(volume.clamp(0, 100) as u8);
+        }
+        if let Some(loop_status) = body.get("loopStatus").and_then(Value::as_str) {
+            if LOOP_STATUSES.contains(&loop_status) {
+                self.loop_status = Some(loop_status.to_string());
+            }
+        }
+        if let Some(shuffle) = body.get("shuffle").and_then(Value::as_bool) {
+            self.shuffle = Some(shuffle);
+        }
+        if let Some(can_play) = body.get("canPlay").and_then(Value::as_bool) {
+            self.can_play = can_play;
+        }
+        if let Some(can_pause) = body.get("canPause").and_then(Value::as_bool) {
+            self.can_pause = can_pause;
+        }
+        if let Some(can_next) = body.get("canGoNext").and_then(Value::as_bool) {
+            self.can_go_next = can_next;
+        }
+        if let Some(can_prev) = body.get("canGoPrevious").and_then(Value::as_bool) {
+            self.can_go_previous = can_prev;
+        }
+        if let Some(can_seek) = body.get("canSeek").and_then(Value::as_bool) {
+            self.can_seek = can_seek;
         }
     }
 }
@@ -99,6 +183,12 @@ enum Outgoing {
     Volume { player: String, volume: u8 },
     /// Jump one player forward or back by this many milliseconds.
     Seek { player: String, offset_ms: i64 },
+    /// Set one player's absolute playback position in milliseconds.
+    SetPosition { player: String, position_ms: i64 },
+    /// Set one player's loop status (`None`, `Track`, `Playlist`).
+    LoopStatus { player: String, status: String },
+    /// Set one player's shuffle mode.
+    Shuffle { player: String, shuffle: bool },
 }
 
 impl Outgoing {
@@ -114,6 +204,14 @@ impl Outgoing {
             Self::Action { player, action } => json!({ "player": player, "action": action }),
             Self::Volume { player, volume } => json!({ "player": player, "setVolume": volume }),
             Self::Seek { player, offset_ms } => json!({ "player": player, "Seek": offset_ms }),
+            Self::SetPosition {
+                player,
+                position_ms,
+            } => json!({ "player": player, "SetPosition": position_ms }),
+            Self::LoopStatus { player, status } => {
+                json!({ "player": player, "loopStatus": status })
+            }
+            Self::Shuffle { player, shuffle } => json!({ "player": player, "shuffle": shuffle }),
         };
         Packet::new(types::MPRIS_REQUEST, body)
             .map_err(|error| PluginError::InvalidPacket(error.to_string()))
@@ -258,6 +356,68 @@ impl MprisRemotePlugin {
         Ok(())
     }
 
+    /// Set one player's absolute playback position in milliseconds (`SetPosition`).
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unusable player name or a negative/out-of-range position.
+    pub fn set_position(&mut self, player: &str, position_ms: i64) -> Result<(), RemoteError> {
+        valid_player(player)?;
+        if !(0..=MAX_SEEK_MS).contains(&position_ms) {
+            return Err(RemoteError::InvalidSeek);
+        }
+        self.pending.push(Outgoing::SetPosition {
+            player: player.to_string(),
+            position_ms,
+        });
+        Ok(())
+    }
+
+    /// Set one player's MPRIS loop status (`"None"`, `"Track"`, or `"Playlist"`).
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unusable player name or an unrecognized loop status.
+    pub fn set_loop_status(&mut self, player: &str, status: &str) -> Result<(), RemoteError> {
+        valid_player(player)?;
+        if !LOOP_STATUSES.contains(&status) {
+            return Err(RemoteError::UnsupportedAction);
+        }
+        self.pending.push(Outgoing::LoopStatus {
+            player: player.to_string(),
+            status: status.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Set one player's shuffle flag.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the player name is unusable.
+    pub fn set_shuffle(&mut self, player: &str, shuffle: bool) -> Result<(), RemoteError> {
+        valid_player(player)?;
+        self.pending.push(Outgoing::Shuffle {
+            player: player.to_string(),
+            shuffle,
+        });
+        Ok(())
+    }
+
+    /// Cached loop status reported by the peer for `player`, if any.
+    #[must_use]
+    pub fn loop_status(&self, player: &str) -> Option<&str> {
+        self.players
+            .get(player)
+            .and_then(|p| p.loop_status.as_deref())
+    }
+
+    /// Cached shuffle state reported by the peer for `player`, if any.
+    #[must_use]
+    pub fn shuffle(&self, player: &str) -> Option<bool> {
+        self.players.get(player).and_then(|p| p.shuffle)
+    }
+
     /// Number of queued requests.
     #[must_use]
     pub fn pending(&self) -> usize {
@@ -270,7 +430,7 @@ impl MprisRemotePlugin {
         if let Some(list) = packet.body.get("playerList").and_then(Value::as_array) {
             let mut announced = BTreeSet::new();
             for name in list.iter().filter_map(Value::as_str) {
-                if valid_player(name).is_err() {
+                if valid_player(name).is_err() || announced.len() >= MAX_PLAYERS {
                     continue;
                 }
                 self.players.entry(name.to_string()).or_default();
@@ -290,6 +450,12 @@ impl MprisRemotePlugin {
                     message: "mpris state ignored: unusable player name".to_string(),
                 });
             }
+            if !self.players.contains_key(name) && self.players.len() >= MAX_PLAYERS {
+                return output.with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("mpris player cache limit of {MAX_PLAYERS} reached"),
+                });
+            }
             self.players
                 .entry(name.to_string())
                 .or_default()
@@ -303,6 +469,22 @@ impl MprisRemotePlugin {
 impl Plugin for MprisRemotePlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::MPRISREMOTE
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
     }
 
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
@@ -325,6 +507,126 @@ impl Plugin for MprisRemotePlugin {
             return Ok(PluginOutput::new());
         }
         Ok(self.apply(packet))
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.players.clear();
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.players = self
+            .players
+            .iter()
+            .map(|(name, player)| RemotePlayerTelemetry {
+                player: name.clone(),
+                title: player.title.clone(),
+                artist: player.artist.clone(),
+                album: player.album.clone(),
+                is_playing: player.playing,
+                pos_ms: player.position_ms,
+                length_ms: player.length_ms,
+                volume: player.volume,
+                can_play: player.can_play,
+                can_pause: player.can_pause,
+                can_go_next: player.can_go_next,
+                can_go_previous: player.can_go_previous,
+                can_seek: player.can_seek,
+                loop_status: player.loop_status.clone(),
+                shuffle: player.shuffle,
+            })
+            .collect();
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        let outgoing = match action {
+            PluginAction::MprisListPlayers => Outgoing::PlayerList,
+            PluginAction::MprisRequestNowPlaying { player } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::NowPlaying {
+                    player: player.clone(),
+                }
+            }
+            PluginAction::MprisControl { player, action } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                let Some(wire_action) = ACTIONS.iter().find(|known| **known == action.as_str())
+                else {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::UnsupportedAction.to_string(),
+                    ));
+                };
+                Outgoing::Action {
+                    player: player.clone(),
+                    action: (*wire_action).to_string(),
+                }
+            }
+            PluginAction::MprisSetVolume { player, volume } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::Volume {
+                    player: player.clone(),
+                    volume: (*volume).min(100),
+                }
+            }
+            PluginAction::MprisSeek { player, offset_ms } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if *offset_ms == 0 || offset_ms.unsigned_abs() > MAX_SEEK_MS as u64 {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::InvalidSeek.to_string(),
+                    ));
+                }
+                Outgoing::Seek {
+                    player: player.clone(),
+                    offset_ms: *offset_ms,
+                }
+            }
+            PluginAction::MprisSetPosition {
+                player,
+                position_ms,
+            } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if !(0..=MAX_SEEK_MS).contains(position_ms) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::InvalidSeek.to_string(),
+                    ));
+                }
+                Outgoing::SetPosition {
+                    player: player.clone(),
+                    position_ms: *position_ms,
+                }
+            }
+            PluginAction::MprisSetLoopStatus {
+                player,
+                loop_status,
+            } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if !LOOP_STATUSES.contains(&loop_status.as_str()) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::UnsupportedAction.to_string(),
+                    ));
+                }
+                Outgoing::LoopStatus {
+                    player: player.clone(),
+                    status: loop_status.clone(),
+                }
+            }
+            PluginAction::MprisSetShuffle { player, shuffle } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::Shuffle {
+                    player: player.clone(),
+                    shuffle: *shuffle,
+                }
+            }
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        Ok(PluginOutput::new().with_packet(outgoing.packet()?))
     }
 }
 
@@ -537,5 +839,227 @@ mod tests {
             Packet::from_body(types::MPRIS_REQUEST, &json!({ "requestPlayerList": true })).unwrap();
         assert!(feed(&mut plugin, &packet).await.packets.is_empty());
         assert!(plugin.players().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_action_emits_mpris_requests_immediately() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = MprisRemotePlugin::new();
+
+        let list = plugin
+            .on_action(&mut ctx, &PluginAction::MprisListPlayers)
+            .await
+            .unwrap();
+        assert_eq!(list.packets.len(), 1);
+        assert_eq!(list.packets[0].body["requestPlayerList"], json!(true));
+
+        let ctrl = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisControl {
+                    player: "vlc".to_string(),
+                    action: "PlayPause".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl.packets[0].body["player"], json!("vlc"));
+        assert_eq!(ctrl.packets[0].body["action"], json!("PlayPause"));
+
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisControl {
+                    player: "vlc".to_string(),
+                    action: "BadAction".to_string(),
+                },
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn set_position_loop_shuffle_album_art_clamping_and_player_cap_are_enforced() {
+        let mut plugin = MprisRemotePlugin::new();
+        feed(
+            &mut plugin,
+            &state_packet(json!({
+                "player": "Spotify",
+                "title": "Track\u{0000}One",
+                "length": 180_000,
+                "pos": 250_000,
+                "loopStatus": "Playlist",
+                "shuffle": true,
+                "albumArtUrl": "http://192.168.1.2:9999/cover.jpg",
+                "transferringAlbumArt": true,
+            })),
+        )
+        .await;
+
+        assert_eq!(plugin.loop_status("Spotify"), Some("Playlist"));
+        assert_eq!(plugin.shuffle("Spotify"), Some(true));
+        let sp = plugin.players.get("Spotify").unwrap();
+        assert_eq!(sp.title.as_deref(), Some("TrackOne"));
+        assert_eq!(sp.position_ms, 180_000, "pos is clamped to length");
+
+        // Invalid loopStatus is ignored on wire and rejected outbound.
+        feed(
+            &mut plugin,
+            &state_packet(json!({ "player": "Spotify", "loopStatus": "Forever" })),
+        )
+        .await;
+        assert_eq!(plugin.loop_status("Spotify"), Some("Playlist"));
+        assert!(plugin.set_loop_status("Spotify", "Forever").is_err());
+        assert!(plugin.set_position("Spotify", -1).is_err());
+
+        plugin.set_position("Spotify", 42_000).unwrap();
+        plugin.set_loop_status("Spotify", "Track").unwrap();
+        plugin.set_shuffle("Spotify", false).unwrap();
+        assert_eq!(plugin.next_tick_interval(), Some(Duration::ZERO));
+        let out = tick(&mut plugin).await;
+        assert_eq!(out.packets.len(), 3);
+        assert_eq!(out.packets[0].body["SetPosition"], json!(42_000));
+        assert_eq!(out.packets[1].body["loopStatus"], json!("Track"));
+        assert_eq!(out.packets[2].body["shuffle"], json!(false));
+        assert_eq!(plugin.next_tick_interval(), None);
+
+        // Player cache cap holds against unannounced player floods.
+        for i in 0..64 {
+            feed(
+                &mut plugin,
+                &state_packet(json!({ "player": format!("flood-{i}"), "isPlaying": false })),
+            )
+            .await;
+        }
+        assert_eq!(plugin.players().len(), MAX_PLAYERS);
+    }
+
+    #[tokio::test]
+    async fn on_action_and_telemetry_expose_set_position_loop_status_and_shuffle() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = MprisRemotePlugin::new();
+
+        // Verify exact serde wire representations for GUI/FFI interop.
+        let pos_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetPosition": { "player": "Spotify", "position_ms": 95_000 }
+        }))
+        .unwrap();
+        assert_eq!(pos_action.target_plugin(), "mprisremote");
+        let loop_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetLoopStatus": { "player": "Spotify", "loop_status": "Track" }
+        }))
+        .unwrap();
+        assert_eq!(loop_action.target_plugin(), "mprisremote");
+        let shuf_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetShuffle": { "player": "Spotify", "shuffle": true }
+        }))
+        .unwrap();
+        assert_eq!(shuf_action.target_plugin(), "mprisremote");
+
+        let pos_out = plugin.on_action(&mut ctx, &pos_action).await.unwrap();
+        assert_eq!(pos_out.packets[0].ptype, types::MPRIS_REQUEST);
+        assert_eq!(
+            pos_out.packets[0].body,
+            json!({ "player": "Spotify", "SetPosition": 95_000 })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        let loop_out = plugin.on_action(&mut ctx, &loop_action).await.unwrap();
+        assert_eq!(
+            loop_out.packets[0].body,
+            json!({ "player": "Spotify", "loopStatus": "Track" })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        let shuf_out = plugin.on_action(&mut ctx, &shuf_action).await.unwrap();
+        assert_eq!(
+            shuf_out.packets[0].body,
+            json!({ "player": "Spotify", "shuffle": true })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        // Invalid position and loop_status are rejected cleanly.
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisSetPosition {
+                    player: "Spotify".to_string(),
+                    position_ms: -1,
+                },
+            )
+            .await
+            .is_err());
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisSetLoopStatus {
+                    player: "Spotify".to_string(),
+                    loop_status: "Invalid".to_string(),
+                },
+            )
+            .await
+            .is_err());
+
+        // Inbound player state populates RemotePlayerTelemetry.{loop_status, shuffle}.
+        feed(
+            &mut plugin,
+            &state_packet(json!({
+                "player": "Spotify",
+                "title": "Solar Sailer",
+                "isPlaying": true,
+                "pos": 95_000,
+                "length": 162_000,
+                "loopStatus": "Track",
+                "shuffle": true,
+            })),
+        )
+        .await;
+        let mut tel = DeviceTelemetry::default();
+        plugin.telemetry(&mut tel);
+        assert_eq!(tel.players.len(), 1);
+        assert_eq!(tel.players[0].loop_status.as_deref(), Some("Track"));
+        assert_eq!(tel.players[0].shuffle, Some(true));
+
+        let serialized = serde_json::to_value(&tel.players[0]).unwrap();
+        assert_eq!(serialized["loop_status"], json!("Track"));
+        assert_eq!(serialized["shuffle"], json!(true));
+
+        // Backward-compatible `#[serde(default)]` when older payloads omit loop_status/shuffle.
+        let legacy: RemotePlayerTelemetry = serde_json::from_value(json!({
+            "player": "VLC",
+            "title": null,
+            "artist": null,
+            "album": null,
+            "is_playing": false,
+            "pos_ms": 0,
+            "length_ms": 0,
+            "volume": null,
+            "can_play": true,
+            "can_pause": true,
+            "can_go_next": true,
+            "can_go_previous": true,
+            "can_seek": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.loop_status, None);
+        assert_eq!(legacy.shuffle, None);
     }
 }

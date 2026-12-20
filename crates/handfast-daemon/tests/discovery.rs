@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -193,6 +195,7 @@ fn spawn_daemon(directory: &Path, tcp_port: u16) -> (Child, u16) {
         .arg(port.to_string())
         .arg("--tcp-port")
         .arg(tcp_port.to_string())
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .env("RUST_LOG", "error")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

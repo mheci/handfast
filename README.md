@@ -1,267 +1,277 @@
 # Handfast
 
-Clean-room, Rust-native KDE Connect implementation.
+Clean-room, Rust-native KDE Connect implementation targeting Linux and Windows
+desktops, designed for wire interoperability with the official **KDE Connect
+Android**, **iOS**, and **`kdeconnect-kde`** desktop clients.
 
-> **0.3.0 ships one binary.** `handfast` starts the daemon, talks to it, installs
-> its own autostart, updates itself and opens a window. `handfastd` and `hfctl`
-> are gone. The packages are `handfast`, `handfast-bin` and a per-user
-> `handfast-<version>-x64.msi`. See
-> [docs/releases/0.3.0.md](docs/releases/0.3.0.md) for the upgrade note.
+> **0.3.0 ships one Rust binary.** `handfast` runs the daemon, controls it over
+> a same-user IPC channel, installs per-user autostart, updates itself, and
+> launches the native desktop studio (WinUI 3 on Windows 11, `egui` on Linux
+> with `--features gui`). `handfastd` and `hfctl` are retired. See
+> [docs/releases/0.3.0.md](docs/releases/0.3.0.md) for upgrade notes.
+
+## Scope & Platform Support
+
+- **Linux desktop**: Full daemon, CLI, optional 8-workspace `egui` desktop
+  studio (with Enterprise Dark/Light/System themes, `gui.toml` preferences,
+  single-instance window activation, off-thread `zenity`/`kdialog` file/folder
+  dialogs, and graceful non-crashing tray fallback without C tray deps), systemd
+  user service, and desktop adapters via standard desktop tools (`wl-clipboard`/
+  `xclip`, `notify-send`/`gdbus`, `playerctl`, `wpctl`, `xdotool`, `loginctl`,
+  `systemd-inhibit`, `xdg-open`, `/sys/class/power_supply`, opt-in `mmcli`,
+  opt-in vCard directory).
+- **Windows desktop**: Full daemon, CLI, native **WinUI 3** 8-workspace desktop
+  studio (`ui/winui`, Windows App SDK 1.6, Mica/Acrylic backdrop, Fluent
+  `NavigationView`, zero `egui`/`eframe` compiled on Windows, wired to our
+  audited Rust stack via `handfast_daemon.dll`), embedded multi-size `.ico` and
+  `VERSIONINFO` resources, native Win32 `Shell_NotifyIconW` system tray with
+  dynamic state badges & right-click quick actions, close-to-tray,
+  single-instance window activation, `--minimized`/`--tray` startup, WinRT
+  `FileOpenPicker`/`FolderPicker`, Task Scheduler logon service, per-user MSI,
+  protected file/pipe DACLs, and native Win32/WinRT desktop adapters for
+  **Battery** (`GetSystemPowerStatus`), **Clipboard** (`CF_UNICODETEXT`),
+  **Notifications** (WinRT Toast), **Shell** (`http`/`https` via
+  `ShellExecuteW`), **Screensaver Inhibit** (`SetThreadExecutionState`),
+  **Workstation Lock** (`LockWorkStation`), and **Remote Input** (`SendInput`).
+  - *Remaining Windows gaps*: Media control (`mpriscontrol`/`pausemusic`),
+    System Volume (`systemvolume`), ModemManager telephony (`mmtelephony`),
+    Virtual Monitor (`virtualmonitor`), and Presenter overlay (`presenter`) are
+    not yet implemented natively on Windows and are not advertised there.
+- **Android / iOS**: Handfast does **not** include an in-repo mobile app; it
+  targets wire protocol v7/v8 interoperability with the official KDE Connect
+  Android and iOS apps.
+- **macOS**: Not targeted yet.
+- **Verification boundary**: All 31 plugin wire contracts, TLS 1.2/1.3 ECDSA &
+  RSA handshakes, pairing v7/v8 state machine, and payload transfers are
+  verified automatically in CI against the independent `handfast-testkit` peer.
+  End-to-end verification against live official Android and `kdeconnect-kde`
+  hardware is manual and tracked in [docs/INTEROP.md](docs/INTEROP.md).
 
 ## Install
 
-The 0.3.0 packages are attached to the GitHub release.
+Packages are attached to GitHub releases:
 
-Windows 11, x64:
+- **Windows 11 (x64)**: `handfast-0.3.0-x64.msi` (per-user install to
+  `%LOCALAPPDATA%\Handfast`, state in `%LOCALAPPDATA%\handfast`, self-contained
+  WinUI 3 desktop studio, Start Menu shortcut with AUMID, Add/Remove Programs
+  branding, automatic logon daemon Task Scheduler task + WinUI 3 system tray
+  autostart in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and
+  immediate post-install daemon start).
+  - Silent install without logon autostart:
+    ```powershell
+    msiexec /i handfast-0.3.0-x64.msi /qn ENABLE_AUTOSTART=0
+    ```
+  - After install, run `handfast service install` once to print the elevated
+    private-network firewall commands (UDP 1716 and TCP 1716-1764).
+- **Debian 13 (Trixie, latest Debian Stable, amd64)**:
+  ```sh
+  sudo apt install ./handfast_0.3.0_debian13_amd64.deb
+  systemctl --user enable --now handfast
+  ```
+- **Debian 12 (Bookworm, amd64)**:
+  ```sh
+  sudo apt install ./handfast_0.3.0_debian12_amd64.deb
+  systemctl --user enable --now handfast
+  ```
+- **Ubuntu 26.04 LTS / Ubuntu 24.04 LTS (amd64)**:
+  ```sh
+  sudo apt install ./handfast_0.3.0_ubuntu26.04_amd64.deb
+  # or ./handfast_0.3.0_ubuntu24.04_amd64.deb on Ubuntu 24.04 LTS
+  systemctl --user enable --now handfast
+  ```
+- **Fedora (x86_64)**:
+  ```sh
+  sudo dnf install ./handfast-0.3.0-1.fedora.x86_64.rpm
+  systemctl --user enable --now handfast
+  ```
+- **Arch Linux (x86_64)**:
+  ```sh
+  sudo pacman -U handfast-bin-0.3.0-1-x86_64.pkg.tar.zst
+  systemctl --user enable --now handfast
+  ```
+- **NixOS / Nix Flakes (`x86_64-linux` & `aarch64-linux`)**:
+  ```sh
+  nix run github:mheci/handfast
+  ```
+  Or enable declaratively in your NixOS flake (`nixosModules.handfast`, opening
+  UDP 1716 / TCP 1716-1764 and configuring desktop tools + user systemd unit) or
+  Home Manager (`homeManagerModules.handfast`):
+  ```nix
+  {
+    inputs.handfast.url = "github:mheci/handfast";
+    # In your NixOS configuration:
+    imports = [ inputs.handfast.nixosModules.handfast ];
+    services.handfast = {
+      enable = true;
+      openFirewall = true;
+      autostart = true;
+      withDesktopTools = true;
+    };
+  }
+  ```
 
-```text
-handfast-0.3.0-x64.msi
-```
+Linux state lives in `$XDG_DATA_HOME/handfast` (default
+`~/.local/share/handfast`); Windows state lives in `%LOCALAPPDATA%\handfast`.
+Pass `--data-dir <path>` on any subcommand to override it.
 
-Open the MSI. It installs per user to `%LOCALAPPDATA%\Handfast`, adds a Start
-Menu shortcut named `Handfast` that runs `handfast gui`, and writes state to
-`%LOCALAPPDATA%\handfast`. The 0.3.0 MSI is signed when the Windows signing
-secrets are configured. The MSI registers the logon task with
-`handfast service install` and removes it on uninstall. Run
-`handfast service install` once after the install to print the administrator
-command for the firewall rule: a per-user install cannot add the rule itself.
-
-Debian 12, amd64:
+## CLI Reference
 
 ```sh
-sudo apt install ./handfast_0.3.0_debian12_amd64.deb
-systemctl --user enable --now handfast
-```
-
-Ubuntu 24.04, amd64:
-
-```sh
-sudo apt install ./handfast_0.3.0_ubuntu24.04_amd64.deb
-systemctl --user enable --now handfast
-```
-
-Arch Linux, x86_64:
-
-```sh
-sudo pacman -U handfast-bin-0.3.0-1-x86_64.pkg.tar.zst
-systemctl --user enable --now handfast
-```
-
-The Linux packages install `/usr/bin/handfast` and the systemd user unit at
-`/usr/lib/systemd/user/handfast.service`. The deb carries `Conflicts`,
-`Replaces` and `Provides: handfastd`; the Arch package carries
-`conflicts=('handfastd-bin')` and `replaces=('handfastd-bin')`. They upgrade a
-0.2.0 install in one step.
-
-Run the same binary for every job:
-
-```sh
-handfast daemon            # run the daemon
-handfast gui               # open the window
-handfast status [--json]   # print the running daemon's status
-handfast identity          # print this device's identity packet
-handfast share --device <id> <path>
-handfast pair --accept|--reject <id>
+handfast daemon                                     # run the daemon
+handfast gui [--minimized|--tray]                   # open the desktop studio (or start in tray; requires --features gui)
+handfast status [--json]                            # inspect daemon, devices, pending pairings & transfers
+handfast doctor [--json] [--compact-store]          # run local health checks (daemon, store, ACLs, firewall, autostart)
+handfast identity                                   # print this device's identity packet
+handfast pair --accept <id> | --reject <id>         # answer an incoming pairing request
+handfast pair --request <id> | --unpair <id>        # initiate pairing (prints 8-char SAS key) or unpair
+handfast share --device <id> <path>                 # send a local file over payload TLS
+handfast share --device <id> --text <text>          # send text to the peer clipboard
+handfast share --device <id> --url <url>            # send an http/https/mailto URL
+handfast ping --device <id> [--message <msg>]       # send a ping
+handfast ring --device <id>                         # ring the remote device (alias: findmyphone)
+handfast remote --device <id> <action>              # mpris-*, command, volume, mute, sftp, contacts-sync
 handfast service install|uninstall|start|stop|status
 handfast update check|apply
 handfast version
 ```
 
-`handfast service install` writes a unit or task for the current binary, which
-is what a portable install under `~/.local/bin` needs. A packaged install
-already has the unit; enable it with `systemctl --user enable --now handfast`.
+## Build from Source
 
-Linux state lives in `$XDG_DATA_HOME/handfast`, or
-`~/.local/share/handfast` when `XDG_DATA_HOME` is unset. Use `--data-dir` to
-override it.
-
-## Build from source
-
-Requires Rust 1.90 or newer.
+Requires **Rust 1.95 or newer** (`eframe 0.38.1` requires Rust 1.95 for
+`--features gui`; headless crates require 1.90+).
 
 ```sh
 cargo build --workspace
-cargo build -p handfast-daemon --features gui   # with the window
-cargo test --workspace
+cargo build -p handfast-daemon --features gui       # with the egui window
+cargo test --workspace --all-targets
+cargo test -p handfast-daemon --features gui --lib
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p handfast-daemon --features gui --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo run -p handfast-testkit -- self-test
-cargo run -p xtask -- build                     # release build with the GUI
+cargo run -p handfast-testkit -- tls-self-test
+cargo run -p handfast-testkit -- payload-self-test
+cargo run -p xtask -- build                         # release build with GUI
 ```
 
-A plain `cargo build` is the headless build. The `gui` feature needs the X11 and
-Wayland development packages on Linux; the `gui` CI job installs
-`libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
+On Linux, building `--features gui` requires X11/Wayland/OpenGL development
+headers: `libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
 
-## What works
+On Windows, the desktop GUI is a native **WinUI 3** app (`ui/winui/Handfast.WinUI.csproj`,
+built with `.NET 10 SDK` + `Microsoft.WindowsAppSDK 1.6` and `Windows SDK 10.0.26100.0`).
+Rust `--features gui` compiles **zero** `eframe`/`egui` dependencies on Windows
+and exports `handfast_daemon.dll` (C-ABI JSON bridge) alongside `handfast.exe`;
+`cargo run -p xtask -- build` compiles both Rust artifacts and publishes the
+WinUI 3 desktop bundle into `target/release/winui/`.
 
-- One `handfast` binary with `daemon`, `gui`, `status`, `identity`, `share`,
-  `pair`, `service`, `update` and `version` subcommands, and a global
-  `--data-dir`.
-- Packet framing: one UTF-8 JSON line per packet, 1 MiB hard limit. The local
-  control channel keeps its 4-byte length frame and 64 KiB cap.
-- Packet validation: namespaced type, object body, payload fields that appear
-  together, payload size bounds.
-- Identity and capabilities: protocol 8 parsing, device ID and name
-  validation, control and bidi character removal.
-- Pairing state machine with request timestamps, clock skew and thirty-second
-  expiry, driven by the daemon prompt.
-- TLS link: ECDSA P-256 certificate with CN equal to the device ID, TLS 1.2
-  and TLS 1.3, mutual client certificates, certificate pinning, protocol-8
-  plaintext and encrypted identity correlation, keepalive and bounded
-  handshakes.
-- Link manager: 42 unpaired links, inbound per-IP rate limit, peer expiry,
-  last-successful-handshake duplicate resolution, backoff and shutdown.
-- Daemon pairing prompt: the terminal prompt prints the peer name, device ID
-  and certificate fingerprint, pins on `y` and writes no pin on reject. The same
-  prompt answers from the window or `handfast pair --accept|--reject <id>`, so a
-  daemon started by the autostart service still pairs. The first answer wins and
-  a closed link cancels the prompt.
-- Plugin runtime: registry, per-device host, five-second timeout, panic
-  isolation and permanent disable after a failure.
-- Plugin roster: all 31 KDE Connect plugins are listed and 13 are implemented:
-  battery, clipboard, connectivity report, find this device, lock device, MPRIS
-  control, notifications, pause music, ping, presenter, screensaver inhibit,
-  share and system volume.
-- Share and file transfer over the second TLS connection, both directions, with
-  a safe incoming folder, no-clobber names and a bounded extra-bytes policy.
-- State store: redb tables for devices, per-device plugin state, settings and
-  the daemon TLS identity. Trust and pairing updates are atomic.
-- Independent testkit with TLS 1.2 and 1.3 peers, golden vectors and four fuzz
-  targets.
-- `handfast identity`, `handfast status [--json]` and a stable, persisted device
-  ID and certificate.
-- UDP discovery in `handfast daemon`: identity announcements, peer receive and
-  device persistence. A peer that announces this daemon's own ID is ignored.
-- Per-user autostart: `handfast service install` writes a systemd user unit or a
-  Task Scheduler logon task, starts the daemon and reports a missing Windows
-  firewall rule.
-- Self-update: `handfast update check` reads the latest release, and
-  `handfast update apply` verifies `SHA256SUMS`, checks Authenticode on Windows
-  and replaces the running binary atomically.
-- The `gui` feature: an `egui` window that starts, stops and reports the daemon
-  over the control channel, and answers pairing requests with the peer name,
-  device ID and fingerprint.
+Daemon integration tests automatically set `HANDFAST_HEADLESS_DESKTOP=1` so
+running `cargo test` never opens host browser tabs, modifies your clipboard, or
+displays OS notifications.
 
-Not wired yet:
+## Desktop Studio (`handfast gui`)
 
-- 18 of the 31 plugins.
-- Windows and macOS desktop backends. The adapter traits leave room for them,
-  but v2 ships Linux only.
-- The real Android and desktop interop run. The checklist is in
-  [docs/INTEROP.md](docs/INTEROP.md); it is the P1 exit gate.
+- **Windows**: Native **WinUI 3** Fluent desktop studio (`Handfast.WinUI.exe`,
+  Mica backdrop, `NavigationView`, `InfoBadge`, `InfoBar`, WinRT `FileOpenPicker`
+  / `FolderPicker` & `StorageFile` drag-and-drop), launched automatically by
+  `handfast` or `handfast gui [--minimized|--tray]`.
+- **Linux**: Native Rust `egui`/`eframe` desktop studio behind `--features gui`.
 
-`handfast daemon` announces its identity over UDP discovery on port 1716, binds
-a TCP port in 1716-1764, accepts or dials peers, runs the TLS link and pairing
-prompt, serves share and the implemented plugins, and persists discovered and
-authenticated devices until it stops.
+Both desktop studios provide the same 8-workspace control center with keyboard
+shortcuts (`Ctrl+1..8`, `Ctrl+R`) and persistent `gui.toml` preferences
+(Dark / Light / Follow System theme, close-to-tray, start minimized, polling
+cadence, and touchpad sensitivity):
+
+1. **Overview**: Daemon KPIs, local TLS identity & SHA-256 fingerprint copy,
+   connected device telemetry cards (battery gauge, dual-SIM signal bars, quick
+   actions), and host adapter coverage across all 31 plugins.
+2. **Devices & Pairing**: Incoming pairing approval with 8-character SAS
+   verification key, paired device directory (ping/ring/two-step unpair), and
+   nearby unpaired discovery.
+3. **Share & Transfers**: Window-wide drag-and-drop multi-file, folder, URL, and
+   text dropzone, native off-thread OS file picker, clipboard/text push, URL
+   launcher, and live transfer progress with per-transfer cancellation.
+4. **Notifications & SMS**: Mirrored phone notifications (dismiss, actions,
+   inline reply) and virtualized SMS thread browsing with contact name
+   resolution, attachment download, and composer.
+5. **Media, Volume, Commands, SFTP & Contacts**: MPRIS playback deck (with seek,
+   loop status, and shuffle controls), remote volume sinks, remote command
+   triggers, on-demand SFTP browser/credentials (ephemeral passwords fetched
+   only when requested), and searchable vCard contacts.
+6. **Remote Input & Presentation**: Sub-pixel virtual touchpad (move/click/
+   scroll), laser presenter mode, remote keyboard with modifiers & special keys,
+   and remote device lock.
+7. **Features & Plugins (All 31 Plugins)**: Global defaults and per-device
+   hot-toggles (online or offline), host adapter diagnostics, and expandable
+   wire packet capability inspector.
+8. **Settings, Service, Firewall, Updates & Logs**: Visual `plugins.toml` and
+   device/incoming-folder editor, `gui.toml` preferences, autostart & firewall
+   diagnostics, one-click redacted diagnostics report (`handfast doctor`),
+   verified GitHub updater, and bounded live `handfast.log` tailer.
+
+On Windows, `handfast gui` runs with a native `Shell_NotifyIconW` system tray
+icon (dynamic Connected / Idle / Attention / Stopped badges, right-click menu,
+Explorer restart recovery), close-to-tray, single-instance window activation,
+and zero-XAML cold start under `handfast gui --minimized` (`--tray`) until the
+first window open. On Linux, single-instance activation and off-thread
+`zenity`/`kdialog` pickers are supported while native system tray integration
+degrades gracefully without extra C tray dependencies.
+
+## Setup & Troubleshooting
+
+- **Peers not discovered on Windows**: A per-user MSI cannot add Windows
+  Firewall rules. Run `handfast service install` to print the two elevated
+  `netsh` commands for private networks (`UDP 1716` and `TCP 1716-1764`).
+- **Peers not discovered on Linux**: Allow `1716/udp` and `1716:1764/tcp` on
+  your LAN interface (for example, `sudo ufw allow 1716/udp && sudo ufw allow 1716:1764/tcp`).
+- **Optional plugins (`runcommand`, `sendnotifications`, `contacts`,
+  `mmtelephony`)**: Disabled/inert by default until configured in
+  `plugins.toml` next to `state.db` (or `--config-file`). See
+  [docs/PARITY.md](docs/PARITY.md#configuration).
+- **Verifying pairing codes**: Compare the 8-character uppercase hex
+  `verificationKey` shown by Handfast (terminal prompt, `handfast status`,
+  `handfast pair --request`, or `handfast gui`) against the key shown on
+  Android or `kdeconnect-kde` before accepting.
 
 ## Architecture
 
 | Crate | Responsibility |
 | --- | --- |
-| `handfast-proto` | Packet model, framing, identity, capabilities, pairing bodies |
-| `handfast-net` | UDP discovery, TLS links, link manager, pairing state machine |
-| `handfast-runtime` | Plugin trait, registry, per-device host, supervision |
-| `handfast-plugins` | 31-plugin roster and the implemented plugins |
-| `handfast-desktop` | Desktop adapter traits and the mock backend |
-| `handfast-store` | redb state, settings and migrations |
-| `handfast-testkit` | Independent wire peer, TLS peers, golden vectors and self-test |
-| `handfast-daemon` | The `handfast` binary, daemon composition root and control client |
-| `xtask` | Local fmt, clippy, test, build, packaging and checksum tasks |
-| `fuzz` | Separate cargo-fuzz workspace for the frame and permissive parsers |
-
-The v1 implementation is archived at tag `v1-archive`. No v1 source is copied
-into v2. Protocol behavior is re-derived from the KDE Connect protocol and the
-official client behavior.
-
-## Protocol target
-
-- KDE Connect protocol version 8.
-- One UTF-8 JSON line per LAN link packet, 1 MiB hard limit. The local control
-  channel uses a 4-byte big-endian length frame.
-- UDP discovery on port 1716.
-- TCP control links in the 1716-1764 range. Payload transfer uses a second
-  connection to the port announced in `payloadTransferInfo.port`.
-- TLS 1.2 and TLS 1.3 with certificate pinning, CN equal to the device ID and
-  protocol-8 identity re-exchange.
-
-The target is wire compatibility with the official KDE Connect Android and iOS
-apps, and behavioral parity with the 31 plugins shipped by `kdeconnect-kde`.
+| `handfast-proto` | Packet model (`Packet.id` int/string + monotonic ms IDs), framing, identity, capabilities, pairing bodies |
+| `handfast-net` | UDP discovery (with subnet directed broadcasts & Windows `SIO_UDP_CONNRESET` handling), TLS 1.2/1.3 links, link manager, v7/v8 `PairingSession` & 8-char `verificationKey`, payload TLS |
+| `handfast-runtime` | Plugin trait (`on_connect`/`on_packet`/`on_tick`/`on_action`/`on_disconnect`), registry, per-device `DeviceHost`, supervision |
+| `handfast-plugins` | All 31 KDE Connect plugin wire contracts and roster |
+| `handfast-desktop` | Desktop adapter traits, `LocalFiles`, `winacl`, mock backend, Linux backends, native Windows Win32/WinRT backends |
+| `handfast-store` | `redb` ACID store for identity, device pins, per-device plugin enablement, and migrations |
+| `handfast-testkit` | Independent wire/TLS/payload peer, 44 golden vectors, and self-test CLI |
+| `handfast-daemon` | `handfast` binary + `handfast_daemon.dll` C-ABI FFI bridge, daemon composition root, control IPC, CLI, service manager, updater, Linux `egui` GUI (`cfg(not(windows))`), Windows WinUI 3 launcher |
+| `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 1.6, `.NET 10`, C#/XAML) 8-workspace Fluent desktop studio calling `handfast_daemon.dll` |
+| `xtask` | Format, lint, test, build, version bumping (`bump-version`), packaging (`.deb`, `.rpm`, `.pkg.tar.zst`, `.msi`, portable), and `SHA256SUMS` tasks |
+| `fuzz` | Separate `cargo-fuzz` workspace with 6 fuzz targets (`frame_decode`, `control_frame`, `identity_json`, `identity_hello_json`, `discovery_announcement_json`, `share_request`) |
 
 ## Security
 
-- The workspace denies `unsafe_code`.
-- Frame size, payload size and packet structure are validated before use.
-- Peer-provided device names are stripped of control and bidi characters.
-- A peer certificate must have exactly one CN equal to its device ID, and the
-  plaintext hello, certificate CN and encrypted identity must all name the same
-  device.
-- Trust is the SHA-256 certificate pin. `paired = true` without a pin is not
-  trusted.
-- Unpaired peers can send only pairing packets; no plugin host exists for them.
-- The private key is zeroized when `TlsIdentity` drops.
-- `handfast-proto` has fuzz targets for frame decoding, the strict identity,
-  the plaintext hello and the discovery announcement.
-- The Windows state directory, `state.db`, the incoming root and
-  `.handfast-tmp` get a protected DACL for the current user. See
-  [ARCHITECTURE.md](docs/ARCHITECTURE.md#windows-state-file-and-incoming-file-acls).
-- The Windows release signs the executable and MSI when
-  `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` are configured, then
-  verifies both signatures. The Windows updater refuses an unsigned asset.
-- The update path accepts HTTPS to a fixed host allowlist, checks `SHA256SUMS`
-  from the same release, verifies Authenticode on Windows and refuses on any
-  mismatch. It runs as the user and never elevates.
-- The daemon runs as the logged-in user, from a systemd user unit or a Task
-  Scheduler logon task, so the desktop adapters keep the user's session bus and
-  the state stays in the user's profile.
-- The release binary contains BSL-1.0 code and OFL-1.1 and Ubuntu-font-1.0 font
-  data. `THIRD-PARTY-NOTICES.md` carries the texts and ships in every package.
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability
+reporting process. Key guarantees:
 
-## Development
-
-CI runs on GitHub Actions:
-
-- formatting, clippy with warnings denied, tests and doc tests;
-- MSRV 1.90, `cargo-deny`, documentation build and testkit self-test;
-- the `gui` job, which builds and tests the window with the X11 and Wayland
-  development packages;
-- nightly fuzzing for the frame, identity, hello and discovery parsers;
-- a Windows build with the static CRT used by the MSI and the Windows
-  `handfast-net` socket-option tests.
-
-Releases are tag driven. The tag must match the workspace version, for example
-`v0.3.0`. The release workflow builds one `handfast` binary per platform, wraps
-it in native Debian 12, Ubuntu 24.04, Arch Linux and per-user Windows packages,
-adds the portable assets and `SHA256SUMS`, then publishes them as GitHub release
-assets. See [docs/RELEASING.md](docs/RELEASING.md) for the signing secrets and
-the release runbook, and
-[docs/releases/0.3.0.md](docs/releases/0.3.0.md) for the current notes.
-
-## Roadmap
-
-- **P0 Foundation** (0.2.0): workspace, protocol codec, identity, runtime
-  contract, 31-plugin roster, desktop traits, store, testkit, packaging and CI.
-- **P1 Link and core transfer**: discovery, TLS, pairing, capabilities, ping,
-  battery, share and file transfer against a real client.
-- **P2 Desktop sync**: clipboard, notifications both ways, MPRIS both ways,
-  volume both ways, contacts, connectivity, telephony, SMS, find and lock,
-  screensaver inhibition.
-- **P3 Input and files**: mousepad, remote keyboard and control, presenter,
-  digitizer, run commands, SFTP.
-- **P4 Display and advanced**: virtual monitor, input sharing, ModemManager
-  telephony, TUI and GUI parity.
+- Workspace enforces `unsafe_code = "deny"` and Clippy `unwrap_used`/`expect_used`/`panic` warnings denied in CI; OS FFI is isolated to narrow, documented `#[allow(unsafe_code)]` blocks in `handfast-desktop`, `handfast-net`, and `handfast-daemon`.
+- TLS 1.2 and TLS 1.3 with mutual self-signed certificates, CN == `deviceId`, and plaintext/cert/encrypted identity correlation (CVE-2025-66270 defense).
+- Trust is a persisted SHA-256 certificate pin; pin mismatches are refused without clearing the pin. Unpaired peers can send only `kdeconnect.pair` packets.
+- Private keys are held in `Zeroizing<Vec<u8>>`.
+- Incoming file and attachment transfers sanitize path traversal, Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, etc.), NTFS Alternate Data Streams (`:stream`), symlinks, and Windows reparse points/junctions; state directories and incoming folders get `0700`/`0600` on Unix and protected single-user DACLs on Windows.
+- Control IPC uses Unix domain sockets with peer-credential checks on Unix and per-`data_dir` named pipes with current-user DACLs on Windows; `handfast_daemon.dll` enforces a `4 MiB` request cap and volatile-zeroizes every response buffer on free.
+- `handfast update` enforces an exact GitHub HTTPS host allowlist on every redirect hop (rejecting control chars, authority backslashes, and non-`443` ports), verifies `SHA256SUMS`, and verifies Authenticode with full-chain revocation checks (`WTD_REVOKE_WHOLECHAIN`) on Windows.
+- Packaged and installed Linux systemd user units enforce `NoNewPrivileges=yes`, `LockPersonality=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, and `SystemCallArchitectures=native`.
+- Release binaries ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) covering bundled BSL-1.0, CDLA-Permissive-2.0 (`webpki-roots`), OFL-1.1, Ubuntu-font-1.0, and MIT/Bitstream font licenses.
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md): crate layout, runtime, link layer,
-  plugin model, desktop adapters, security and CI.
-- [Interop](docs/INTEROP.md): the real Android and desktop checklist, commands,
-  expected identity, certificate and pairing behavior, and failure capture.
-- [Parity matrix](docs/PARITY.md): the 31 plugins, packets, backends, phases
-  and test status.
-- [Releasing](docs/RELEASING.md): tags, signing secrets, package assets and
-  install commands.
+- [Security Policy](SECURITY.md): threat model, hardening controls, and private vulnerability reporting.
+
+- [Architecture](docs/ARCHITECTURE.md): crate boundaries, runtime, link/pairing layer, desktop adapters, Windows ACLs, and CI.
+- [Interop](docs/INTEROP.md): official KDE Connect Android & `kdeconnect-kde` real-hardware test plan and CI verification boundary.
+- [Parity matrix](docs/PARITY.md): all 31 plugins across Linux, Windows, and Android interop, plus `plugins.toml` configuration.
+- [Releasing](docs/RELEASING.md): automated release cuts, Mend Renovate, signing secrets, multi-distro packaging assets, and install runbook.
+- [Changelog](CHANGELOG.md): version history and notable changes.
 
 ## License
 

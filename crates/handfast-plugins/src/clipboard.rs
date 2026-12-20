@@ -1,6 +1,6 @@
 //! Clipboard plugin.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet, ProtoError};
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::roster;
 
 const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
+const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
 
 fn now_ms() -> Option<i64> {
     SystemTime::now()
@@ -48,6 +49,10 @@ pub struct ClipboardPlugin {
     last_sent: Option<String>,
     /// The text most recently applied from the peer.
     last_applied: Option<String>,
+    /// Consecutive polls without a local clipboard change, driving adaptive backoff.
+    unchanged_ticks: u32,
+    /// Latched when the host lacks a desktop clipboard adapter so ticks stop.
+    adapter_missing: bool,
 }
 
 impl ClipboardPlugin {
@@ -58,6 +63,8 @@ impl ClipboardPlugin {
             last_timestamp_ms: 0,
             last_sent: None,
             last_applied: None,
+            unchanged_ticks: 0,
+            adapter_missing: false,
         }
     }
 
@@ -70,7 +77,7 @@ impl ClipboardPlugin {
         let Some(text) = text else {
             return false;
         };
-        if text.is_empty() {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
             return false;
         }
         if Some(text) == self.last_sent.as_deref() || Some(text) == self.last_applied.as_deref() {
@@ -82,8 +89,10 @@ impl ClipboardPlugin {
     /// Read the local clipboard and build a publishable packet, if any.
     async fn poll(&mut self, ctx: &mut PluginContext<'_>) -> Result<Option<Packet>, PluginError> {
         let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
+            self.adapter_missing = true;
             return Ok(None);
         };
+        self.adapter_missing = false;
         let text = clipboard
             .read_text()
             .await
@@ -95,13 +104,18 @@ impl ClipboardPlugin {
                 self.last_sent = None;
                 self.last_applied = None;
             }
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
             return Ok(None);
         }
         let text = text.unwrap_or_default();
-        self.last_sent = Some(text.clone());
-        Ok(Some(clipboard_packet(&text).map_err(|error| {
-            PluginError::InvalidPacket(error.to_string())
-        })?))
+        let packet = clipboard_packet(&text)
+            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+        // A new local selection supersedes any earlier peer-applied marker so
+        // copying A -> B -> A publishes the second A instead of suppressing it.
+        self.last_sent = Some(text);
+        self.last_applied = None;
+        self.unchanged_ticks = 0;
+        Ok(Some(packet))
     }
 
     /// Last applied peer timestamp in milliseconds.
@@ -122,26 +136,58 @@ impl Plugin for ClipboardPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> Result<PluginOutput, PluginError> {
         let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
+            self.adapter_missing = true;
             return Ok(PluginOutput::new());
         };
-        let text = clipboard
-            .read_text()
-            .await
-            .map_err(|error| PluginError::Backend(error.to_string()))?;
-        let Some(text) = text.filter(|text| !text.is_empty()) else {
+        self.adapter_missing = false;
+        let text = match clipboard.read_text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("clipboard read failed on connect: {error}"),
+                }));
+            }
+        };
+        let Some(text) = text.filter(|text| !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES)
+        else {
             return Ok(PluginOutput::new());
         };
-        self.last_sent = Some(text.clone());
         let timestamp = now_ms().unwrap_or(0);
         let packet = clipboard_connect_packet(&text, timestamp)
             .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+        self.last_sent = Some(text);
+        self.unchanged_ticks = 0;
         Ok(PluginOutput::new().with_packet(packet))
     }
 
+    fn has_tick_work(&self) -> bool {
+        !self.adapter_missing
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.adapter_missing {
+            return None;
+        }
+        let secs = match self.unchanged_ticks {
+            0..=1 => 1,
+            2..=5 => 2,
+            _ => 5,
+        };
+        Some(Duration::from_secs(secs))
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        match self.poll(ctx).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.poll(ctx).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            // Non-text selections (images, empty X11 owner) can fail transiently;
+            // keep the plugin running quietly until text appears.
+            Err(_) => Ok(PluginOutput::new()),
         }
     }
 
@@ -157,7 +203,17 @@ impl Plugin for ClipboardPlugin {
             return Ok(PluginOutput::new());
         }
 
+        if packet.body.get("isAutoSync").and_then(Value::as_bool) == Some(false) {
+            return Ok(PluginOutput::new());
+        }
+
         let timestamp = packet.body.get("timestamp").and_then(Value::as_i64);
+        // Official KDE Connect sends `timestamp: 0` on `clipboard.connect` when
+        // the peer's clipboard modification timestamp is unknown; never overwrite
+        // the local clipboard from an un-timestamped or zero-timestamp connect sync.
+        if packet.ptype == types::CLIPBOARD_CONNECT && timestamp.is_none_or(|ts| ts <= 0) {
+            return Ok(PluginOutput::new());
+        }
         if is_out_of_order(timestamp, self.last_timestamp_ms, now_ms()) {
             return Ok(PluginOutput::new());
         }
@@ -168,23 +224,50 @@ impl Plugin for ClipboardPlugin {
                 message: "clipboard packet without content".to_string(),
             }));
         };
+        if content.len() > MAX_CLIPBOARD_BYTES {
+            return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: "discarding oversized clipboard packet".to_string(),
+            }));
+        }
+        if content.is_empty() {
+            return Ok(PluginOutput::new());
+        }
 
         let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
             return Err(PluginError::UnsupportedDesktop("clipboard"));
         };
-        clipboard
-            .write_text(content)
-            .await
-            .map_err(|error| PluginError::Backend(error.to_string()))?;
+
+        // Suppress echo loops when the peer reflects content we just sent or
+        // already applied, without touching the OS clipboard sequence counter.
+        if Some(content) == self.last_sent.as_deref()
+            || Some(content) == self.last_applied.as_deref()
+        {
+            if let Some(value) = timestamp {
+                self.last_timestamp_ms = self.last_timestamp_ms.max(value);
+            }
+            return Ok(PluginOutput::new());
+        }
+
+        if let Err(error) = clipboard.write_text(content).await {
+            return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("clipboard write failed: {error}"),
+            }));
+        }
 
         if let Some(value) = timestamp {
             self.last_timestamp_ms = self.last_timestamp_ms.max(value);
         }
-        // Remember the inbound text so the tick does not send it straight back.
-        self.last_applied = Some(content.to_string());
+        // Remember the inbound text so the tick does not send it straight back,
+        // and clear `last_sent` so re-copying our earlier local text later syncs.
+        let owned = content.to_string();
+        self.last_applied = Some(owned.clone());
+        self.last_sent = None;
+        self.unchanged_ticks = 0;
 
         Ok(PluginOutput::new().with_event(PluginEvent::Clipboard {
-            text: content.to_string(),
+            text: owned,
             timestamp,
         }))
     }
@@ -539,5 +622,82 @@ mod tests {
         let packet = clipboard_connect_packet("y", 42).unwrap();
         assert_eq!(packet.ptype, types::CLIPBOARD_CONNECT);
         assert_eq!(packet.body["timestamp"], json!(42));
+    }
+
+    #[tokio::test]
+    async fn zero_timestamp_connect_autosync_false_echo_and_aba_recopy_are_hardened() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = ClipboardPlugin::new();
+
+        // 1. Official KDE Connect `clipboard.connect` with timestamp 0 or missing timestamp is ignored.
+        let zero_ts = clipboard_connect_packet("stale-unknown", 0).unwrap();
+        assert!(plugin
+            .on_packet(&mut ctx, &zero_ts)
+            .await
+            .unwrap()
+            .events
+            .is_empty());
+        assert!(mock.clipboard().is_none());
+
+        let no_ts =
+            Packet::from_body(types::CLIPBOARD_CONNECT, &json!({"content": "no-ts"})).unwrap();
+        assert!(plugin
+            .on_packet(&mut ctx, &no_ts)
+            .await
+            .unwrap()
+            .events
+            .is_empty());
+        assert!(mock.clipboard().is_none());
+
+        // 2. `isAutoSync: false` is ignored.
+        let no_autosync = Packet::from_body(
+            types::CLIPBOARD,
+            &json!({"content": "manual-only", "isAutoSync": false}),
+        )
+        .unwrap();
+        assert!(plugin
+            .on_packet(&mut ctx, &no_autosync)
+            .await
+            .unwrap()
+            .events
+            .is_empty());
+        assert!(mock.clipboard().is_none());
+
+        // 3. Peer sends "alpha", then echoes "alpha" again -> second packet emits no duplicate event.
+        let first = plugin
+            .on_packet(&mut ctx, &clipboard_packet("alpha").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1);
+        let echo = plugin
+            .on_packet(&mut ctx, &clipboard_packet("alpha").unwrap())
+            .await
+            .unwrap();
+        assert!(echo.events.is_empty());
+
+        // 4. Local user copies "beta", then re-copies "alpha" (A -> B -> A must publish second "alpha"!).
+        write_clipboard(&desktop, "beta").await;
+        let out_b = plugin.on_tick(&mut ctx).await.unwrap();
+        assert_eq!(out_b.packets.len(), 1);
+        assert_eq!(out_b.packets[0].body["content"], json!("beta"));
+
+        write_clipboard(&desktop, "alpha").await;
+        let out_a2 = plugin.on_tick(&mut ctx).await.unwrap();
+        assert_eq!(out_a2.packets.len(), 1);
+        assert_eq!(out_a2.packets[0].body["content"], json!("alpha"));
+
+        // 5. Adaptive tick interval backs off from 1s -> 2s -> 5s across idle ticks.
+        assert_eq!(plugin.next_tick_interval(), Some(Duration::from_secs(1)));
+        for _ in 0..6 {
+            let _ = plugin.on_tick(&mut ctx).await.unwrap();
+        }
+        assert_eq!(plugin.next_tick_interval(), Some(Duration::from_secs(5)));
     }
 }

@@ -9,9 +9,25 @@ on:
         description: Sign the Windows installer (requires signing secrets)
         type: boolean
         default: true
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build and publish (for example, v0.3.1)
+        required: false
+        type: string
+        default: ""
+      sign_windows:
+        description: Sign the Windows installer (requires signing secrets)
+        type: boolean
+        default: true
+    secrets:
+      WINDOWS_CERT_PFX_BASE64:
+        required: false
+      WINDOWS_CERT_PASSWORD:
+        required: false
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -27,37 +43,78 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || '' }}
       - id: version
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           if [ -z "$version" ]; then
             echo "could not read the workspace version from Cargo.toml" >&2
             exit 1
           fi
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [ "$tag" != "$version" ]; then
-              echo "tag $GITHUB_REF_NAME does not match Cargo version $version" >&2
+          tag=""
+          should_publish="false"
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            should_publish="true"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+            should_publish="true"
+          fi
+          if [ -n "$tag" ]; then
+            stripped="${tag#v}"
+            if [ "$stripped" != "$version" ]; then
+              echo "tag $tag does not match Cargo version $version" >&2
               exit 1
             fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
 
-  debian:
-    name: debian 12 (amd64)
+  debian-stable:
+    name: debian 13 trixie (amd64)
+    needs: version
+    runs-on: ubuntu-latest
+    container: rust:1.100-trixie
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
+      - name: Install GUI build dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - run: cargo run -p xtask -- build
+      - name: Build Debian 13 package
+        run: cargo run -p xtask -- deb --glibc auto --label debian13 --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handfast-debian13-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+
+  debian-12:
+    name: debian 12 bookworm (amd64)
     needs: version
     runs-on: ubuntu-latest
     container: rust:1.100-bookworm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - name: Install GUI build dependencies
         run: apt-get update && apt-get install -y --no-install-recommends pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - run: cargo run -p xtask -- build
-      - name: Build Debian package
+      - name: Build Debian 12 package
         run: cargo run -p xtask -- deb --glibc 2.36 --label debian12 --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -65,13 +122,15 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
-  ubuntu:
-    name: ubuntu 24.04 (amd64)
+  ubuntu-2604:
+    name: ubuntu 26.04 LTS (amd64)
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -79,12 +138,57 @@ jobs:
       - name: Install GUI build dependencies
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - run: cargo run -p xtask -- build
-      - name: Build Ubuntu package
+      - name: Build Ubuntu 26.04 LTS package
+        run: cargo run -p xtask -- deb --glibc auto --label ubuntu26.04 --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handfast-ubuntu26.04-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+
+  ubuntu-2404:
+    name: ubuntu 24.04 LTS (amd64)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install GUI build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - run: cargo run -p xtask -- build
+      - name: Build Ubuntu 24.04 LTS package
         run: cargo run -p xtask -- deb --glibc 2.39 --label ubuntu24.04 --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: handfast-ubuntu24.04-amd64
           path: dist/*.deb
+          if-no-files-found: error
+
+  fedora:
+    name: fedora (x86_64 rpm)
+    needs: version
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 60
+    steps:
+      - name: Install build and RPM packaging dependencies
+        run: dnf install -y git cargo rust gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel rpm-build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
+      - run: cargo run -p xtask -- build
+      - name: Build Fedora RPM
+        run: cargo run -p xtask -- rpm --label fedora --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handfast-fedora-x86_64
+          path: dist/*.rpm
           if-no-files-found: error
 
   arch:
@@ -93,62 +197,70 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 60
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Install git
         run: pacman -Syu --noconfirm git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - name: Install build tools
         run: pacman -S --noconfirm --needed base-devel rust libx11 libxkbcommon wayland mesa
-      - name: Build and package
-        shell: bash
-        run: |
-          useradd -m builder
-          cp -a "$GITHUB_WORKSPACE" /home/builder/handfast
-          chown -R builder:builder /home/builder/handfast
-          su builder -c 'cd /home/builder/handfast && cargo run -p xtask -- build'
-          pkgver=$(printf '%s' "$VERSION" | tr '-' '_')
-          template=/home/builder/handfast/packaging/arch/PKGBUILD
-          grep -qx 'pkgver=__VERSION__' "$template" || { echo "the PKGBUILD must carry pkgver=__VERSION__" >&2; exit 1; }
-          mkdir -p /home/builder/pkg
-          cp /home/builder/handfast/target/release/handfast /home/builder/pkg/
-          cp /home/builder/handfast/README.md /home/builder/handfast/LICENSE-MIT /home/builder/handfast/THIRD-PARTY-NOTICES.md /home/builder/pkg/
-          cp /home/builder/handfast/packaging/linux/handfast.service /home/builder/pkg/
-          sed "s/__VERSION__/${pkgver}/" "$template" > /home/builder/pkg/PKGBUILD
-          chown -R builder:builder /home/builder/pkg
-          su builder -c 'cd /home/builder/pkg && makepkg -f --noconfirm'
-          mkdir -p dist
-          cp /home/builder/pkg/handfast-bin-[0-9]*.pkg.tar.* dist/
+      - run: cargo run -p xtask -- build
+      - name: Build Arch Linux package
+        run: cargo run -p xtask -- arch --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: handfast-archlinux-x86_64
           path: dist/*.pkg.tar.*
           if-no-files-found: error
 
+  nix-flake:
+    name: nixos flake gate
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: DeterminateSystems/magic-nix-cache-action@7a757cab7ee1211f45fdf169aa82f04b7296e697 # main
+        with:
+          use-flakehub: false
+      - run: nix flake check --print-build-logs
+      - run: nix build .#handfast --no-link --print-build-logs
+
   windows:
     name: windows 11 (x64)
     needs: version
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
       WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # A tag push signs when a certificate is configured. Without one, the
-      # release still publishes an unsigned MSI.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+      # Tag pushes and automated workflow_call releases sign when a certificate
+      # is configured. Without one, the release still publishes an unsigned MSI.
       - name: Decide signing
         id: signing
         shell: pwsh
         run: |
           $sign = $false
           if ("${{ github.event_name }}" -eq "push" -and $env:WINDOWS_CERT_PFX_BASE64) {
+            $sign = $true
+          }
+          if ("${{ github.event_name }}" -eq "workflow_call" -and "${{ inputs.sign_windows }}" -ne "false" -and $env:WINDOWS_CERT_PFX_BASE64) {
             $sign = $true
           }
           if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.sign_windows }}" -eq "true") {
@@ -191,12 +303,16 @@ jobs:
           }
           if (-not $wixBin) { throw "WiX Toolset not found" }
           "WIX_BIN=$wixBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Sign handfast.exe
+      - name: Sign Windows binaries
         if: steps.signing.outputs.sign == 'true'
         shell: pwsh
         run: |
-          & $env:SIGNTOOL sign /fd SHA256 /f $env:PFX_PATH /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 target\release\handfast.exe
-          if ($LASTEXITCODE -ne 0) { throw "signtool failed for handfast.exe" }
+          foreach ($bin in @("target\release\handfast.exe", "target\release\handfast_daemon.dll", "target\release\winui\handfast_daemon.dll", "target\release\winui\Handfast.WinUI.exe")) {
+            if (Test-Path $bin) {
+              & $env:SIGNTOOL sign /fd SHA256 /f $env:PFX_PATH /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+            }
+          }
       - name: Build MSI
         shell: pwsh
         run: |
@@ -240,7 +356,9 @@ jobs:
         if: steps.signing.outputs.sign == 'true'
         with:
           name: handfast-portable-windows-x64
-          path: dist/handfast-*.exe
+          path: |
+            dist/handfast-*.exe
+            dist/handfast-*-winui.zip
           if-no-files-found: error
 
   linux-portable:
@@ -252,6 +370,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - name: Install GUI build dependencies
         run: apt-get update && apt-get install -y --no-install-recommends pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - run: cargo run -p xtask -- build
@@ -264,7 +384,7 @@ jobs:
 
   checksums:
     name: checksums
-    needs: [version, debian, ubuntu, arch, windows, linux-portable]
+    needs: [version, debian-stable, debian-12, ubuntu-2604, ubuntu-2404, fedora, arch, nix-flake, windows, linux-portable]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -272,6 +392,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag || '' }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -279,7 +401,7 @@ jobs:
       - name: Download artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -D dist
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'handfast-*' -D dist
       - name: Add the third-party notices
         run: cp THIRD-PARTY-NOTICES.md dist/
       - run: cargo run -p xtask -- checksums
@@ -293,8 +415,8 @@ jobs:
 
   publish:
     name: publish
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [version, debian, ubuntu, arch, windows, linux-portable, checksums]
+    if: needs.version.outputs.should_publish == 'true'
+    needs: [version, debian-stable, debian-12, ubuntu-2604, ubuntu-2404, fedora, arch, nix-flake, windows, linux-portable, checksums]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -302,28 +424,33 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag }}
       - name: Download artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -D dist
+        run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p 'handfast-*' -D dist
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            notes="docs/releases/${GITHUB_REF_NAME#v}.md"
+          if ! gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            notes="docs/releases/${RELEASE_VERSION}.md"
             if [ -f "$notes" ]; then
-              gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
-                --title "Handfast $GITHUB_REF_NAME" --notes-file "$notes"
+              gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+                --title "Handfast $RELEASE_TAG" --notes-file "$notes"
             else
-              gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
-                --title "Handfast $GITHUB_REF_NAME" --generate-notes
+              gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+                --title "Handfast $RELEASE_TAG" --generate-notes
             fi
           fi
       - name: Upload assets
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           find dist -type f -print0 | while IFS= read -r -d '' file; do
-            gh release upload "$GITHUB_REF_NAME" "$file" -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$RELEASE_TAG" "$file" -R "$GITHUB_REPOSITORY" --clobber
           done

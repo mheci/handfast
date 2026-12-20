@@ -23,7 +23,8 @@ pub mod policy;
 pub use discovery::{Discovery, DISCOVERY_PORT};
 pub use error::{NetError, Result, TlsError};
 pub use identity::{
-    Fingerprint, LocalEndpoint, PeerCertificate, PeerTrust, TlsIdentity, TrustTable,
+    verification_key, Fingerprint, LocalEndpoint, PeerCertificate, PeerTrust, TlsIdentity,
+    TrustTable,
 };
 pub use link::{
     connect, Link, LinkLimits, LinkListener, LinkReader, LinkWriter, LinkedPeer, MAX_HELLO_LINE,
@@ -33,7 +34,9 @@ pub use manager::{
     is_unpaired_allowed, LinkEvent, LinkHandle, LinkManager, LinkManagerHandle, PendingLink,
     ShareEvent, SHARE_EVENT_QUEUE,
 };
-pub use pairing::{PairingAction, PairingSession, PairingState, PAIRING_TIMEOUT_SECS};
+pub use pairing::{
+    PairingAction, PairingSession, PairingState, MAX_CLOCK_SKEW_SECS, PAIRING_TIMEOUT_SECS,
+};
 pub use payload::{
     PayloadError, PayloadLimits, PayloadPeer, PayloadService, PayloadSource, PendingPayload,
     PreparedSend, TransferOutcome,

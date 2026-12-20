@@ -137,14 +137,19 @@ impl Battery for UnavailableBattery {
 
 /// Build the host battery adapter.
 ///
-/// Linux reads sysfs. Every other platform reports "no battery".
+/// Linux reads sysfs; Windows queries `GetSystemPowerStatus`. Other platforms
+/// report "no battery".
 #[must_use]
 pub fn adapter() -> Arc<dyn Battery> {
     #[cfg(target_os = "linux")]
     {
         Arc::new(SysfsBattery::new())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Arc::new(crate::backends::windows::battery::WindowsBattery::new())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Arc::new(UnavailableBattery)
     }
@@ -159,7 +164,11 @@ pub fn available() -> bool {
     {
         SysfsBattery::new().primary().is_some()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::backends::windows::battery::WindowsBattery::has_battery()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         false
     }

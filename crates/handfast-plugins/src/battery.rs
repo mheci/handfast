@@ -10,12 +10,14 @@
 //! it changes, and parses the peer's reports so a UI can show the phone's
 //! charge.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use handfast_desktop::traits::BatteryStatus;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    BatteryState, LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory,
-    PluginMeta, PluginOutput,
+    BatteryState, BatteryTelemetry, DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError,
+    PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
 use serde_json::{json, Value};
 
@@ -30,20 +32,18 @@ pub const LOW_CHARGE: i32 = 15;
 /// official clients send and expect.
 #[must_use]
 pub fn battery_packet(status: BatteryStatus) -> Packet {
-    let mut body = serde_json::Map::new();
-    body.insert("currentCharge".to_string(), json!(status.charge));
-    body.insert("isCharging".to_string(), json!(status.charging));
-    body.insert(
-        "thresholdEvent".to_string(),
-        json!(i64::from(status.threshold.min(1))),
-    );
-    Packet {
+    let body = json!({
+        "currentCharge": status.charge,
+        "isCharging": status.charging,
+        "thresholdEvent": i64::from(status.threshold.min(1)),
+    });
+    Packet::new(types::BATTERY, body).unwrap_or_else(|_| Packet {
         id: 0,
         ptype: types::BATTERY.to_string(),
-        body,
+        body: serde_json::Map::new(),
         payload_size: None,
         payload_transfer_info: None,
-    }
+    })
 }
 
 fn parse(packet: &Packet) -> Option<BatteryState> {
@@ -55,8 +55,8 @@ fn parse(packet: &Packet) -> Option<BatteryState> {
     let threshold = packet
         .body
         .get("thresholdEvent")
-        .and_then(Value::as_u64)
-        .map(|value| value.min(1) as u8);
+        .and_then(Value::as_i64)
+        .map(|value| u8::from(value > 0));
     let charge = match raw_charge {
         -1 => None,
         0..=100 => Some(raw_charge as u8),
@@ -73,6 +73,9 @@ fn parse(packet: &Packet) -> Option<BatteryState> {
 #[derive(Debug, Default)]
 pub struct BatteryPlugin {
     last_reported: Option<BatteryStatus>,
+    peer_battery: Option<BatteryTelemetry>,
+    no_battery_host: bool,
+    unchanged_ticks: u32,
 }
 
 impl BatteryPlugin {
@@ -81,6 +84,9 @@ impl BatteryPlugin {
     pub const fn new() -> Self {
         Self {
             last_reported: None,
+            peer_battery: None,
+            no_battery_host: false,
+            unchanged_ticks: 0,
         }
     }
 
@@ -91,16 +97,27 @@ impl BatteryPlugin {
         force: bool,
     ) -> Result<Option<Packet>, PluginError> {
         let Some(battery) = ctx.desktop.battery.as_ref() else {
+            self.no_battery_host = true;
             return Ok(None);
         };
         let status = battery
             .status()
             .await
             .map_err(|error| PluginError::Backend(error.to_string()))?;
+        if status.charge < 0 {
+            // Desktop PCs without a physical battery never emit `-1%` packets
+            // and do not need periodic battery polling ticks.
+            self.last_reported = Some(status);
+            self.no_battery_host = true;
+            return Ok(None);
+        }
+        self.no_battery_host = false;
         if !force && self.last_reported == Some(status) {
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
             return Ok(None);
         }
         self.last_reported = Some(status);
+        self.unchanged_ticks = 0;
         Ok(Some(battery_packet(status)))
     }
 }
@@ -116,6 +133,7 @@ impl Plugin for BatteryPlugin {
         ctx: &mut PluginContext<'_>,
     ) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
+            self.no_battery_host = true;
             return Ok(PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "battery adapter unavailable".to_string(),
@@ -124,19 +142,44 @@ impl Plugin for BatteryPlugin {
         // The desktop client pushes its state on connect and never asks; a
         // connected peer does the same, so both sides learn each other's
         // charge without an extra round trip.
-        match self.report(ctx, true).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.report(ctx, true).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            Err(error) => Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("battery query failed: {error}"),
+            })),
         }
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.no_battery_host
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.no_battery_host {
+            return None;
+        }
+        let secs = if self.unchanged_ticks < 2 { 10 } else { 30 };
+        Some(Duration::from_secs(secs))
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
     }
 
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
+            self.no_battery_host = true;
             return Ok(PluginOutput::new());
         }
-        match self.report(ctx, false).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.report(ctx, false).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            Err(error) => Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("battery query failed: {error}"),
+            })),
         }
     }
 
@@ -149,12 +192,31 @@ impl Plugin for BatteryPlugin {
             return Ok(PluginOutput::new());
         }
         match parse(packet) {
-            Some(state) => Ok(PluginOutput::new().with_event(PluginEvent::Battery(state))),
+            Some(state) => {
+                self.peer_battery = Some(BatteryTelemetry {
+                    charge: state.charge.map(i32::from),
+                    charging: state.charging,
+                    threshold_event: i32::from(state.threshold.unwrap_or(0)),
+                });
+                Ok(PluginOutput::new().with_event(PluginEvent::Battery(state)))
+            }
             None => Ok(PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "discarding malformed battery report".to_string(),
             })),
         }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.peer_battery = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.battery.clone_from(&self.peer_battery);
     }
 }
 
@@ -281,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_reports_without_asking() {
+    async fn connect_reports_without_asking_when_battery_present_and_omits_minus_one() {
         let mock = MockDesktop::new();
         mock.set_battery(BatteryStatus::default());
         let desktop = mock.desktop();
@@ -291,10 +353,27 @@ mod tests {
             desktop: &desktop,
             config: PluginConfig::empty(),
         };
+        let no_battery = BatteryPlugin::new().on_connect(&mut ctx).await.unwrap();
+        assert!(
+            no_battery.packets.is_empty(),
+            "a battery-less desktop omits currentCharge: -1 so Android does not show Battery: -1%"
+        );
+
+        mock.set_battery(BatteryStatus {
+            charge: 82,
+            charging: true,
+            threshold: 0,
+        });
+        let desktop = mock.desktop();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
         let output = BatteryPlugin::new().on_connect(&mut ctx).await.unwrap();
         assert_eq!(output.packets.len(), 1, "one state push, no request");
         assert_eq!(output.packets[0].ptype, types::BATTERY);
-        assert_eq!(output.packets[0].body["currentCharge"], json!(-1));
+        assert_eq!(output.packets[0].body["currentCharge"], json!(82));
     }
 
     #[tokio::test]
@@ -349,5 +428,34 @@ mod tests {
         ));
         let output = BatteryPlugin::new().on_tick(&mut ctx).await.unwrap();
         assert!(output.packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_pc_without_physical_battery_disables_periodic_ticks() {
+        let mock = MockDesktop::new();
+        mock.set_battery(BatteryStatus {
+            charge: -1,
+            charging: false,
+            threshold: 0,
+        });
+        let desktop = mock.desktop();
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = BatteryPlugin::new();
+        assert!(plugin
+            .on_connect(&mut ctx)
+            .await
+            .unwrap()
+            .packets
+            .is_empty());
+        assert!(
+            !plugin.has_tick_work(),
+            "battery-less desktop PC must stop requesting ticks"
+        );
+        assert_eq!(plugin.next_tick_interval(), None);
     }
 }

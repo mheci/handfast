@@ -61,12 +61,20 @@ impl IncomingCall {
         let phone_number = body
             .get("phoneNumber")
             .and_then(Value::as_str)
-            .filter(|number| !number.is_empty() && number.len() <= MAX_NUMBER_BYTES)
+            .filter(|number| {
+                !number.is_empty()
+                    && number.len() <= MAX_NUMBER_BYTES
+                    && !number.chars().any(char::is_control)
+            })
             .map(str::to_string);
         let contact_name = body
             .get("contactName")
             .and_then(Value::as_str)
-            .filter(|name| !name.is_empty() && name.len() <= MAX_NAME_BYTES)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_NAME_BYTES
+                    && !name.chars().any(char::is_control)
+            })
             .map(str::to_string);
         Some(Self {
             event: event.to_string(),
@@ -153,6 +161,22 @@ impl Plugin for TelephonyPlugin {
         &roster::TELEPHONY
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.ringing = false;
+        Ok(PluginOutput::new())
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,
@@ -175,22 +199,21 @@ impl Plugin for TelephonyPlugin {
                 let Some(notifier) = &ctx.desktop.notifier else {
                     return Ok(PluginOutput::new().with_event(PluginEvent::Log {
                         level: LogLevel::Info,
-                        message: format!(
-                            "call event {} from {} (no notification backend)",
-                            call.event,
-                            call.display_name()
-                        ),
+                        message: format!("call event {} (no notification backend)", call.event),
                     }));
                 };
                 if let Some(notification) = call.notification() {
-                    notifier.notify(&notification).await.map_err(|error| {
-                        PluginError::Backend(format!("notification failed: {error}"))
-                    })?;
+                    if let Err(error) = notifier.notify(&notification).await {
+                        return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                            level: LogLevel::Warn,
+                            message: format!("telephony notification failed: {error}"),
+                        }));
+                    }
                 }
                 Ok(PluginOutput::new().with_event(PluginEvent::Log {
                     level: LogLevel::Info,
                     message: if was_ringing && !self.ringing {
-                        format!("call from {} ended", call.display_name())
+                        "incoming call ended".to_string()
                     } else {
                         format!("call event: {}", call.event)
                     },
@@ -393,5 +416,71 @@ mod tests {
         )
         .await;
         assert_eq!(output.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn telephony_logs_do_not_leak_caller_name_or_phone_number() {
+        let mock = MockDesktop::new();
+        let mut plugin = TelephonyPlugin::new();
+        let first = send(
+            &mut plugin,
+            &mock.desktop(),
+            types::TELEPHONY,
+            serde_json::json!({
+                "event": "ringing",
+                "phoneNumber": "+15550199",
+                "contactName": "Secret Caller",
+            }),
+        )
+        .await;
+        let second = send(
+            &mut plugin,
+            &mock.desktop(),
+            types::TELEPHONY,
+            serde_json::json!({
+                "event": "talking",
+                "phoneNumber": "+15550199",
+                "contactName": "Secret Caller",
+            }),
+        )
+        .await;
+        for event in first.events.iter().chain(second.events.iter()) {
+            if let PluginEvent::Log { message, .. } = event {
+                assert!(!message.contains("Secret Caller"), "leaked name: {message}");
+                assert!(!message.contains("+15550199"), "leaked number: {message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_char_caller_fields_are_dropped_and_disconnect_clears_ringing() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let mut plugin = TelephonyPlugin::new();
+        send(
+            &mut plugin,
+            &desktop,
+            types::TELEPHONY,
+            serde_json::json!({
+                "event": "ringing",
+                "phoneNumber": "+1555\0spoof",
+                "contactName": "Alice\nInjected",
+            }),
+        )
+        .await;
+        assert!(plugin.is_ringing());
+        assert_eq!(
+            mock.notifications()[0].text,
+            "Incoming call from unknown number"
+        );
+
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert!(!plugin.is_ringing());
     }
 }

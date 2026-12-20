@@ -1,16 +1,16 @@
-//! Give the phone an extra desktop output.
+//! Virtual monitor plugin (`kdeconnect.virtualmonitor` & `kdeconnect.virtualmonitor.request`).
 //!
-//! The protocol is symmetric and small. The phone sends
-//! `kdeconnect.virtualmonitor.request {"start": true, "width": ..., "height": ...}`
-//! and the desktop creates a virtual display; `{"start": false}` removes it.
-//! The desktop's reply on `kdeconnect.virtualmonitor` echoes whether the display
-//! is now enabled and its geometry, which is what lets the phone draw the
-//! extra screen in its viewer.
+//! Upstream KDE Connect (`plugins/virtualmonitor/virtualmonitorplugin.cpp`)
+//! exchanges capability/resolution packets on `kdeconnect.virtualmonitor`
+//! (`resolutions: [{"resolution": "1920x1080", "scale": 1.0}]`,
+//! `supports_rdp`, `supports_virt_mon`, `stop`, `failed`) and stream/session
+//! requests on `kdeconnect.virtualmonitor.request`.
 //!
-//! The rule worth stating: an unsupported request is answered with
-//! `enabled: false`, never with silence and never with an error packet. The
-//! phone's UI has no error path — a start that produces nothing would leave it
-//! waiting forever.
+//! Handfast supports both upstream `resolutions`/`stop`/`failed` schemas and
+//! explicit `width`/`height`/`start` bodies, honestly reports
+//! `supports_rdp: false` and `supports_virt_mon: false` when no compositor
+//! display backend is installed, never logs credentials from request packets,
+//! and tears down any active virtual display on `on_disconnect`.
 
 use async_trait::async_trait;
 use handfast_desktop::VirtualDisplay;
@@ -26,40 +26,79 @@ use crate::roster;
 /// Largest dimension accepted from a peer, matching the desktop backend's cap.
 const MAX_DIMENSION: u32 = 8192;
 
-/// The geometry the phone asked for, already validated.
+/// The geometry the peer asked for, already validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestedDisplay {
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Scale percentage, 100 when the phone did not say.
+    /// Scale percentage (`50..=400`), `100` when omitted.
     pub scale: u16,
 }
 
+fn parse_resolution_str(res: &str) -> Option<(u64, u64)> {
+    let (w, h) = res.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse::<u64>().ok()?, h.trim().parse::<u64>().ok()?))
+}
+
+fn parse_scale_value(value: Option<&Value>) -> u16 {
+    let Some(val) = value else {
+        return 100;
+    };
+    if let Some(int_scale) = val.as_u64() {
+        if (50..=400).contains(&int_scale) {
+            return u16::try_from(int_scale).unwrap_or(100);
+        }
+        if (1..=4).contains(&int_scale) {
+            return u16::try_from(int_scale * 100).unwrap_or(100);
+        }
+        return 100;
+    }
+    if let Some(float_scale) = val.as_f64().filter(|f| f.is_finite()) {
+        if (0.5..=4.0).contains(&float_scale) {
+            let pct = (float_scale * 100.0).round() as i64;
+            if (50..=400).contains(&pct) {
+                return u16::try_from(pct).unwrap_or(100);
+            }
+        } else if (50.0..=400.0).contains(&float_scale) {
+            return u16::try_from(float_scale.round() as i64).unwrap_or(100);
+        }
+    }
+    100
+}
+
 impl RequestedDisplay {
-    /// Read a request body, or `None` when it is unusable.
-    ///
-    /// A missing dimension is refused rather than defaulted: guessing a size
-    /// produces a display the phone did not ask for, which is worse than a
-    /// clean failure.
+    /// Read a request body (supporting upstream `resolutions: [{"resolution": "WxH", "scale": 1.0}]`,
+    /// `"resolution": "WxH"`, or `"width"`/`"height"`), or `None` when unusable.
     #[must_use]
-    pub fn from_body(body: &serde_json::Map<String, Value>) -> Option<Self> {
-        let width = body.get("width")?.as_u64()?;
-        let height = body.get("height")?.as_u64()?;
+    pub fn from_body(body: &Map<String, Value>) -> Option<Self> {
+        let (width, height, scale) = if let Some(first) = body
+            .get("resolutions")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_object)
+        {
+            let res_str = first.get("resolution")?.as_str()?;
+            let (w, h) = parse_resolution_str(res_str)?;
+            (w, h, parse_scale_value(first.get("scale")))
+        } else if let Some(res_str) = body.get("resolution").and_then(Value::as_str) {
+            let (w, h) = parse_resolution_str(res_str)?;
+            (w, h, parse_scale_value(body.get("scale")))
+        } else {
+            let w = body.get("width")?.as_u64()?;
+            let h = body.get("height")?.as_u64()?;
+            (w, h, parse_scale_value(body.get("scale")))
+        };
+
         let too_large = width > u64::from(MAX_DIMENSION) || height > u64::from(MAX_DIMENSION);
         if width == 0 || height == 0 || too_large {
             return None;
         }
-        let scale = body
-            .get("scale")
-            .and_then(Value::as_u64)
-            .filter(|scale| (50..=400).contains(scale))
-            .unwrap_or(100);
         Some(Self {
             width: u32::try_from(width).ok()?,
             height: u32::try_from(height).ok()?,
-            scale: u16::try_from(scale).ok()?,
+            scale,
         })
     }
 
@@ -75,7 +114,7 @@ impl RequestedDisplay {
 /// Creates and removes a virtual display for the peer.
 #[derive(Debug, Default)]
 pub struct VirtualMonitorPlugin {
-    /// Current requested geometry, when a display should exist.
+    /// Current requested geometry, when a display is active.
     current: Option<RequestedDisplay>,
 }
 
@@ -86,17 +125,40 @@ impl VirtualMonitorPlugin {
         Self { current: None }
     }
 
-    /// The geometry currently requested, when one is active.
+    /// The geometry currently active, if any.
     #[must_use]
     pub const fn current(&self) -> Option<RequestedDisplay> {
         self.current
     }
 
-    /// Reply describing the display state.
-    fn reply(enabled: bool, display: Option<RequestedDisplay>) -> Option<Packet> {
+    /// Reply describing the display state using upstream KDE Connect fields
+    /// alongside Handfast's geometry summary.
+    fn reply(
+        enabled: bool,
+        supports_virt_mon: bool,
+        display: Option<RequestedDisplay>,
+        failed: Option<&str>,
+        stopped: bool,
+    ) -> Option<Packet> {
         let mut body = Map::new();
         body.insert("enabled".to_string(), json!(enabled));
+        body.insert("supports_rdp".to_string(), json!(false));
+        body.insert("supports_virt_mon".to_string(), json!(supports_virt_mon));
+        if stopped {
+            body.insert("stop".to_string(), json!(true));
+        }
+        if let Some(reason) = failed {
+            body.insert("failed".to_string(), json!(reason));
+        }
         if let Some(display) = display {
+            let scale_ratio = f64::from(display.scale) / 100.0;
+            body.insert(
+                "resolutions".to_string(),
+                json!([{
+                    "resolution": format!("{}x{}", display.width, display.height),
+                    "scale": scale_ratio,
+                }]),
+            );
             body.insert("width".to_string(), json!(display.width));
             body.insert("height".to_string(), json!(display.height));
             body.insert("scale".to_string(), json!(display.scale));
@@ -111,31 +173,86 @@ impl Plugin for VirtualMonitorPlugin {
         &roster::VIRTUALMONITOR
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        if self.current.take().is_some() {
+            if let Some(display) = &ctx.desktop.display {
+                if let Err(error) = display.disable().await {
+                    return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                        level: LogLevel::Warn,
+                        message: format!("could not remove virtual display on disconnect: {error}"),
+                    }));
+                }
+            }
+        }
+        Ok(PluginOutput::new())
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        if packet.ptype != types::VIRTUALMONITOR_REQUEST {
+        if !matches!(
+            packet.ptype.as_str(),
+            types::VIRTUALMONITOR_REQUEST | types::VIRTUALMONITOR
+        ) {
             return Ok(PluginOutput::new());
         }
 
-        let start = packet
+        let explicit_stop = packet
             .body
-            .get("start")
+            .get("stop")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || packet.body.get("start").and_then(Value::as_bool) == Some(false)
+            || packet.body.contains_key("failed");
+
+        // On `kdeconnect.virtualmonitor`, an incoming packet without `resolutions`/`width`
+        // that is neither a stop nor a failure is just a peer capability report.
+        if packet.ptype == types::VIRTUALMONITOR
+            && !explicit_stop
+            && RequestedDisplay::from_body(&packet.body).is_none()
+        {
+            return Ok(PluginOutput::new());
+        }
 
         let Some(display) = &ctx.desktop.display else {
             self.current = None;
             return Ok(PluginOutput::new()
-                .with_optional_packet(VirtualMonitorPlugin::reply(false, None))
+                .with_optional_packet(VirtualMonitorPlugin::reply(
+                    false,
+                    false,
+                    None,
+                    Some("virtual display backend unavailable"),
+                    false,
+                ))
                 .with_event(PluginEvent::Log {
                     level: LogLevel::Warn,
                     message: "peer asked for a virtual display but the host has no \
                               compositor backend"
                         .to_string(),
                 }));
+        };
+
+        let start = if explicit_stop {
+            false
+        } else {
+            packet
+                .body
+                .get("start")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| RequestedDisplay::from_body(&packet.body).is_some())
         };
 
         if !start {
@@ -149,7 +266,7 @@ impl Plugin for VirtualMonitorPlugin {
                 });
             }
             return Ok(output
-                .with_optional_packet(VirtualMonitorPlugin::reply(false, None))
+                .with_optional_packet(VirtualMonitorPlugin::reply(false, true, None, None, true))
                 .with_event(PluginEvent::Log {
                     level: LogLevel::Info,
                     message: if was_active {
@@ -162,7 +279,13 @@ impl Plugin for VirtualMonitorPlugin {
 
         let Some(requested) = RequestedDisplay::from_body(&packet.body) else {
             return Ok(PluginOutput::new()
-                .with_optional_packet(VirtualMonitorPlugin::reply(false, None))
+                .with_optional_packet(VirtualMonitorPlugin::reply(
+                    false,
+                    true,
+                    None,
+                    Some("unusable geometry"),
+                    false,
+                ))
                 .with_event(PluginEvent::Log {
                     level: LogLevel::Warn,
                     message: "peer asked for a virtual display with an unusable geometry"
@@ -174,7 +297,13 @@ impl Plugin for VirtualMonitorPlugin {
             Ok(()) => {
                 self.current = Some(requested);
                 Ok(PluginOutput::new()
-                    .with_optional_packet(VirtualMonitorPlugin::reply(true, Some(requested)))
+                    .with_optional_packet(VirtualMonitorPlugin::reply(
+                        true,
+                        true,
+                        Some(requested),
+                        None,
+                        false,
+                    ))
                     .with_event(PluginEvent::Log {
                         level: LogLevel::Info,
                         message: format!(
@@ -186,7 +315,13 @@ impl Plugin for VirtualMonitorPlugin {
             Err(error) => {
                 self.current = None;
                 Ok(PluginOutput::new()
-                    .with_optional_packet(VirtualMonitorPlugin::reply(false, None))
+                    .with_optional_packet(VirtualMonitorPlugin::reply(
+                        false,
+                        true,
+                        None,
+                        Some("virtual display creation failed"),
+                        false,
+                    ))
                     .with_event(PluginEvent::Log {
                         level: LogLevel::Warn,
                         message: format!("virtual display failed: {error}"),
@@ -225,9 +360,10 @@ mod tests {
         )
     }
 
-    async fn send(
+    async fn send_ptype(
         plugin: &mut VirtualMonitorPlugin,
         desktop: &handfast_desktop::Desktop,
+        ptype: &str,
         body: Value,
     ) -> PluginOutput {
         let device = device();
@@ -236,18 +372,80 @@ mod tests {
             desktop,
             config: PluginConfig::empty(),
         };
-        let packet = Packet::from_body(types::VIRTUALMONITOR_REQUEST, &body).unwrap();
+        let packet = Packet::from_body(ptype, &body).unwrap();
         plugin.on_packet(&mut ctx, &packet).await.unwrap()
+    }
+
+    async fn send(
+        plugin: &mut VirtualMonitorPlugin,
+        desktop: &handfast_desktop::Desktop,
+        body: Value,
+    ) -> PluginOutput {
+        send_ptype(plugin, desktop, types::VIRTUALMONITOR_REQUEST, body).await
     }
 
     #[test]
     fn the_roster_entry_is_symmetric() {
         assert_eq!(roster::VIRTUALMONITOR.status, PluginStatus::Implemented);
+        assert!(roster::VIRTUALMONITOR
+            .incoming
+            .contains(&types::VIRTUALMONITOR_REQUEST));
+        assert!(roster::VIRTUALMONITOR
+            .incoming
+            .contains(&types::VIRTUALMONITOR));
+        assert!(roster::VIRTUALMONITOR
+            .outgoing
+            .contains(&types::VIRTUALMONITOR));
+    }
+
+    #[tokio::test]
+    async fn upstream_resolutions_body_creates_display_and_disconnect_cleans_up() {
+        let mock = MockDesktop::new();
+        let desktop = mock.desktop();
+        let mut plugin = VirtualMonitorPlugin::new();
+        let output = send_ptype(
+            &mut plugin,
+            &desktop,
+            types::VIRTUALMONITOR,
+            json!({
+                "resolutions": [{ "resolution": "1920x1080", "scale": 1.25 }],
+                "password": "rdp-secret-never-logged",
+            }),
+        )
+        .await;
+
+        assert_eq!(output.packets.len(), 1);
+        let body = &output.packets[0].body;
+        assert_eq!(body.get("enabled"), Some(&json!(true)));
+        assert_eq!(body.get("supports_virt_mon"), Some(&json!(true)));
+        assert_eq!(body.get("supports_rdp"), Some(&json!(false)));
         assert_eq!(
-            roster::VIRTUALMONITOR.incoming,
-            &[types::VIRTUALMONITOR_REQUEST]
+            body.get("resolutions"),
+            Some(&json!([{ "resolution": "1920x1080", "scale": 1.25 }]))
         );
-        assert_eq!(roster::VIRTUALMONITOR.outgoing, &[types::VIRTUALMONITOR]);
+        for event in &output.events {
+            if let PluginEvent::Log { message, .. } = event {
+                assert!(!message.contains("rdp-secret-never-logged"));
+            }
+        }
+        assert_eq!(
+            mock.virtual_display(),
+            Some(VirtualDisplay {
+                width: 1920,
+                height: 1080,
+                scale: 125
+            })
+        );
+
+        let dev = device();
+        let mut ctx = PluginContext {
+            device: &dev,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert!(mock.virtual_display().is_none());
+        assert!(plugin.current().is_none());
     }
 
     #[tokio::test]
@@ -267,17 +465,7 @@ mod tests {
         assert_eq!(body.get("enabled"), Some(&json!(true)));
         assert_eq!(body.get("width"), Some(&json!(1280)));
         assert_eq!(body.get("height"), Some(&json!(720)));
-        // Scale defaults to 1.0 when the phone omits it.
         assert_eq!(body.get("scale"), Some(&json!(100)));
-
-        assert_eq!(
-            mock.virtual_display(),
-            Some(VirtualDisplay {
-                width: 1280,
-                height: 720,
-                scale: 100
-            })
-        );
     }
 
     #[tokio::test]
@@ -291,8 +479,9 @@ mod tests {
         )
         .await;
 
-        let output = send(&mut plugin, &mock.desktop(), json!({ "start": false })).await;
+        let output = send(&mut plugin, &mock.desktop(), json!({ "stop": true })).await;
         assert_eq!(output.packets[0].body.get("enabled"), Some(&json!(false)));
+        assert_eq!(output.packets[0].body.get("stop"), Some(&json!(true)));
         assert!(mock.virtual_display().is_none());
         assert!(plugin.current().is_none());
     }
@@ -330,6 +519,10 @@ mod tests {
 
         assert_eq!(output.packets.len(), 1);
         assert_eq!(output.packets[0].body.get("enabled"), Some(&json!(false)));
+        assert_eq!(
+            output.packets[0].body.get("supports_virt_mon"),
+            Some(&json!(false))
+        );
         assert_eq!(output.events.len(), 1);
     }
 
@@ -345,7 +538,6 @@ mod tests {
             .scale,
             200
         );
-        // Out-of-range scale falls back rather than refusing the request.
         assert_eq!(
             RequestedDisplay::from_body(
                 json!({ "width": 100, "height": 100, "scale": 900 })

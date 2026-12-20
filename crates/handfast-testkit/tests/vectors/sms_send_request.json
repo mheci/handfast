@@ -1,0 +1,14 @@
+{
+  "id": 1731691234575,
+  "type": "kdeconnect.sms.request",
+  "body": {
+    "version": 2,
+    "sendSms": true,
+    "addresses": [
+      {
+        "address": "+15551234"
+      }
+    ],
+    "messageBody": "hello from handfast"
+  }
+}

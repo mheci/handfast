@@ -17,7 +17,7 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WirePacket {
     /// Deprecated packet identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_packet_id")]
     pub id: i64,
     /// Packet type.
     #[serde(rename = "type")]
@@ -71,6 +71,52 @@ pub enum TestkitError {
 
 /// Result alias.
 pub type Result<T> = std::result::Result<T, TestkitError>;
+
+fn deserialize_packet_id<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct IdVisitor;
+
+    impl serde::de::Visitor<'_> for IdVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a 64-bit integer or base-10 integer string")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(|_| E::custom("packet id overflows i64"))
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value.is_empty()
+                || !value
+                    .strip_prefix('-')
+                    .unwrap_or(value)
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                return Err(E::custom("packet id string is not a base-10 integer"));
+            }
+            value
+                .parse::<i64>()
+                .map_err(|_| E::custom("packet id string overflows i64"))
+        }
+    }
+
+    deserializer.deserialize_any(IdVisitor)
+}
 
 impl WirePacket {
     /// Validate the type and body shape.

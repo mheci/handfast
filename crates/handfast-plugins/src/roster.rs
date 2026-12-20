@@ -25,16 +25,8 @@ pub const CLIPBOARD: PluginMeta = PluginMeta {
     name: "clipboard",
     title: "Clipboard synchronization",
     status: IMPLEMENTED,
-    incoming: &[
-        types::CLIPBOARD,
-        types::CLIPBOARD_CONNECT,
-        types::CLIPBOARD_FILE,
-    ],
-    outgoing: &[
-        types::CLIPBOARD,
-        types::CLIPBOARD_CONNECT,
-        types::CLIPBOARD_FILE,
-    ],
+    incoming: &[types::CLIPBOARD, types::CLIPBOARD_CONNECT],
+    outgoing: &[types::CLIPBOARD, types::CLIPBOARD_CONNECT],
     desktop: DesktopRequirement::Clipboard,
 };
 
@@ -53,17 +45,19 @@ pub const CONTACTS: PluginMeta = PluginMeta {
     name: "contacts",
     title: "Sync contacts",
     status: IMPLEMENTED,
-    // A Handfast host serves its address book, so requests come in and the
-    // replies go out.
     incoming: &[
         types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS,
         types::CONTACTS_REQUEST_VCARDS_BY_UID,
-    ],
-    outgoing: &[
         types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
         types::CONTACTS_RESPONSE_VCARDS,
     ],
-    desktop: DesktopRequirement::Contacts,
+    outgoing: &[
+        types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS,
+        types::CONTACTS_REQUEST_VCARDS_BY_UID,
+        types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
+        types::CONTACTS_RESPONSE_VCARDS,
+    ],
+    desktop: DesktopRequirement::None,
 };
 
 /// Pressure-sensitive drawing tablet.
@@ -123,7 +117,7 @@ pub const MOUSEPAD: PluginMeta = PluginMeta {
     title: "Receive remote input",
     status: IMPLEMENTED,
     incoming: &[types::MOUSEPAD_REQUEST],
-    outgoing: &[types::MOUSEPAD_KEYBOARDSTATE],
+    outgoing: &[types::MOUSEPAD_ECHO, types::MOUSEPAD_KEYBOARDSTATE],
     desktop: DesktopRequirement::Input,
 };
 
@@ -144,7 +138,7 @@ pub const MPRISREMOTE: PluginMeta = PluginMeta {
     status: IMPLEMENTED,
     incoming: &[types::MPRIS],
     outgoing: &[types::MPRIS_REQUEST],
-    desktop: DesktopRequirement::Media,
+    desktop: DesktopRequirement::None,
 };
 
 /// Receive phone notifications.
@@ -239,7 +233,7 @@ pub const RUNCOMMAND: PluginMeta = PluginMeta {
     status: IMPLEMENTED,
     incoming: &[types::RUNCOMMAND_REQUEST],
     outgoing: &[types::RUNCOMMAND, types::RUNCOMMAND_OUTPUT],
-    desktop: DesktopRequirement::Shell,
+    desktop: DesktopRequirement::None,
 };
 
 /// Inhibit the screensaver while connected.
@@ -267,10 +261,9 @@ pub const SFTP: PluginMeta = PluginMeta {
     name: "sftp",
     title: "Remote filesystem browser",
     status: IMPLEMENTED,
-    // The peer asks for the server to start; the reply carries the details.
-    incoming: &[types::SFTP_REQUEST],
-    outgoing: &[types::SFTP],
-    desktop: DesktopRequirement::Files,
+    incoming: &[types::SFTP, types::SFTP_REQUEST],
+    outgoing: &[types::SFTP_REQUEST, types::SFTP],
+    desktop: DesktopRequirement::None,
 };
 
 /// File, URL and text sharing.
@@ -290,8 +283,10 @@ pub const SHAREINPUTDEVICES: PluginMeta = PluginMeta {
     name: "shareinputdevices",
     title: "Share input devices",
     status: IMPLEMENTED,
-    // The peer asks to share and then sends input.
-    incoming: &[types::SHAREINPUTDEVICES_REQUEST, types::MOUSEPAD_REQUEST],
+    // Pointer and key packets arrive on `mousepad` (`MOUSEPAD_REQUEST`), so
+    // `shareinputdevices` only handles the explicit session handshake to avoid
+    // double-dispatching every pointer event.
+    incoming: &[types::SHAREINPUTDEVICES_REQUEST],
     outgoing: &[types::SHAREINPUTDEVICES],
     desktop: DesktopRequirement::Input,
 };
@@ -348,8 +343,8 @@ pub const VIRTUALMONITOR: PluginMeta = PluginMeta {
     name: "virtualmonitor",
     title: "Virtual monitor",
     status: IMPLEMENTED,
-    incoming: &[types::VIRTUALMONITOR_REQUEST],
-    outgoing: &[types::VIRTUALMONITOR],
+    incoming: &[types::VIRTUALMONITOR, types::VIRTUALMONITOR_REQUEST],
+    outgoing: &[types::VIRTUALMONITOR, types::VIRTUALMONITOR_REQUEST],
     desktop: DesktopRequirement::Display,
 };
 

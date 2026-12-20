@@ -1,23 +1,26 @@
-//! Minimal same-user local control channel.
+//! Same-user local control channel.
 //!
-//! The channel carries four requests, `share`, `status`, `shutdown` and
-//! `pairing decision`. Unix uses a Unix domain socket with a peer-credential
-//! check; Windows uses a named pipe with a current-user DACL. The frame is a
-//! 4-byte big-endian length followed by JSON, capped at 64 KiB.
+//! Unix uses a Unix domain socket with a peer-credential check; Windows uses a
+//! per-`data_dir` named pipe with a current-user DACL. Each frame is a 4-byte
+//! big-endian length followed by JSON, capped at [`MAX_FRAME`] (4 MiB).
 //!
 //! The server never touches the session map. It forwards a [`DaemonCommand`] to
 //! the daemon event loop and relays the framed result. The path is validated by
 //! `Files::open_outgoing` inside the session, so a directory or special file
 //! fails before a packet is sent.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use handfast_desktop::Desktop;
 use handfast_proto::DeviceId;
+use handfast_runtime::{DeviceTelemetry, PluginAction, PluginSlotStatus, SftpCredentials};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -27,11 +30,24 @@ use tokio::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 mod windows;
 
-/// Largest accepted frame body.
-pub const MAX_FRAME: usize = 64 * 1024;
+/// Largest accepted frame body (4 MiB on the same-user local IPC channel to
+/// safely accommodate enriched GUI telemetry snapshots).
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 /// Deadline for one frame read or write.
 pub const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default synchronous RPC deadline for [`ControlClient`] requests.
+pub const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Transfer deadline for [`ControlClient::share_file`].
+pub const SHARE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum idle [`ControlClient`] instances retained per `data_dir` in [`ControlPool`].
+const MAX_POOLED_CLIENTS_PER_DIR: usize = 4;
+
+/// Idle keep-alive timeout on an established local control connection.
+const CONTROL_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 
 /// The message the server writes when the daemon has stopped.
 const DAEMON_SHUT_DOWN: &str = "daemon shut down";
@@ -67,6 +83,69 @@ pub enum ControlRequest {
         /// cannot answer a newer prompt for the same device.
         fingerprint: String,
     },
+    /// Send an outbound protocol v8 pairing request to a connected unpaired device.
+    PairRequest {
+        /// Target device ID. The daemon validates it.
+        device_id: String,
+    },
+    /// Unpair a paired device or cancel a pending pairing request.
+    Unpair {
+        /// Target device ID. The daemon validates it.
+        device_id: String,
+    },
+    /// Execute an outbound plugin action on a connected paired device.
+    PluginAction {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Typed outbound action to dispatch through `DeviceHost::act`.
+        action: PluginAction,
+    },
+    /// Read one enriched GUI snapshot (status, live telemetry, 31-plugin roster,
+    /// overrides, and editable host configuration).
+    GuiSnapshot,
+    /// Read one enriched GUI snapshot only when the daemon's monotonic state
+    /// revision differs from `since_revision` (returns a tiny unchanged marker
+    /// when idle, skipping `redb`, telemetry cloning, and 30 KB JSON).
+    GuiSnapshotIfChanged {
+        /// Last revision observed by the caller (`0` forces a full snapshot).
+        since_revision: u64,
+    },
+    /// Set or clear a global default plugin enable/disable override (`None` clears).
+    SetGlobalPluginEnabled {
+        /// Roster plugin name.
+        plugin: String,
+        /// `Some(true)` enable, `Some(false)` disable, `None` clear override.
+        enabled: Option<bool>,
+    },
+    /// Set or clear a per-device plugin enable/disable override (`None` clears).
+    SetDevicePluginEnabled {
+        /// Target device ID.
+        device_id: DeviceId,
+        /// Roster plugin name.
+        plugin: String,
+        /// `Some(true)` enable, `Some(false)` disable, `None` clear override.
+        enabled: Option<bool>,
+    },
+    /// Validate and save host configuration (`plugins.toml` + persisted settings).
+    SaveConfig {
+        /// New configuration payload.
+        config: SaveConfigRequest,
+    },
+    /// Fetch on-demand SFTP credentials for an active connected device.
+    ///
+    /// Credentials are intentionally excluded from periodic [`Self::GuiSnapshot`]
+    /// polling so ephemeral passwords are only transmitted when explicitly requested.
+    GetSftpCredentials {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+    },
+    /// Cancel an active or queued inbound or outbound file transfer.
+    CancelTransfer {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Transfer identifier reported in [`TransferSummary::transfer_id`].
+        transfer_id: u64,
+    },
 }
 
 /// One response on the local control channel.
@@ -86,6 +165,53 @@ pub enum ControlResponse {
     ShuttingDown,
     /// The daemon recorded the pairing decision.
     Decided,
+    /// The daemon sent an outbound pairing request.
+    PairRequested {
+        /// 8-character uppercase hex SAS verification key matching KDE Connect.
+        verification_key: String,
+    },
+    /// The daemon unpaired the device (or cancelled its pending request).
+    Unpaired,
+    /// The plugin action executed without error.
+    ActionOk,
+    /// Enriched GUI snapshot.
+    GuiSnapshot {
+        /// Boxed so the enum stays compact.
+        snapshot: Box<GuiSnapshot>,
+    },
+    /// Enriched GUI snapshot paired with the daemon's monotonic state revision.
+    GuiSnapshotRevision {
+        /// Current daemon state revision.
+        revision: u64,
+        /// Boxed so the enum stays compact.
+        snapshot: Box<GuiSnapshot>,
+    },
+    /// Compact reply to [`ControlRequest::GuiSnapshotIfChanged`] when no daemon
+    /// state has mutated since `since_revision`.
+    GuiSnapshotUnchanged {
+        /// Current daemon state revision (equals `since_revision`).
+        revision: u64,
+        /// Whole seconds since the daemon started.
+        uptime_secs: u64,
+    },
+    /// Global or per-device plugin override was persisted and hot-applied.
+    PluginUpdated,
+    /// Configuration was validated and persisted.
+    ConfigSaved {
+        /// `true` when changes such as `device_name` or `incoming_dir` require
+        /// a daemon restart to take full effect.
+        restart_required: bool,
+    },
+    /// On-demand SFTP credentials for a connected peer, if active.
+    SftpCredentials {
+        /// Ephemeral SFTP session credentials (or `None` when not mounted).
+        credentials: Option<SftpCredentials>,
+    },
+    /// Result of [`ControlRequest::CancelTransfer`].
+    TransferCancelled {
+        /// `true` when an active or queued transfer matched `transfer_id` and was cancelled.
+        cancelled: bool,
+    },
     /// The request failed. The message is safe to print.
     Err {
         /// Failure reason.
@@ -162,10 +288,16 @@ pub struct PairedDevice {
 /// A pairing request waiting for an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingSummary {
+    /// Peer device ID.
     pub device_id: DeviceId,
+    /// Peer display name.
     pub device_name: String,
     /// SHA-256 of the peer certificate as hex.
     pub fingerprint: String,
+    /// 8-character uppercase hex SAS verification key matching KDE Connect
+    /// (`SHA-256(max(spki) || min(spki) || timestamp)`).
+    #[serde(default)]
+    pub verification_key: Option<String>,
 }
 
 /// An in-flight transfer.
@@ -179,6 +311,78 @@ pub struct TransferSummary {
     pub bytes: u64,
     /// Declared total, or `None` when the peer sent no size.
     pub total: Option<u64>,
+    /// Sanitized file basename being transferred, when known.
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Transfer direction (`"inbound"` or `"outbound"`), when known.
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+/// One allowlisted RunCommand entry stored in `plugins.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RunCommandEntry {
+    /// Stable command key sent by peers.
+    pub key: String,
+    /// Display name shown on the peer device.
+    pub name: String,
+    /// Direct executable path + arguments (never executed through a shell).
+    pub command: String,
+}
+
+/// Snapshot of host-level editable daemon configuration (`plugins.toml` + `state.db`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DaemonConfigSnapshot {
+    /// Persisted custom device name override (`None` uses the OS hostname).
+    pub configured_device_name: Option<String>,
+    /// Persisted custom incoming directory override (`None` uses the OS default).
+    pub configured_incoming_dir: Option<PathBuf>,
+    /// Configured RunCommand allowlist entries.
+    pub run_commands: Vec<RunCommandEntry>,
+    /// Configured `sendnotifications` application allowlist.
+    pub send_notifications_apps: Vec<String>,
+    /// Optional local vCard directory for serving contacts.
+    pub contacts_directory: Option<PathBuf>,
+    /// Whether Linux ModemManager (`mmtelephony`) polling is enabled.
+    pub mmtelephony_enabled: bool,
+    /// Resolved path to `plugins.toml`.
+    pub config_file: PathBuf,
+    /// Resolved path to the daemon log file (`handfast.log`).
+    pub log_file: PathBuf,
+}
+
+/// Editable configuration payload submitted by [`ControlRequest::SaveConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SaveConfigRequest {
+    /// Optional custom device name (`None` or blank resets to OS hostname).
+    pub device_name: Option<String>,
+    /// Optional custom incoming directory (`None` or empty resets to OS default).
+    pub incoming_dir: Option<PathBuf>,
+    /// Allowlisted RunCommand entries.
+    pub run_commands: Vec<RunCommandEntry>,
+    /// Allowed application names for `sendnotifications`.
+    pub send_notifications_apps: Vec<String>,
+    /// Optional vCard directory for `contacts`.
+    pub contacts_directory: Option<PathBuf>,
+    /// Enable Linux ModemManager (`mmtelephony`) polling.
+    pub mmtelephony_enabled: bool,
+}
+
+/// Enriched snapshot returned by [`ControlRequest::GuiSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiSnapshot {
+    /// Base daemon status (identity, connected/paired/pending devices, transfers).
+    pub status: DaemonStatus,
+    /// Live structured telemetry for every active connected paired session.
+    pub telemetry: Vec<(DeviceId, DeviceTelemetry)>,
+    /// Static descriptor for all 31 roster plugins on this host's desktop adapters.
+    pub roster_plugins: Vec<PluginSlotStatus>,
+    /// Global plugin default overrides from `state.db`.
+    pub global_plugin_overrides: Vec<(String, bool)>,
+    /// Per-device plugin overrides from `state.db` for every paired device.
+    pub device_plugin_overrides: Vec<(DeviceId, Vec<(String, bool)>)>,
+    /// Current editable daemon configuration (`plugins.toml` + persisted settings).
+    pub config: DaemonConfigSnapshot,
 }
 
 /// One command for the daemon event loop.
@@ -211,6 +415,86 @@ pub enum DaemonCommand {
         accept: bool,
         /// Fingerprint the caller saw, checked against the open prompt.
         fingerprint: String,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Send an outbound pairing request to a connected unpaired device.
+    PairRequest {
+        /// Target device ID.
+        device_id: DeviceId,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Unpair a device or cancel a pending pairing request.
+    Unpair {
+        /// Target device ID.
+        device_id: DeviceId,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Execute an outbound plugin action on a connected paired device.
+    PluginAction {
+        /// Target device ID.
+        device_id: DeviceId,
+        /// Typed plugin action.
+        action: PluginAction,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Build an enriched [`GuiSnapshot`] and reply.
+    GuiSnapshot {
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Reply with [`ControlResponse::GuiSnapshotUnchanged`] when the daemon's
+    /// state revision equals `since_revision`, or [`ControlResponse::GuiSnapshotRevision`]
+    /// with a fresh snapshot otherwise.
+    GuiSnapshotIfChanged {
+        /// Last revision observed by the caller (`0` forces a full snapshot).
+        since_revision: u64,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Persist and hot-apply a global default plugin override.
+    SetGlobalPluginEnabled {
+        /// Roster plugin name.
+        plugin: String,
+        /// Enable/disable override, or `None` to clear.
+        enabled: Option<bool>,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Persist and hot-apply a per-device plugin override.
+    SetDevicePluginEnabled {
+        /// Target device ID.
+        device_id: DeviceId,
+        /// Roster plugin name.
+        plugin: String,
+        /// Enable/disable override, or `None` to clear.
+        enabled: Option<bool>,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Validate and persist `plugins.toml` and store settings.
+    SaveConfig {
+        /// Configuration payload.
+        config: SaveConfigRequest,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Fetch on-demand SFTP credentials for an active connected device.
+    GetSftpCredentials {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Cancel an active or queued transfer on a connected device session.
+    CancelTransfer {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Transfer identifier to cancel.
+        transfer_id: u64,
         /// Reply sender.
         reply: oneshot::Sender<ControlResponse>,
     },
@@ -252,6 +536,700 @@ pub enum ControlError {
     Remote(String),
 }
 
+/// Result of [`ControlClient::gui_snapshot_with_fallback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSnapshotResult {
+    /// Snapshot received from the daemon or synthesized from legacy `Status`.
+    pub snapshot: GuiSnapshot,
+    /// `true` when the daemon rejected `GuiSnapshot` and `Status` fallback was used.
+    pub legacy_fallback: bool,
+}
+
+/// Result of [`ControlClient::gui_snapshot_if_changed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSnapshotPollResult {
+    /// Monotonic daemon state revision (`0` for legacy daemons without revision support).
+    pub revision: u64,
+    /// Whole seconds since the daemon started.
+    pub uptime_secs: u64,
+    /// `true` when `snapshot` carries a freshly decoded [`GuiSnapshot`].
+    pub changed: bool,
+    /// Present when `changed == true`, `None` on fast unchanged polls.
+    pub snapshot: Option<GuiSnapshot>,
+    /// `true` when the daemon rejected `GuiSnapshot` and `Status` fallback was used.
+    pub legacy_fallback: bool,
+}
+
+/// Synthesize a backward-compatible [`GuiSnapshot`] from a bare [`DaemonStatus`].
+#[must_use]
+pub fn synthesize_legacy_snapshot(status: DaemonStatus, data_dir: &Path) -> GuiSnapshot {
+    let roster_plugins = handfast_plugins::registry().plugin_slots(&Desktop::default());
+    GuiSnapshot {
+        status,
+        telemetry: Vec::new(),
+        roster_plugins,
+        global_plugin_overrides: Vec::new(),
+        device_plugin_overrides: Vec::new(),
+        config: DaemonConfigSnapshot {
+            configured_device_name: None,
+            configured_incoming_dir: None,
+            run_commands: Vec::new(),
+            send_notifications_apps: Vec::new(),
+            contacts_directory: None,
+            mmtelephony_enabled: false,
+            config_file: data_dir.join("plugins.toml"),
+            log_file: crate::service::default_log_path(data_dir),
+        },
+    }
+}
+
+#[cfg(windows)]
+type ControlStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type ControlStream = UnixStream;
+#[cfg(not(any(unix, windows)))]
+type ControlStream = ();
+
+#[cfg(windows)]
+struct CachedEndpoint {
+    pipe_name: OnceLock<String>,
+}
+
+#[cfg(unix)]
+struct CachedEndpoint {
+    socket_path: PathBuf,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct CachedEndpoint;
+
+/// Maximum framing buffer capacity retained across keep-alive requests so an
+/// occasional 30 KB full snapshot never pins excess memory permanently.
+const RETAINED_FRAME_BUF_CAP: usize = 16 * 1024;
+
+#[cfg(any(unix, windows))]
+struct ControlConnState {
+    stream: Option<ControlStream>,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+#[cfg(any(unix, windows))]
+impl ControlConnState {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            read_buf: Vec::with_capacity(512),
+            write_buf: Vec::with_capacity(512),
+        }
+    }
+}
+
+/// Synchronous local control-channel client backed by a dedicated current-thread
+/// Tokio runtime, a persistent keep-alive control stream, and reusable frame
+/// buffers.
+///
+/// Call from outside an active Tokio runtime (or from a blocking thread).
+pub struct ControlClient {
+    data_dir: PathBuf,
+    endpoint: CachedEndpoint,
+    // Declared BEFORE `runtime` so any live keep-alive stream drops while its
+    // owning Tokio reactor is still alive.
+    #[cfg(any(unix, windows))]
+    conn: Mutex<ControlConnState>,
+    runtime: tokio::runtime::Runtime,
+    request_timeout: Duration,
+}
+
+impl ControlClient {
+    /// Build a control client for `data_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the internal Tokio runtime cannot be created.
+    pub fn new(data_dir: PathBuf) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        #[cfg(windows)]
+        let endpoint = CachedEndpoint {
+            pipe_name: OnceLock::new(),
+        };
+        #[cfg(unix)]
+        let endpoint = CachedEndpoint {
+            socket_path: control_path(&data_dir),
+        };
+        #[cfg(not(any(unix, windows)))]
+        let endpoint = CachedEndpoint;
+        Ok(Self {
+            data_dir,
+            endpoint,
+            #[cfg(any(unix, windows))]
+            conn: Mutex::new(ControlConnState::new()),
+            runtime,
+            request_timeout: CONTROL_RPC_TIMEOUT,
+        })
+    }
+
+    /// The daemon state directory this client targets.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    async fn connect_endpoint(&self) -> Result<ControlStream, ControlError> {
+        #[cfg(windows)]
+        {
+            let name = match self.endpoint.pipe_name.get() {
+                Some(name) => name.as_str(),
+                None => {
+                    let resolved = windows::resolve_pipe_name(&self.data_dir)?;
+                    self.endpoint.pipe_name.get_or_init(|| resolved).as_str()
+                }
+            };
+            windows::connect_named(name).await
+        }
+        #[cfg(unix)]
+        {
+            match UnixStream::connect(&self.endpoint.socket_path).await {
+                Ok(stream) => Ok(stream),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    Err(ControlError::NotRunning)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(ControlError::Endpoint(
+                "the local control channel is not supported on this platform".to_string(),
+            ))
+        }
+    }
+
+    fn request(&self, request: &ControlRequest) -> Result<ControlResponse, ControlError> {
+        self.request_with_timeout(request, self.request_timeout, "reply")
+    }
+
+    fn request_with_timeout(
+        &self,
+        request: &ControlRequest,
+        timeout: Duration,
+        label: &'static str,
+    ) -> Result<ControlResponse, ControlError> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (request, timeout, label);
+            Err(ControlError::Endpoint(
+                "the local control channel is not supported on this platform".to_string(),
+            ))
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let keep_alive = !matches!(request, ControlRequest::Shutdown);
+            let mut state = self
+                .conn
+                .lock()
+                .map_err(|_| ControlError::Io(io::Error::other("control stream lock poisoned")))?;
+            let ControlConnState {
+                stream: slot,
+                read_buf,
+                write_buf,
+            } = &mut *state;
+            let cached = slot.take();
+            let result = self.runtime.block_on(async {
+                tokio::time::timeout(timeout, async {
+                    if let Some(mut existing) = cached {
+                        match send_on_with_bufs(&mut existing, request, write_buf, read_buf).await {
+                            Ok(response) => return Ok((Some(existing), response)),
+                            Err(ControlError::Io(_)) => {
+                                // Server closed idle keep-alive connection or restarted;
+                                // reconnect once transparently below.
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let mut fresh = self.connect_endpoint().await?;
+                    let response =
+                        send_on_with_bufs(&mut fresh, request, write_buf, read_buf).await?;
+                    Ok((Some(fresh), response))
+                })
+                .await
+                .map_err(|_| ControlError::Timeout(label))?
+            });
+            trim_retained_buf(read_buf);
+            trim_retained_buf(write_buf);
+            match result {
+                Ok((stream, response)) => {
+                    if keep_alive {
+                        *slot = stream;
+                    }
+                    Ok(response)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    /// Read one daemon status snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the response is unexpected.
+    pub fn status(&self) -> Result<DaemonStatus, ControlError> {
+        match self.request(&ControlRequest::Status)? {
+            ControlResponse::Status { status } => Ok(*status),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Ask the daemon to shut down through its bounded path.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the response is unexpected.
+    pub fn shutdown(&self) -> Result<(), ControlError> {
+        match self.request(&ControlRequest::Shutdown)? {
+            ControlResponse::ShuttingDown => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Read an enriched [`GuiSnapshot`] from the running daemon.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the response is unexpected.
+    pub fn gui_snapshot(&self) -> Result<GuiSnapshot, ControlError> {
+        match self.request(&ControlRequest::GuiSnapshot)? {
+            ControlResponse::GuiSnapshot { snapshot } => Ok(*snapshot),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Read an enriched [`GuiSnapshot`], falling back to legacy [`Self::status`]
+    /// synthesis when an older daemon rejects `GuiSnapshot` with a remote error.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the fallback status request fails.
+    pub fn gui_snapshot_with_fallback(&self) -> Result<GuiSnapshotResult, ControlError> {
+        match self.gui_snapshot() {
+            Ok(snapshot) => Ok(GuiSnapshotResult {
+                snapshot,
+                legacy_fallback: false,
+            }),
+            Err(ControlError::Remote(_)) => {
+                let status = self.status()?;
+                Ok(GuiSnapshotResult {
+                    snapshot: synthesize_legacy_snapshot(status, &self.data_dir),
+                    legacy_fallback: true,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Conditionally poll the daemon's enriched [`GuiSnapshot`] when its
+    /// monotonic state revision differs from `since_revision`.
+    ///
+    /// Falls back transparently to [`Self::gui_snapshot_with_fallback`] when
+    /// connected to an older daemon that does not understand
+    /// [`ControlRequest::GuiSnapshotIfChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the control channel encounters an I/O or
+    /// framing error.
+    pub fn gui_snapshot_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Result<GuiSnapshotPollResult, ControlError> {
+        let req = ControlRequest::GuiSnapshotIfChanged {
+            since_revision: since_revision.unwrap_or(0),
+        };
+        match self.request(&req) {
+            Ok(ControlResponse::GuiSnapshotUnchanged {
+                revision,
+                uptime_secs,
+            }) => Ok(GuiSnapshotPollResult {
+                revision,
+                uptime_secs,
+                changed: false,
+                snapshot: None,
+                legacy_fallback: false,
+            }),
+            Ok(ControlResponse::GuiSnapshotRevision { revision, snapshot }) => {
+                let uptime_secs = snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(*snapshot),
+                    legacy_fallback: false,
+                })
+            }
+            Ok(ControlResponse::GuiSnapshot { snapshot }) => {
+                let uptime_secs = snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(*snapshot),
+                    legacy_fallback: false,
+                })
+            }
+            Ok(ControlResponse::Err { .. }) | Err(ControlError::Remote(_)) => {
+                let fallback = self.gui_snapshot_with_fallback()?;
+                let uptime_secs = fallback.snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(fallback.snapshot),
+                    legacy_fallback: fallback.legacy_fallback,
+                })
+            }
+            Err(ControlError::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                // Older daemons close the connection without replying when they
+                // fail to deserialize an unknown `ControlRequest` variant.
+                let fallback = self.gui_snapshot_with_fallback()?;
+                let uptime_secs = fallback.snapshot.status.uptime_secs;
+                Ok(GuiSnapshotPollResult {
+                    revision: 0,
+                    uptime_secs,
+                    changed: true,
+                    snapshot: Some(fallback.snapshot),
+                    legacy_fallback: fallback.legacy_fallback,
+                })
+            }
+            Ok(_) => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Send a local file to a connected paired device and return bytes transferred.
+    ///
+    /// Uses [`SHARE_TRANSFER_TIMEOUT`] (`300s`) so large file transfers do not
+    /// trip the short control RPC deadline.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers, the path is unreadable, or transfer fails.
+    pub fn share_file(&self, device_id: &DeviceId, path: PathBuf) -> Result<u64, ControlError> {
+        let request = ControlRequest::Share {
+            device_id: device_id.clone(),
+            path,
+        };
+        match self.request_with_timeout(&request, SHARE_TRANSFER_TIMEOUT, "share transfer")? {
+            ControlResponse::Ok { bytes } => Ok(bytes),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Answer one pending pairing request.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers, the request is unknown or answered, the
+    /// fingerprint no longer matches the open prompt, or the response is not an
+    /// acknowledgement.
+    pub fn pairing_decision(
+        &self,
+        device_id: &DeviceId,
+        accept: bool,
+        fingerprint: &str,
+    ) -> Result<(), ControlError> {
+        let request = ControlRequest::PairingDecision {
+            device_id: device_id.as_str().to_string(),
+            accept,
+            fingerprint: fingerprint.to_string(),
+        };
+        match self.request(&request)? {
+            ControlResponse::Decided => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Initiate an outbound pairing request to a connected unpaired device and
+    /// return the 8-character uppercase hex SAS verification key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers, the device is not connected or already
+    /// paired, or the response is unexpected.
+    pub fn pair_request(&self, device_id: &DeviceId) -> Result<String, ControlError> {
+        let request = ControlRequest::PairRequest {
+            device_id: device_id.as_str().to_string(),
+        };
+        match self.request(&request)? {
+            ControlResponse::PairRequested { verification_key } => Ok(verification_key),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Unpair a device or cancel its pending pairing request.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers, the device is unknown, or the response is
+    /// unexpected.
+    pub fn unpair(&self, device_id: &DeviceId) -> Result<(), ControlError> {
+        let request = ControlRequest::Unpair {
+            device_id: device_id.as_str().to_string(),
+        };
+        match self.request(&request)? {
+            ControlResponse::Unpaired => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Execute an outbound plugin action on a connected paired device.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers, the device is not connected, or the plugin
+    /// rejects the action.
+    pub fn plugin_action(
+        &self,
+        device_id: &DeviceId,
+        action: PluginAction,
+    ) -> Result<(), ControlError> {
+        let request = ControlRequest::PluginAction {
+            device_id: device_id.clone(),
+            action,
+        };
+        match self.request(&request)? {
+            ControlResponse::ActionOk => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Set or clear a global default plugin override (`None` clears).
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the daemon rejects the plugin name.
+    pub fn set_global_plugin_enabled(
+        &self,
+        plugin: &str,
+        enabled: Option<bool>,
+    ) -> Result<(), ControlError> {
+        let request = ControlRequest::SetGlobalPluginEnabled {
+            plugin: plugin.to_string(),
+            enabled,
+        };
+        match self.request(&request)? {
+            ControlResponse::PluginUpdated => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Set or clear a per-device plugin override (`None` clears).
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the daemon rejects the change.
+    pub fn set_device_plugin_enabled(
+        &self,
+        device_id: &DeviceId,
+        plugin: &str,
+        enabled: Option<bool>,
+    ) -> Result<(), ControlError> {
+        let request = ControlRequest::SetDevicePluginEnabled {
+            device_id: device_id.clone(),
+            plugin: plugin.to_string(),
+            enabled,
+        };
+        match self.request(&request)? {
+            ControlResponse::PluginUpdated => Ok(()),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Validate and save host configuration (`plugins.toml` + persisted settings).
+    /// Returns `true` when a daemon restart is required.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or validation fails.
+    pub fn save_config(&self, config: SaveConfigRequest) -> Result<bool, ControlError> {
+        match self.request(&ControlRequest::SaveConfig { config })? {
+            ControlResponse::ConfigSaved { restart_required } => Ok(restart_required),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Fetch on-demand SFTP credentials for an active connected device.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the device is not connected.
+    pub fn get_sftp_credentials(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<SftpCredentials>, ControlError> {
+        let request = ControlRequest::GetSftpCredentials {
+            device_id: device_id.clone(),
+        };
+        match self.request(&request)? {
+            ControlResponse::SftpCredentials { credentials } => Ok(credentials),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+
+    /// Cancel an active or queued inbound or outbound file transfer.
+    ///
+    /// Returns `Ok(true)` when a matching transfer was found and cancelled,
+    /// or `Ok(false)` if the transfer had already completed or was unknown.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the device is not connected.
+    pub fn cancel_transfer(
+        &self,
+        device_id: &DeviceId,
+        transfer_id: u64,
+    ) -> Result<bool, ControlError> {
+        let request = ControlRequest::CancelTransfer {
+            device_id: device_id.clone(),
+            transfer_id,
+        };
+        match self.request(&request)? {
+            ControlResponse::TransferCancelled { cancelled } => Ok(cancelled),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
+}
+
+/// Per-`data_dir` warm pool of reusable [`ControlClient`] instances.
+pub struct ControlPool;
+
+/// Guard holding a checked-out [`ControlClient`]; returns it to [`ControlPool`]
+/// on drop up to `MAX_POOLED_CLIENTS_PER_DIR`.
+pub struct PooledControl {
+    data_dir: PathBuf,
+    client: Option<ControlClient>,
+}
+
+impl ControlPool {
+    /// Check out a warm [`ControlClient`] for `data_dir`, constructing one when
+    /// the pool bucket is empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a new client's internal Tokio runtime cannot be created.
+    pub fn checkout(data_dir: &Path) -> io::Result<PooledControl> {
+        if let Ok(mut map) = control_pool().lock() {
+            if let Some(bucket) = map.get_mut(data_dir) {
+                if let Some(existing) = bucket.pop() {
+                    return Ok(PooledControl {
+                        data_dir: data_dir.to_path_buf(),
+                        client: Some(existing),
+                    });
+                }
+            }
+        }
+        let fresh = ControlClient::new(data_dir.to_path_buf())?;
+        Ok(PooledControl {
+            data_dir: data_dir.to_path_buf(),
+            client: Some(fresh),
+        })
+    }
+
+    #[cfg(test)]
+    fn idle_count(data_dir: &Path) -> usize {
+        control_pool()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(data_dir).map(Vec::len))
+            .unwrap_or(0)
+    }
+}
+
+impl PooledControl {
+    /// Borrow the underlying [`ControlClient`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the client slot is unexpectedly absent.
+    pub fn client(&self) -> Result<&ControlClient, ControlError> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| ControlError::Io(io::Error::other("control client missing")))
+    }
+}
+
+impl Drop for PooledControl {
+    fn drop(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        if let Ok(mut map) = control_pool().lock() {
+            let bucket = map.entry(self.data_dir.clone()).or_default();
+            if bucket.len() < MAX_POOLED_CLIENTS_PER_DIR {
+                bucket.push(client);
+            }
+        }
+    }
+}
+
+fn control_pool() -> &'static Mutex<HashMap<PathBuf, Vec<ControlClient>>> {
+    static POOL: OnceLock<Mutex<HashMap<PathBuf, Vec<ControlClient>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Entry point for the local control server.
 pub struct ControlServer;
 
@@ -260,7 +1238,7 @@ impl ControlServer {
     ///
     /// Unix binds `$XDG_RUNTIME_DIR/handfast/handfast.sock` when
     /// `XDG_RUNTIME_DIR` is set and non-empty, else `<data_dir>/handfast.sock`.
-    /// Windows creates `\\.\pipe\handfast-<user>`.
+    /// Windows creates `\\.\pipe\handfast-<SID>-<hash>`.
     ///
     /// # Errors
     ///
@@ -277,8 +1255,7 @@ impl ControlServer {
         }
         #[cfg(windows)]
         {
-            let _ = data_dir;
-            windows::start(commands).await
+            windows::start(data_dir, commands).await
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -342,8 +1319,7 @@ pub async fn send_request(
     }
     #[cfg(windows)]
     {
-        let _ = data_dir;
-        let mut stream = windows::connect().await?;
+        let mut stream = windows::connect(data_dir).await?;
         send_on(&mut stream, request).await
     }
     #[cfg(not(any(unix, windows)))]
@@ -382,33 +1358,96 @@ async fn send_on<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    write_frame(stream, request).await?;
-    let body = read_frame(stream, None).await?;
-    Ok(serde_json::from_slice(&body)?)
+    let mut write_buf = Vec::with_capacity(256);
+    let mut read_buf = Vec::with_capacity(256);
+    send_on_with_bufs(stream, request, &mut write_buf, &mut read_buf).await
 }
 
-/// Serve one connection: read one request, forward it, write one response.
-async fn serve<S>(mut stream: S, commands: mpsc::Sender<DaemonCommand>)
+async fn send_on_with_bufs<S>(
+    stream: &mut S,
+    request: &ControlRequest,
+    write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+) -> Result<ControlResponse, ControlError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let body = match read_frame(&mut stream, Some(CONTROL_IO_TIMEOUT)).await {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::debug!(%error, "control request closed without a response");
+    write_frame_into(stream, request, write_buf).await?;
+    // Large file shares can outlive a short RPC timeout, while control queries
+    // and shutdown must never hang indefinitely.
+    let reply_limit = match request {
+        ControlRequest::Share { .. } => None,
+        ControlRequest::PluginAction { .. } => Some(Duration::from_secs(10)),
+        ControlRequest::Status
+        | ControlRequest::Shutdown
+        | ControlRequest::PairingDecision { .. }
+        | ControlRequest::PairRequest { .. }
+        | ControlRequest::Unpair { .. }
+        | ControlRequest::GuiSnapshot
+        | ControlRequest::GuiSnapshotIfChanged { .. }
+        | ControlRequest::SetGlobalPluginEnabled { .. }
+        | ControlRequest::SetDevicePluginEnabled { .. }
+        | ControlRequest::SaveConfig { .. }
+        | ControlRequest::GetSftpCredentials { .. }
+        | ControlRequest::CancelTransfer { .. } => Some(CONTROL_IO_TIMEOUT),
+    };
+    read_frame_into(stream, reply_limit, read_buf).await?;
+    Ok(serde_json::from_slice(read_buf)?)
+}
+
+/// Serve one connection in a keep-alive loop until the client disconnects,
+/// sends malformed JSON, exceeds idle timeout, or the server shuts down.
+///
+/// Reuses framing buffers across requests so steady-state idle polls and
+/// pointer actions allocate zero framing buffers per RPC.
+async fn serve<S>(
+    mut stream: S,
+    commands: mpsc::Sender<DaemonCommand>,
+    mut stop: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut handled_any = false;
+    let mut read_buf = Vec::with_capacity(512);
+    let mut write_buf = Vec::with_capacity(512);
+    loop {
+        if *stop.borrow() {
             return;
         }
-    };
-    let request = match serde_json::from_slice::<ControlRequest>(&body) {
-        Ok(request) => request,
-        Err(error) => {
-            tracing::debug!(%error, "control request is not valid json");
+        let read_limit = if handled_any {
+            CONTROL_KEEPALIVE_IDLE
+        } else {
+            CONTROL_IO_TIMEOUT
+        };
+        let read_res = tokio::select! {
+            _ = stop.changed() => return,
+            res = read_frame_into(&mut stream, Some(read_limit), &mut read_buf) => res,
+        };
+        if let Err(error) = read_res {
+            if !handled_any {
+                tracing::debug!(%error, "control request closed without a response");
+            }
             return;
         }
-    };
-    let response = dispatch(request, commands).await;
-    if let Err(error) = write_frame(&mut stream, &response).await {
-        tracing::debug!(%error, "failed to write the control response");
+        let request = match serde_json::from_slice::<ControlRequest>(&read_buf) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::debug!(%error, "control request is not valid json");
+                return;
+            }
+        };
+        let is_shutdown = matches!(request, ControlRequest::Shutdown);
+        let response = dispatch(request, commands.clone()).await;
+        if let Err(error) = write_frame_into(&mut stream, &response, &mut write_buf).await {
+            tracing::debug!(%error, "failed to write the control response");
+            return;
+        }
+        trim_retained_buf(&mut read_buf);
+        trim_retained_buf(&mut write_buf);
+        handled_any = true;
+        if is_shutdown {
+            return;
+        }
     }
 }
 
@@ -442,6 +1481,63 @@ async fn dispatch(
                 reply,
             }
         }
+        ControlRequest::PairRequest { device_id } => {
+            let Ok(device_id) = DeviceId::new(&device_id) else {
+                return ControlResponse::Err {
+                    message: format!("{device_id} is not a device ID"),
+                };
+            };
+            DaemonCommand::PairRequest { device_id, reply }
+        }
+        ControlRequest::Unpair { device_id } => {
+            let Ok(device_id) = DeviceId::new(&device_id) else {
+                return ControlResponse::Err {
+                    message: format!("{device_id} is not a device ID"),
+                };
+            };
+            DaemonCommand::Unpair { device_id, reply }
+        }
+        ControlRequest::PluginAction { device_id, action } => DaemonCommand::PluginAction {
+            device_id,
+            action,
+            reply,
+        },
+        ControlRequest::GuiSnapshot => DaemonCommand::GuiSnapshot { reply },
+        ControlRequest::GuiSnapshotIfChanged { since_revision } => {
+            DaemonCommand::GuiSnapshotIfChanged {
+                since_revision,
+                reply,
+            }
+        }
+        ControlRequest::SetGlobalPluginEnabled { plugin, enabled } => {
+            DaemonCommand::SetGlobalPluginEnabled {
+                plugin,
+                enabled,
+                reply,
+            }
+        }
+        ControlRequest::SetDevicePluginEnabled {
+            device_id,
+            plugin,
+            enabled,
+        } => DaemonCommand::SetDevicePluginEnabled {
+            device_id,
+            plugin,
+            enabled,
+            reply,
+        },
+        ControlRequest::SaveConfig { config } => DaemonCommand::SaveConfig { config, reply },
+        ControlRequest::GetSftpCredentials { device_id } => {
+            DaemonCommand::GetSftpCredentials { device_id, reply }
+        }
+        ControlRequest::CancelTransfer {
+            device_id,
+            transfer_id,
+        } => DaemonCommand::CancelTransfer {
+            device_id,
+            transfer_id,
+            reply,
+        },
     };
     if commands.send(command).await.is_err() {
         return ControlResponse::Err {
@@ -456,8 +1552,19 @@ async fn dispatch(
     }
 }
 
-/// Read one framed body. `limit` bounds the whole frame read.
-async fn read_frame<S>(stream: &mut S, limit: Option<Duration>) -> Result<Vec<u8>, ControlError>
+fn trim_retained_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > RETAINED_FRAME_BUF_CAP {
+        buf.shrink_to(4096);
+    }
+}
+
+/// Read one framed body into `buf`, reusing its allocation when possible.
+async fn read_frame_into<S>(
+    stream: &mut S,
+    limit: Option<Duration>,
+    buf: &mut Vec<u8>,
+) -> Result<(), ControlError>
 where
     S: AsyncRead + Unpin,
 {
@@ -465,9 +1572,9 @@ where
         let mut header = [0u8; 4];
         stream.read_exact(&mut header).await?;
         let length = frame_length(header)?;
-        let mut body = vec![0u8; length];
-        stream.read_exact(&mut body).await?;
-        Ok::<Vec<u8>, ControlError>(body)
+        buf.resize(length, 0);
+        stream.read_exact(buf).await?;
+        Ok::<(), ControlError>(())
     };
     match limit {
         Some(limit) => tokio::time::timeout(limit, read)
@@ -477,28 +1584,53 @@ where
     }
 }
 
-/// Write one framed body. The whole frame write shares one deadline.
+/// Read one framed body. `limit` bounds the whole frame read.
+#[cfg(test)]
+async fn read_frame<S>(stream: &mut S, limit: Option<Duration>) -> Result<Vec<u8>, ControlError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    read_frame_into(stream, limit, &mut body).await?;
+    Ok(body)
+}
+
+/// Write one framed body into `frame` in a single coalesced write syscall.
+async fn write_frame_into<S, T>(
+    stream: &mut S,
+    value: &T,
+    frame: &mut Vec<u8>,
+) -> Result<(), ControlError>
+where
+    S: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    frame.clear();
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut *frame, value)?;
+    let body_len = frame.len() - 4;
+    if body_len == 0 || body_len > MAX_FRAME {
+        return Err(ControlError::Frame(format!(
+            "body length {body_len} is outside 1-{MAX_FRAME}"
+        )));
+    }
+    frame[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.write_all(frame))
+        .await
+        .map_err(|_| ControlError::Timeout("write"))??;
+    Ok(())
+}
+
+/// Write one framed body in a single coalesced write syscall. The whole frame
+/// write shares one deadline.
+#[cfg(test)]
 async fn write_frame<S, T>(stream: &mut S, value: &T) -> Result<(), ControlError>
 where
     S: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let body = serde_json::to_vec(value)?;
-    if body.is_empty() || body.len() > MAX_FRAME {
-        return Err(ControlError::Frame(format!(
-            "body length {} is outside 1-{MAX_FRAME}",
-            body.len()
-        )));
-    }
-    let header = (body.len() as u32).to_be_bytes();
-    tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
-        stream.write_all(&header).await?;
-        stream.write_all(&body).await?;
-        Ok::<(), io::Error>(())
-    })
-    .await
-    .map_err(|_| ControlError::Timeout("write"))??;
-    Ok(())
+    let mut frame = Vec::with_capacity(4 + 256);
+    write_frame_into(stream, value, &mut frame).await
 }
 
 fn frame_length(header: [u8; 4]) -> Result<usize, ControlError> {
@@ -669,6 +1801,7 @@ async fn run_unix(
     commands: mpsc::Sender<DaemonCommand>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
+    let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -676,11 +1809,12 @@ async fn run_unix(
                 match accepted {
                     Ok((stream, _)) => {
                         let commands = commands.clone();
+                        let stop = conn_stop_rx.clone();
                         tokio::spawn(async move {
                             if !authorize_stream(&stream, owner) {
                                 return;
                             }
-                            serve(stream, commands).await;
+                            serve(stream, commands, stop).await;
                         });
                     }
                     Err(error) => tracing::warn!(%error, "control accept failed"),
@@ -688,6 +1822,7 @@ async fn run_unix(
             }
         }
     }
+    let _ = conn_stop_tx.send(true);
     drop(listener);
     if identity.matches(&path) {
         if let Err(error) = std::fs::remove_file(&path) {
@@ -790,12 +1925,15 @@ mod tests {
                 device_id: DeviceId::new("00112233445566778899aabbccddeeff").expect("a device id"),
                 device_name: "Tablet".to_string(),
                 fingerprint: "cd".repeat(32),
+                verification_key: Some("A1B2C3D4".to_string()),
             }],
             transfers: vec![TransferSummary {
                 device_id: DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id"),
                 transfer_id: 7,
                 bytes: 1024,
                 total: Some(4096),
+                filename: Some("photo.jpg".to_string()),
+                direction: Some("inbound".to_string()),
             }],
             truncated: false,
         }
@@ -891,6 +2029,7 @@ mod tests {
                 device_id: DeviceId::new(format!("{index:032x}")).expect("a device id"),
                 device_name: "Handfast test peer".to_string(),
                 fingerprint: "ab".repeat(32),
+                verification_key: Some("A1B2C3D4".to_string()),
             })
             .collect();
         let response = ControlResponse::Status {
@@ -1263,14 +2402,76 @@ mod tests {
         script.abort();
     }
 
+    #[test]
+    fn control_pool_reuses_clients_and_caps_idle_bucket() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        assert_eq!(ControlPool::idle_count(dir_a.path()), 0);
+        let checked_out: Vec<PooledControl> = (0..=MAX_POOLED_CLIENTS_PER_DIR)
+            .map(|_| ControlPool::checkout(dir_a.path()).expect("checkout client"))
+            .collect();
+        for guard in &checked_out {
+            assert_eq!(
+                guard.client().expect("client present").data_dir(),
+                dir_a.path()
+            );
+        }
+        drop(checked_out);
+        assert_eq!(
+            ControlPool::idle_count(dir_a.path()),
+            MAX_POOLED_CLIENTS_PER_DIR,
+            "idle bucket is capped at MAX_POOLED_CLIENTS_PER_DIR"
+        );
+        assert_eq!(
+            ControlPool::idle_count(dir_b.path()),
+            0,
+            "buckets are isolated per data_dir"
+        );
+
+        let reused = ControlPool::checkout(dir_a.path()).expect("reuse warm client");
+        assert_eq!(
+            ControlPool::idle_count(dir_a.path()),
+            MAX_POOLED_CLIENTS_PER_DIR - 1,
+            "checkout pops from the warm bucket"
+        );
+        drop(reused);
+        assert_eq!(
+            ControlPool::idle_count(dir_a.path()),
+            MAX_POOLED_CLIENTS_PER_DIR,
+            "drop returns client to the bucket"
+        );
+    }
+
+    #[test]
+    fn synthesize_legacy_snapshot_populates_roster_and_default_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = sample_status();
+        let snapshot = synthesize_legacy_snapshot(status.clone(), dir.path());
+        assert_eq!(snapshot.status, status);
+        assert_eq!(snapshot.roster_plugins.len(), 31);
+        assert_eq!(snapshot.config.config_file, dir.path().join("plugins.toml"));
+        assert_eq!(snapshot.config.log_file, dir.path().join("handfast.log"));
+        assert!(snapshot.telemetry.is_empty());
+        assert!(snapshot.global_plugin_overrides.is_empty());
+        assert!(snapshot.device_plugin_overrides.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_pipe_name_uses_the_current_user_sid() {
         let sid = handfast_desktop::winacl::current_user_sid_string().expect("a SID");
         assert!(sid.starts_with("S-1-"), "{sid}");
-        assert_eq!(
-            windows::pipe_name(&sid),
-            format!("{}{sid}", windows::PIPE_PREFIX)
+        let dir_a = Path::new(r"C:\Temp\handfast-a");
+        let dir_b = Path::new(r"C:\Temp\handfast-b");
+        let name_a = windows::pipe_name(&sid, dir_a);
+        let name_a_slash = windows::pipe_name(&sid, Path::new(r"C:/temp/handfast-a/"));
+        let name_b = windows::pipe_name(&sid, dir_b);
+        assert!(
+            name_a.starts_with(&format!("{}{sid}-", windows::PIPE_PREFIX)),
+            "{name_a}"
         );
+        assert_eq!(name_a, name_a_slash, "path normalization is stable");
+        assert_ne!(name_a, name_b, "distinct data_dirs get distinct pipes");
     }
 }

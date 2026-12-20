@@ -1,0 +1,237 @@
+<Page
+    x:Class="Handfast.WinUI.Views.MessagingPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="EmptyGuardCard"
+                Glyph="&#xE8BD;"
+                Title="Daemon Not Running"
+                Description="Start the daemon to mirror phone notifications and read or send SMS conversations."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="WorkspaceContainer" Spacing="16" Visibility="Collapsed">
+                <!-- Sub-tab Switcher Bar (Single Clear Sync Action per Tab) -->
+                <Border Style="{StaticResource FluentCardStyle}" Padding="14,10">
+                    <Grid x:Name="SubTabBarGrid" ColumnSpacing="12" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <StackPanel x:Name="SubTabButtonsPanel" Orientation="Horizontal" Spacing="8">
+                            <ToggleButton
+                                x:Name="NotificationsTabButton"
+                                Content="Notifications (0)"
+                                Click="OnNotificationsTabClicked" />
+                            <ToggleButton
+                                x:Name="SmsTabButton"
+                                Content="SMS &amp; MMS (0)"
+                                Click="OnSmsTabClicked" />
+                        </StackPanel>
+
+                        <Button
+                            x:Name="HeaderSyncButton"
+                            Grid.Column="1"
+                            Content="Sync Notifications"
+                            Click="OnHeaderSyncClicked" />
+                    </Grid>
+                </Border>
+
+                <!-- TAB 1: Mirrored Phone Notifications -->
+                <StackPanel x:Name="NotificationsTabContainer" Spacing="14">
+                    <Border Style="{StaticResource FluentCardStyle}" Padding="14,12">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="NotifSearchBox"
+                                AutomationProperties.Name="Filter mirrored phone notifications"
+                                PlaceholderText="Filter notifications by app, title, or message..."
+                                TextChanged="OnNotifSearchChanged" />
+                            <Button
+                                x:Name="ClearNotifSearchButton"
+                                Grid.Column="1"
+                                Content="Clear"
+                                AutomationProperties.Name="Clear notification filter"
+                                Visibility="Collapsed"
+                                Click="OnClearNotifSearchClicked" />
+                        </Grid>
+                    </Border>
+
+                    <controls:EmptyStateCard
+                        x:Name="NoNotificationsEmptyCard"
+                        Glyph="&#xEA8F;"
+                        Title="No Active Notifications"
+                        Description="Click 'Sync Notifications' to pull active alerts from your phone."
+                        ActionText="Sync Notifications"
+                        Visibility="Collapsed"
+                        ActionClicked="OnHeaderSyncClicked" />
+
+                    <StackPanel x:Name="NotificationsListPanel" Spacing="12" />
+                </StackPanel>
+
+                <!-- TAB 2: SMS & MMS Messaging -->
+                <StackPanel x:Name="SmsTabContainer" Spacing="14" Visibility="Collapsed">
+                    <!-- Compose & Send SMS Card -->
+                    <Border Style="{StaticResource FluentCardStyle}">
+                        <StackPanel Spacing="12">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="New Message" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    x:Name="SmsComposeSubtitleText"
+                                    Text="Send an SMS or group MMS through your connected phone"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+
+                            <Grid x:Name="SmsComposeHeaderGrid" ColumnSpacing="12" RowSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="130" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBox
+                                    x:Name="SmsRecipientsBox"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    Header="Recipient(s)"
+                                    PlaceholderText="+15551234567 (comma-separated for group MMS)"
+                                    TextChanged="OnSmsComposeChanged" />
+                                <TextBox
+                                    x:Name="SmsSubIdBox"
+                                    Grid.Row="0"
+                                    Grid.Column="1"
+                                    Header="SIM Slot"
+                                    PlaceholderText="Auto"
+                                    TextChanged="OnSmsComposeChanged" />
+                            </Grid>
+
+                            <TextBox
+                                x:Name="SmsBodyBox"
+                                AutomationProperties.Name="SMS message body"
+                                ToolTipService.ToolTip="Write a message (Ctrl+Enter to send)"
+                                AcceptsReturn="True"
+                                TextWrapping="Wrap"
+                                MinHeight="72"
+                                MaxHeight="140"
+                                PlaceholderText="Write a message... (Ctrl+Enter to send)"
+                                PreviewKeyDown="OnSmsBodyPreviewKeyDown"
+                                TextChanged="OnSmsComposeChanged" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                <Button
+                                    x:Name="SendSmsButton"
+                                    Content="Send Message"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSendSmsClicked" />
+                                <TextBlock
+                                    x:Name="SmsSubIdErrorText"
+                                    Text="SIM slot ID must be an integer or blank."
+                                    FontSize="12"
+                                    TextWrapping="Wrap"
+                                    Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                    VerticalAlignment="Center"
+                                    Visibility="Collapsed" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Responsive Two-Pane Thread List + Active Conversation Timeline -->
+                    <Grid x:Name="SmsSplitGrid" ColumnSpacing="16" RowSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="ThreadsColDef" Width="280" />
+                            <ColumnDefinition x:Name="TimelineColDef" Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- Left / Top Pane: Conversations -->
+                        <Border x:Name="ThreadsPaneCard" Grid.Row="0" Grid.Column="0" Style="{StaticResource FluentCardStyle}">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Conversations" Style="{StaticResource CardTitleTextStyle}" />
+
+                                <TextBox
+                                    x:Name="SmsSearchBox"
+                                    AutomationProperties.Name="Filter SMS conversations"
+                                    PlaceholderText="Filter threads by phone or text..."
+                                    TextChanged="OnSmsSearchChanged" />
+
+                                <TextBlock
+                                    x:Name="NoThreadsText"
+                                    Text="No cached conversations. Click 'Sync SMS Threads' above to pull threads from your phone."
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+
+                                <ListView
+                                    x:Name="ThreadsListView"
+                                    AutomationProperties.Name="SMS conversations list"
+                                    MaxHeight="420"
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="False"
+                                    ContainerContentChanging="OnThreadContainerContentChanging" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Right / Bottom Pane: Selected Conversation Timeline -->
+                        <Border x:Name="TimelinePaneCard" Grid.Row="0" Grid.Column="1" Style="{StaticResource FluentCardStyle}">
+                            <StackPanel Spacing="12">
+                                <Grid x:Name="TimelineHeaderGrid" ColumnSpacing="12" RowSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <StackPanel x:Name="TimelineTitleStack" Spacing="2">
+                                        <TextBlock x:Name="TimelineHeaderText" Text="Messages" Style="{StaticResource CardTitleTextStyle}" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="TimelineSubText" Text="Select a conversation to read messages and download MMS attachments." Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                    </StackPanel>
+                                    <StackPanel x:Name="TimelineButtonsStack" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Button
+                                            x:Name="LoadThreadMessagesButton"
+                                            Content="Load Latest 50"
+                                            Visibility="Collapsed"
+                                            Click="OnLoadThreadMessagesClicked" />
+                                        <Button
+                                            Content="Open Incoming Folder"
+                                            Click="OnOpenIncomingClicked" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <ScrollViewer
+                                    MaxHeight="420"
+                                    HorizontalScrollMode="Disabled"
+                                    HorizontalScrollBarVisibility="Disabled"
+                                    VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="TimelineMessagesPanel" Spacing="10" />
+                                </ScrollViewer>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

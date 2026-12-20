@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use handfast_net::{LinkHandle, LinkManagerHandle, PeerCertificate, PAIRING_TIMEOUT_SECS};
+use handfast_net::{
+    Fingerprint, LinkHandle, LinkManagerHandle, PeerCertificate, PAIRING_TIMEOUT_SECS,
+};
 use handfast_proto::{DeviceId, Identity, PairingRequest};
 use handfast_store::Store;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -42,6 +44,8 @@ pub struct PromptRequest {
     pub peer: Identity,
     /// Peer certificate shown in the prompt.
     pub certificate: PeerCertificate,
+    /// 8-character uppercase hex SAS verification key matching KDE Connect.
+    pub verification_key: Option<String>,
     /// Link the answer applies to.
     pub link: LinkHandle,
     /// Prompt generation, so a stale outcome cannot clear a newer prompt.
@@ -52,21 +56,20 @@ pub struct PromptRequest {
     pub decision: oneshot::Receiver<PairingDecision>,
 }
 
-/// Start the single prompt worker and its stdin reader.
+/// Start the single prompt worker.
+///
+/// The stdin reader is only started lazily when the first pairing prompt opens
+/// (and aborted when the worker stops), so a daemon that never prompts —
+/// including automated tests and background services — never pins a blocking
+/// stdin thread on Windows.
 pub fn spawn(
     store: Arc<Store>,
     links: LinkManagerHandle,
     events: mpsc::Sender<DaemonEvent>,
 ) -> (mpsc::Sender<PromptRequest>, tokio::task::JoinHandle<()>) {
     let generation = Arc::new(AtomicU64::new(0));
-    let (answers, answers_rx) = mpsc::channel(ANSWER_QUEUE);
-    tokio::spawn(read_answers(
-        tokio::io::BufReader::new(tokio::io::stdin()),
-        Arc::clone(&generation),
-        answers,
-    ));
     let (tx, rx) = mpsc::channel(PROMPT_QUEUE);
-    let task = tokio::spawn(run(store, links, events, generation, answers_rx, rx));
+    let task = tokio::spawn(run(store, links, events, generation, rx));
     (tx, task)
 }
 
@@ -103,12 +106,24 @@ async fn run(
     links: LinkManagerHandle,
     events: mpsc::Sender<DaemonEvent>,
     generation: Arc<AtomicU64>,
-    mut answers: mpsc::Receiver<(u64, String)>,
     mut requests: mpsc::Receiver<PromptRequest>,
 ) {
     let mut writer = tokio::io::stdout();
+    let (answers_tx, mut answers) = mpsc::channel(ANSWER_QUEUE);
+    let mut reader_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut answers_tx = Some(answers_tx);
+
     while let Some(mut request) = requests.recv().await {
         let current = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if reader_task.is_none() {
+            if let Some(tx) = answers_tx.take() {
+                reader_task = Some(tokio::spawn(read_answers(
+                    tokio::io::BufReader::new(tokio::io::stdin()),
+                    Arc::clone(&generation),
+                    tx,
+                )));
+            }
+        }
         let decision = prompt(
             &mut writer,
             &mut answers,
@@ -143,6 +158,10 @@ async fn run(
             PairingDecision::Cancelled => {}
         }
     }
+
+    if let Some(task) = reader_task {
+        task.abort();
+    }
 }
 
 async fn prompt<W>(
@@ -167,8 +186,12 @@ where
     let name = request.peer.device_name.as_str();
     let id = request.peer.device_id.as_str();
     let fingerprint = request.certificate.fingerprint().to_hex();
+    let key_line = match request.verification_key.as_deref() {
+        Some(key) => format!("Verification key: {key}\n"),
+        None => String::new(),
+    };
     let text = format!(
-        "\nPairing request from {name} ({id})\nCertificate fingerprint: {fingerprint}\nAccept? [y/N] "
+        "\nPairing request from {name} ({id})\n{key_line}Certificate fingerprint: {fingerprint}\nAccept? [y/N] "
     );
     // A failed write must not reject: a daemon with no terminal still waits
     // for a control or GUI decision.
@@ -216,6 +239,66 @@ async fn read_answer(
     }
 }
 
+/// Commit a peer's [`Fingerprint`] across both the durable [`Store`] and the
+/// live [`LinkManagerHandle`], rolling back the durable write if the manager
+/// rejects the pin.
+pub async fn pin_peer(
+    store: &Arc<Store>,
+    links: &LinkManagerHandle,
+    device_id: &DeviceId,
+    pin: Fingerprint,
+) -> Result<(), String> {
+    let id = device_id.as_str().to_string();
+    let stored = Arc::clone(store)
+        .run_blocking(move |store| store.set_trusted(&id, Some(*pin.as_bytes())))
+        .await;
+    match stored {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(%device_id, "cannot pin an unknown device");
+            return Err(format!("cannot pin unknown device {device_id}"));
+        }
+        Err(error) => {
+            tracing::warn!(%error, %device_id, "failed to persist the peer pin");
+            return Err(format!("failed to persist peer pin: {error}"));
+        }
+    }
+
+    if let Err(error) = links.set_trust(device_id.clone(), Some(pin)).await {
+        tracing::warn!(%error, %device_id, "the manager rejected the pin; rolling back");
+        let id = device_id.as_str().to_string();
+        if let Err(rollback_error) = Arc::clone(store)
+            .run_blocking(move |store| store.set_trusted(&id, None))
+            .await
+        {
+            tracing::warn!(%rollback_error, %device_id, "failed to roll back the stored pin");
+        }
+        return Err(format!("link manager rejected peer pin: {error}"));
+    }
+
+    tracing::info!(
+        %device_id,
+        fingerprint = %pin.to_hex(),
+        "pairing pin written"
+    );
+    Ok(())
+}
+
+/// Clear a peer's [`Fingerprint`] once in the durable [`Store`] and then in
+/// the live [`LinkManagerHandle`].
+pub async fn unpin_peer(store: &Arc<Store>, links: &LinkManagerHandle, device_id: &DeviceId) {
+    let id = device_id.as_str().to_string();
+    if let Err(error) = Arc::clone(store)
+        .run_blocking(move |store| store.set_trusted(&id, None))
+        .await
+    {
+        tracing::warn!(%error, %device_id, "failed to clear the stored pin");
+    }
+    if let Err(error) = links.set_trust(device_id.clone(), None).await {
+        tracing::warn!(%error, %device_id, "failed to clear the manager pin");
+    }
+}
+
 async fn accept(
     store: Arc<Store>,
     links: LinkManagerHandle,
@@ -228,44 +311,16 @@ async fn accept(
     let device_id = peer.device_id.clone();
     let pin = certificate.fingerprint();
 
-    let id = device_id.as_str().to_string();
-    let stored = Arc::clone(&store)
-        .run_blocking(move |store| store.set_trusted(&id, Some(*pin.as_bytes())))
-        .await;
-    match stored {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(%device_id, "cannot pin an unknown device");
-            reject(link, device_id, token, events).await;
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(%error, %device_id, "failed to persist the peer pin");
-            reject(link, device_id, token, events).await;
-            return;
-        }
-    }
-
-    if let Err(error) = links.set_trust(device_id.clone(), Some(pin)).await {
-        tracing::warn!(%error, %device_id, "the manager rejected the pin; rolling back");
-        let id = device_id.as_str().to_string();
-        let _ = Arc::clone(&store)
-            .run_blocking(move |store| store.set_trusted(&id, None))
-            .await;
+    if pin_peer(&store, &links, &device_id, pin).await.is_err() {
         reject(link, device_id, token, events).await;
         return;
     }
-    tracing::info!(
-        %device_id,
-        fingerprint = %pin.to_hex(),
-        "pairing pin written"
-    );
 
     let packet = match PairingRequest::accept().to_packet() {
         Ok(packet) => packet,
         Err(error) => {
             tracing::warn!(%error, %device_id, "failed to build the pairing acceptance");
-            rollback(&store, &links, &device_id).await;
+            unpin_peer(&store, &links, &device_id).await;
             reject(link, device_id, token, events).await;
             return;
         }
@@ -282,20 +337,6 @@ async fn accept(
         .is_err()
     {
         tracing::warn!("daemon stopped before the session was created");
-    }
-}
-
-/// Undo both trust writes when acceptance cannot be completed.
-async fn rollback(store: &Arc<Store>, links: &LinkManagerHandle, device_id: &DeviceId) {
-    let id = device_id.as_str().to_string();
-    if let Err(error) = Arc::clone(store)
-        .run_blocking(move |store| store.set_trusted(&id, None))
-        .await
-    {
-        tracing::warn!(%error, %device_id, "failed to roll back the stored pin");
-    }
-    if let Err(error) = links.set_trust(device_id.clone(), None).await {
-        tracing::warn!(%error, %device_id, "failed to roll back the manager pin");
     }
 }
 
@@ -350,6 +391,7 @@ mod tests {
         let request = PromptRequest {
             peer: identity,
             certificate,
+            verification_key: Some("1A2B3C4D".to_string()),
             link: LinkHandle::from_channel(device_id, link),
             token: 1,
             cancel: cancel_rx,
@@ -524,43 +566,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rollback_clears_the_stored_pin_and_the_manager_pin() {
-        // `PairingRequest::accept().to_packet()` cannot fail, so the accept
-        // error path is unreachable and this exercises the rollback helper.
-        use std::net::{Ipv4Addr, SocketAddr};
-
-        use handfast_net::{
-            Fingerprint, LinkEvent, LinkListener, LinkManager, LocalEndpoint, TrustTable,
-        };
+    async fn pin_peer_rolls_back_durable_trust_when_the_manager_rejects_the_pin() {
+        use handfast_net::{LinkListener, LinkManager, LocalEndpoint, TrustTable};
         use handfast_store::DeviceRecord;
         use handfast_testkit::peer::PeerConfig;
-        use handfast_testkit::tls_peer::{dial, TlsPeerConfig, TlsVersion};
+        use handfast_testkit::tls_peer::{TlsPeerConfig, TlsVersion};
 
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(directory.path().join("state.db")).unwrap());
         let device_id = DeviceId::new("00112233445566778899aabbccddeeff").unwrap();
-        store
-            .upsert_device(&DeviceRecord {
-                id: device_id.as_str().to_string(),
-                name: "Rollback peer".to_string(),
-                device_type: "phone".to_string(),
-                paired: false,
-                last_seen: Some(1_700_000_000),
-                certificate_fingerprint: None,
-            })
-            .unwrap();
 
         let mut peer_identity = PeerConfig::client();
         peer_identity.device_id = device_id.as_str().to_string();
         let peer_identity =
             TlsPeerConfig::ecdsa(peer_identity, TlsVersion::Both).expect("build the testkit peer");
         let pin = Fingerprint::of_certificate(peer_identity.cert_der());
-        assert!(store
-            .set_trusted(device_id.as_str(), Some(*pin.as_bytes()))
-            .unwrap());
-
-        let mut trust = TrustTable::default();
-        trust.set(device_id.clone(), pin);
 
         let local_id = DeviceId::new("ffeeddccbbaa99887766554433221100").unwrap();
         let tls = Arc::new(TlsIdentity::generate(local_id.clone()).unwrap());
@@ -580,6 +600,96 @@ mod tests {
         let listener = LinkListener::bind_in_range(1716, Arc::clone(&tls))
             .await
             .expect("bind a listener in the KDE Connect range");
+        let (events, _events_rx) = mpsc::channel(8);
+        let (share_events, _share_rx) = mpsc::channel(8);
+        let (links, task) = LinkManager::start(
+            listener,
+            local,
+            TrustTable::default(),
+            LinkLimits {
+                per_ip_interval: Duration::ZERO,
+                ..LinkLimits::default()
+            },
+            events,
+            share_events,
+        );
+
+        // Pinning an unknown device fails before touching the manager.
+        assert!(pin_peer(&store, &links, &device_id, pin).await.is_err());
+        assert!(store.trust_table().unwrap().is_empty());
+
+        // Once recorded in the store, pinning without an active authenticated
+        // link fails at `LinkManager::set_trust` and rolls back the durable pin.
+        store
+            .upsert_device(&DeviceRecord {
+                id: device_id.as_str().to_string(),
+                name: "Rollback peer".to_string(),
+                device_type: "phone".to_string(),
+                paired: false,
+                last_seen: Some(1_700_000_000),
+                certificate_fingerprint: None,
+            })
+            .unwrap();
+        assert!(
+            pin_peer(&store, &links, &device_id, pin).await.is_err(),
+            "manager rejects pin when no active link matches"
+        );
+        assert!(
+            store.trust_table().unwrap().is_empty(),
+            "failed manager commit automatically rolls back the durable pin"
+        );
+
+        links.shutdown();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn pin_peer_commits_and_unpin_peer_clears_durable_and_live_trust() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use handfast_net::{LinkEvent, LinkListener, LinkManager, LocalEndpoint, TrustTable};
+        use handfast_store::DeviceRecord;
+        use handfast_testkit::peer::PeerConfig;
+        use handfast_testkit::tls_peer::{dial, TlsPeerConfig, TlsVersion};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(directory.path().join("state.db")).unwrap());
+        let device_id = DeviceId::new("00112233445566778899aabbccddeeff").unwrap();
+        store
+            .upsert_device(&DeviceRecord {
+                id: device_id.as_str().to_string(),
+                name: "Trusted peer".to_string(),
+                device_type: "phone".to_string(),
+                paired: false,
+                last_seen: Some(1_700_000_000),
+                certificate_fingerprint: None,
+            })
+            .unwrap();
+
+        let mut peer_identity = PeerConfig::client();
+        peer_identity.device_id = device_id.as_str().to_string();
+        let peer_identity =
+            TlsPeerConfig::ecdsa(peer_identity, TlsVersion::Both).expect("build the testkit peer");
+        let pin = Fingerprint::of_certificate(peer_identity.cert_der());
+
+        let local_id = DeviceId::new("ffeeddccbbaa99887766554433221100").unwrap();
+        let tls = Arc::new(TlsIdentity::generate(local_id.clone()).unwrap());
+        let local = Arc::new(
+            LocalEndpoint::new(
+                Arc::clone(&tls),
+                Identity::new(
+                    local_id.clone(),
+                    DeviceName::new("Pin host"),
+                    DeviceType::Desktop,
+                    Capabilities::default(),
+                    Some(1716),
+                ),
+            )
+            .unwrap(),
+        );
+        let listener = LinkListener::bind_in_range(1716, Arc::clone(&tls))
+            .await
+            .expect("bind a listener in the KDE Connect range");
         let address =
             SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
         let (events, mut events_rx) = mpsc::channel(8);
@@ -587,33 +697,66 @@ mod tests {
         let (links, task) = LinkManager::start(
             listener,
             local,
-            trust,
-            LinkLimits::default(),
+            TrustTable::default(),
+            LinkLimits {
+                per_ip_interval: Duration::ZERO,
+                ..LinkLimits::default()
+            },
             events,
             share_events,
         );
 
-        rollback(&store, &links, &device_id).await;
-
-        assert!(
-            store.trust_table().unwrap().is_empty(),
-            "rollback clears the durable pin"
-        );
-
-        let peer = dial(address, "ffeeddccbbaa99887766554433221100", &peer_identity)
+        let first_peer = dial(address, local_id.as_str(), &peer_identity)
             .await
-            .expect("the testkit peer completes the link");
-        let paired = match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .expect("peer completes unpaired handshake");
+        let initial_paired = match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
             .await
-            .expect("the manager emits Connected")
-            .expect("the manager is running")
+            .expect("Connected arrives")
+            .expect("manager running")
         {
             LinkEvent::Connected { paired, .. } => paired,
             other => panic!("expected Connected, got {other:?}"),
         };
-        assert!(!paired, "rollback clears the manager pin");
+        assert!(!initial_paired);
 
-        peer.close().await.expect("close the testkit link");
+        pin_peer(&store, &links, &device_id, pin)
+            .await
+            .expect("pin_peer commits across store and manager");
+        assert_eq!(
+            store.trust_table().unwrap(),
+            vec![(device_id.as_str().to_string(), *pin.as_bytes())]
+        );
+
+        unpin_peer(&store, &links, &device_id).await;
+        assert!(
+            store.trust_table().unwrap().is_empty(),
+            "unpin_peer clears durable trust"
+        );
+        let _ = first_peer.close().await;
+        let disconnected = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .expect("Disconnected arrives")
+            .expect("manager running");
+        assert!(matches!(disconnected, LinkEvent::Disconnected { .. }));
+
+        let second_peer = dial(address, local_id.as_str(), &peer_identity)
+            .await
+            .expect("peer reconnects");
+        let reconnected_paired =
+            match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+                .await
+                .expect("Connected arrives")
+                .expect("manager running")
+            {
+                LinkEvent::Connected { paired, .. } => paired,
+                other => panic!("expected Connected, got {other:?}"),
+            };
+        assert!(
+            !reconnected_paired,
+            "unpin_peer clears the live manager trust table"
+        );
+
+        second_peer.close().await.expect("close link");
         links.shutdown();
         let _ = task.await;
     }

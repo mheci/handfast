@@ -1,0 +1,341 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semver bump mode (auto inspects Conventional Commits since last v* tag)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Explicit target MAJOR.MINOR.PATCH version (overrides bump when set)
+        type: string
+        default: ""
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-release-state:
+    name: check release state
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.inspect.outputs.action }}
+      version: ${{ steps.inspect.outputs.version }}
+      tag: ${{ steps.inspect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: inspect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ -z "$version" ]; then
+            echo "could not read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          head_subject=$(git log -1 --pretty=%s)
+
+          if [ "$EVENT_NAME" = "push" ] && ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "action=cut" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "push" ] && [[ "$head_subject" == chore\(release\):* ]]; then
+            echo "action=skip" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=prepare" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  prepare-release-pr:
+    name: prepare release PR
+    needs: check-release-state
+    if: needs.check-release-state.outputs.action == 'prepare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Compute next version and release notes
+        id: plan
+        shell: bash
+        env:
+          CURRENT_VERSION: ${{ needs.check-release-state.outputs.version }}
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          import subprocess
+          import sys
+
+          current = os.environ["CURRENT_VERSION"].strip()
+          bump_mode = os.environ["INPUT_BUMP"].strip() or "auto"
+          explicit = os.environ["INPUT_VERSION"].strip()
+          event_name = os.environ["EVENT_NAME"].strip()
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", current)
+          if not m:
+              sys.exit(f"unsupported workspace version: {current}")
+          major, minor, patch = map(int, m.groups())
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname"],
+              text=True,
+          ).splitlines()
+          last_tag = tags[0] if tags else ""
+          rev_range = f"{last_tag}..HEAD" if last_tag else "HEAD"
+
+          raw_log = subprocess.check_output(
+              ["git", "log", rev_range, "--format=%h%x1f%s%x1f%b%x1e"],
+              text=True,
+          )
+
+          breaking, features, fixes, other = [], [], [], []
+          conv_re = re.compile(r"^(?P<type>[a-z]+)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?:\s*(?P<desc>.+)$")
+
+          for entry in raw_log.split("\x1e"):
+              entry = entry.strip()
+              if not entry:
+                  continue
+              parts = entry.split("\x1f")
+              sha = parts[0].strip()
+              subject = parts[1].strip() if len(parts) > 1 else ""
+              body = parts[2].strip() if len(parts) > 2 else ""
+              if subject.startswith("chore(release):"):
+                  continue
+              bullet = f"- {subject} (`{sha}`)"
+              is_breaking = "BREAKING CHANGE:" in body or "BREAKING-CHANGE:" in body
+              cm = conv_re.match(subject)
+              if cm:
+                  ctype = cm.group("type")
+                  if cm.group("bang"):
+                      is_breaking = True
+                  if is_breaking:
+                      breaking.append(bullet)
+                  elif ctype == "feat":
+                      features.append(bullet)
+                  elif ctype in ("fix", "perf", "revert"):
+                      fixes.append(bullet)
+                  else:
+                      other.append(bullet)
+              else:
+                  if is_breaking:
+                      breaking.append(bullet)
+                  else:
+                      other.append(bullet)
+
+          if explicit:
+              if not re.fullmatch(r"\d+\.\d+\.\d+", explicit):
+                  sys.exit(f"explicit version must be MAJOR.MINOR.PATCH, got {explicit}")
+              next_version = explicit
+          elif bump_mode == "major":
+              next_version = f"{major + 1}.0.0"
+          elif bump_mode == "minor":
+              next_version = f"{major}.{minor + 1}.0"
+          elif bump_mode == "patch":
+              next_version = f"{major}.{minor}.{patch + 1}"
+          else:
+              if breaking:
+                  next_version = f"{major + 1}.0.0" if major >= 1 else f"0.{minor + 1}.0"
+              elif features:
+                  next_version = f"{major}.{minor + 1}.0"
+              elif fixes:
+                  next_version = f"{major}.{minor}.{patch + 1}"
+              else:
+                  with open(gh_out, "a", encoding="utf-8") as out:
+                      out.write("skip=true\n")
+                  print(f"No releasable Conventional Commits since {last_tag or 'initial commit'}; skipping.")
+                  sys.exit(0)
+
+          if next_version == current and event_name == "push":
+              with open(gh_out, "a", encoding="utf-8") as out:
+                  out.write("skip=true\n")
+              sys.exit(0)
+
+          today = datetime.date.today().isoformat()
+          sections = []
+          if breaking:
+              sections.append("### Breaking Changes\n\n" + "\n".join(breaking))
+          if features:
+              sections.append("### Features\n\n" + "\n".join(features))
+          if fixes:
+              sections.append("### Fixes & Performance\n\n" + "\n".join(fixes))
+          if other:
+              sections.append("### Maintenance\n\n" + "\n".join(other))
+          if not sections:
+              sections.append("- Maintenance release.")
+
+          body_md = "\n\n".join(sections) + "\n"
+          changelog_entry = f"## [{next_version}] - {today}\n\n{body_md}"
+          release_doc = f"# Handfast {next_version}\n\nReleased on {today}.\n\n{body_md}"
+
+          changelog_path = os.path.join(runner_temp, "changelog_entry.md")
+          release_doc_path = os.path.join(runner_temp, "release_notes.md")
+          with open(changelog_path, "w", encoding="utf-8", newline="\n") as f:
+              f.write(changelog_entry)
+          with open(release_doc_path, "w", encoding="utf-8", newline="\n") as f:
+              f.write(release_doc)
+
+          with open(gh_out, "a", encoding="utf-8") as out:
+              out.write("skip=false\n")
+              out.write(f"next_version={next_version}\n")
+              out.write(f"changelog_entry={changelog_path}\n")
+              out.write(f"release_doc={release_doc_path}\n")
+          print(f"Planned release {current} -> {next_version}")
+          PY
+
+      - name: Bump workspace version and update release notes
+        if: steps.plan.outputs.skip == 'false'
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ steps.plan.outputs.next_version }}
+          CHANGELOG_ENTRY: ${{ steps.plan.outputs.changelog_entry }}
+          RELEASE_DOC: ${{ steps.plan.outputs.release_doc }}
+        run: |
+          cargo run -p xtask -- bump-version "$NEXT_VERSION"
+          cargo check --workspace
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          next_ver = os.environ["NEXT_VERSION"]
+          entry = Path(os.environ["CHANGELOG_ENTRY"]).read_text(encoding="utf-8")
+          release_doc = Path(os.environ["RELEASE_DOC"]).read_text(encoding="utf-8")
+
+          changelog = Path("CHANGELOG.md")
+          header = "# Changelog\n\nAll notable changes to Handfast are documented in this file.\n\n"
+          if changelog.exists():
+              existing = changelog.read_text(encoding="utf-8")
+          else:
+              existing = header
+
+          marker = f"## [{next_ver}]"
+          if marker not in existing:
+              unreleased = "## [Unreleased]\n"
+              if unreleased in existing:
+                  before, after = existing.split(unreleased, 1)
+                  updated = f"{before}{unreleased}\n{entry}\n{after.lstrip()}"
+              else:
+                  updated = f"{header}{entry}\n{existing}"
+              changelog.write_text(updated, encoding="utf-8", newline="\n")
+
+          notes_path = Path("docs/releases") / f"{next_ver}.md"
+          if not notes_path.exists():
+              notes_path.parent.mkdir(parents=True, exist_ok=True)
+              notes_path.write_text(release_doc, encoding="utf-8", newline="\n")
+          PY
+
+      - name: Open or update release pull request
+        if: steps.plan.outputs.skip == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_VERSION: ${{ steps.plan.outputs.next_version }}
+          RELEASE_DOC: ${{ steps.plan.outputs.release_doc }}
+        run: |
+          branch="release/v${NEXT_VERSION}"
+          title="chore(release): v${NEXT_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Cargo.toml Cargo.lock crates/*/Cargo.toml ui/winui/Handfast.WinUI.csproj CHANGELOG.md "docs/releases/${NEXT_VERSION}.md"
+          if git diff --cached --quiet; then
+            echo "No release diff to commit."
+            exit 0
+          fi
+          git commit -m "$title"
+          git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+
+          existing_pr=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RELEASE_DOC"
+          else
+            gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body-file "$RELEASE_DOC"
+          fi
+
+  cut-tag-and-publish:
+    name: cut release tag
+    needs: check-release-state
+    if: needs.check-release-state.outputs.action == 'cut'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release-state.outputs.version }}
+          RELEASE_TAG: ${{ needs.check-release-state.outputs.tag }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | grep -q .; then
+            echo "Tag ${RELEASE_TAG} already exists on origin; skipping."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" -m "Release $RELEASE_TAG"
+          git push origin "$RELEASE_TAG"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: build and publish release
+    needs: cut-tag-and-publish
+    if: needs.cut-tag-and-publish.outputs.tag != ''
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.cut-tag-and-publish.outputs.tag }}
+      sign_windows: true
+    secrets: inherit

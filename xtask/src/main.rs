@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
@@ -30,21 +31,44 @@ enum Task {
     Doc,
     /// Run fmt, clippy, tests and docs.
     Check,
-    /// Build the release binary with the GUI feature.
+    /// Build the release binary with the GUI feature (plus WinUI 3 desktop bundle on Windows).
     Build,
-    /// Copy the release binary to `dist/handfast-<target>(.exe)`.
+    /// Build and stage the Windows WinUI 3 desktop app into `target/release/winui`.
+    Winui,
+    /// Copy the release binary to `dist/handfast-<target>(.exe)` (plus WinUI 3 zip on Windows).
     Portable,
-    /// Build the Debian package with `packaging/linux/make-deb.sh`.
+    /// Build the Debian/Ubuntu package with `packaging/linux/make-deb.sh`.
     Deb {
         /// Package version. Defaults to the workspace version with `-` as `~`.
         #[arg(long)]
         version: Option<String>,
-        /// Minimum glibc version for the Depends line.
+        /// Minimum glibc version for the Depends line (or `auto`).
         #[arg(long, default_value = "2.36")]
         glibc: String,
         /// Distribution label in the file name.
         #[arg(long, default_value = "debian12")]
         label: String,
+        /// Output directory.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+    },
+    /// Build the Fedora RPM package with `packaging/linux/make-rpm.sh`.
+    Rpm {
+        /// Package version. Defaults to the workspace version with `-` as `~`.
+        #[arg(long)]
+        version: Option<String>,
+        /// Distribution label in the file name.
+        #[arg(long, default_value = "fedora")]
+        label: String,
+        /// Output directory.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+    },
+    /// Build the Arch Linux package with `packaging/linux/make-arch.sh`.
+    Arch {
+        /// Package version. Defaults to the workspace version with `-` as `_`.
+        #[arg(long)]
+        version: Option<String>,
         /// Output directory.
         #[arg(long, default_value = "dist")]
         out: PathBuf,
@@ -66,6 +90,11 @@ enum Task {
     },
     /// Write `dist/SHA256SUMS` over every other file in `dist/`.
     Checksums,
+    /// Atomically update the release version across workspace Cargo.toml files and WinUI csproj.
+    BumpVersion {
+        /// Target semantic version (`MAJOR.MINOR.PATCH`).
+        version: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -85,6 +114,8 @@ fn main() -> ExitCode {
 
 fn run(task: &Task) -> bool {
     match task {
+        Task::Build => build_release(),
+        Task::Winui => build_winui(),
         Task::Portable => portable(),
         Task::Deb {
             version,
@@ -92,13 +123,149 @@ fn run(task: &Task) -> bool {
             label,
             out,
         } => deb(version.as_deref(), glibc, label, out),
+        Task::Rpm {
+            version,
+            label,
+            out,
+        } => rpm(version.as_deref(), label, out),
+        Task::Arch { version, out } => arch(version.as_deref(), out),
         Task::Msi { out } => msi(out),
         Task::Package { glibc, label } => {
             portable() && native_package(glibc.as_deref(), label.as_deref())
         }
         Task::Checksums => checksums(),
+        Task::BumpVersion { version } => bump_version(version),
         Task::Check => false,
         _ => run_cargo(task),
+    }
+}
+
+fn build_release() -> bool {
+    #[cfg(windows)]
+    {
+        run_cargo(&Task::Build) && build_winui()
+    }
+    #[cfg(not(windows))]
+    {
+        run_cargo(&Task::Build)
+    }
+}
+
+fn default_winui_self_contained() -> bool {
+    match std::env::var("HANDFAST_WINUI_SELF_CONTAINED") {
+        Ok(val) => matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => std::env::var_os("CI").is_some(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_winui_self_contained(winui_dir: &Path) -> bool {
+    if !winui_dir.join("coreclr.dll").is_file() {
+        return false;
+    }
+    std::fs::read_to_string(winui_dir.join("Handfast.WinUI.runtimeconfig.json"))
+        .is_ok_and(|config| config.contains("\"includedFrameworks\""))
+}
+
+/// Remove debug symbol (`.pdb`) files from a staged WinUI bundle so neither
+/// the MSI installer nor the portable zip ships debug symbols. Runtime DLLs,
+/// `.pri`, `.mui`, `.winmd`, and executable files are never touched.
+#[cfg(any(windows, test))]
+fn prune_winui_stage_extras(winui_dir: &Path) -> std::io::Result<usize> {
+    if !winui_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![winui_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdb"))
+            {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn build_winui() -> bool {
+    build_winui_opts(default_winui_self_contained())
+}
+
+fn build_winui_opts(self_contained: bool) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = self_contained;
+        eprintln!("xtask winui is only supported on Windows");
+        false
+    }
+    #[cfg(windows)]
+    {
+        let project = Path::new("ui/winui/Handfast.WinUI.csproj");
+        if !project.is_file() {
+            eprintln!("{} is missing; run xtask from repo root", project.display());
+            return false;
+        }
+        let stage_dir = Path::new("target").join("release").join("winui");
+        if let Err(error) = std::fs::create_dir_all(&stage_dir) {
+            eprintln!("failed to create {}: {error}", stage_dir.display());
+            return false;
+        }
+
+        let sc_arg = format!("-p:SelfContained={self_contained}");
+        println!("publishing WinUI 3 desktop studio ({sc_arg})");
+        let status = Command::new("dotnet")
+            .args([
+                "publish",
+                "ui/winui/Handfast.WinUI.csproj",
+                "-c",
+                "Release",
+                "-p:Platform=x64",
+                &sc_arg,
+                "-o",
+            ])
+            .arg(&stage_dir)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!("dotnet publish failed with {s}");
+                return false;
+            }
+            Err(error) => {
+                eprintln!("failed to spawn dotnet: {error}");
+                return false;
+            }
+        }
+
+        // Copy the matching Rust FFI bridge DLL beside Handfast.WinUI.exe.
+        let dll_src = Path::new("target")
+            .join("release")
+            .join("handfast_daemon.dll");
+        if dll_src.is_file() {
+            let dll_dst = stage_dir.join("handfast_daemon.dll");
+            if let Err(error) = std::fs::copy(&dll_src, &dll_dst) {
+                eprintln!(
+                    "failed to copy {} to {}: {error}",
+                    dll_src.display(),
+                    dll_dst.display()
+                );
+                return false;
+            }
+        }
+        if let Err(error) = prune_winui_stage_extras(&stage_dir) {
+            eprintln!("failed to prune WinUI stage extras: {error}");
+            return false;
+        }
+        println!("staged WinUI 3 bundle in {}", stage_dir.display());
+        true
     }
 }
 
@@ -138,11 +305,15 @@ fn run_cargo(task: &Task) -> bool {
             ]);
         }
         Task::Check
+        | Task::Winui
         | Task::Portable
         | Task::Deb { .. }
+        | Task::Rpm { .. }
+        | Task::Arch { .. }
         | Task::Msi { .. }
         | Task::Package { .. }
-        | Task::Checksums => return false,
+        | Task::Checksums
+        | Task::BumpVersion { .. } => return false,
     }
     println!("running {task:?}");
     match command.status() {
@@ -185,6 +356,70 @@ fn deb(version: Option<&str>, glibc: &str, label: &str, out: &Path) -> bool {
     }
 }
 
+fn rpm(version: Option<&str>, label: &str, out: &Path) -> bool {
+    let version = match version {
+        Some(version) => version.to_string(),
+        None => workspace_version().replace('-', "~"),
+    };
+    println!("building the rpm package");
+    match Command::new("bash")
+        .args(["packaging/linux/make-rpm.sh", &version, label])
+        .arg(out)
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("make-rpm.sh failed with {status}");
+            false
+        }
+        Err(error) => {
+            eprintln!("failed to spawn bash: {error}");
+            false
+        }
+    }
+}
+
+fn arch(version: Option<&str>, out: &Path) -> bool {
+    let version = match version {
+        Some(version) => version.to_string(),
+        None => workspace_version().replace('-', "_"),
+    };
+    println!("building the arch package");
+    match Command::new("bash")
+        .args(["packaging/linux/make-arch.sh", &version])
+        .arg(out)
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!("make-arch.sh failed with {status}");
+            false
+        }
+        Err(error) => {
+            eprintln!("failed to spawn bash: {error}");
+            false
+        }
+    }
+}
+
+/// Verify that a WiX `heat.exe`-harvested fragment contains zero `.pdb` debug
+/// symbol references so debug symbols can never slip into the MSI installer.
+fn verify_wxs_has_no_pdbs(wxs_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(wxs_path)
+        .map_err(|error| format!("failed to read {}: {error}", wxs_path.display()))?;
+    for (idx, line) in text.lines().enumerate() {
+        if line.to_ascii_lowercase().contains(".pdb") {
+            return Err(format!(
+                "harvested WiX fragment {}:{} still references debug symbols (.pdb): {}",
+                wxs_path.display(),
+                idx + 1,
+                line.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn msi(out: &Path) -> bool {
     let version = workspace_version()
         .split('-')
@@ -199,8 +434,32 @@ fn msi(out: &Path) -> bool {
     let binary = Path::new("target")
         .join("release")
         .join(format!("handfast{}", std::env::consts::EXE_SUFFIX));
-    if !binary.is_file() {
-        eprintln!("{} is missing; run `xtask build` first", binary.display());
+    let dll = Path::new("target")
+        .join("release")
+        .join("handfast_daemon.dll");
+    let winui_dir = Path::new("target").join("release").join("winui");
+    if !binary.is_file() || !dll.is_file() {
+        eprintln!(
+            "release outputs ({}, {}) are missing; run `xtask build` first",
+            binary.display(),
+            dll.display(),
+        );
+        return false;
+    }
+    #[cfg(windows)]
+    if !is_winui_self_contained(&winui_dir) && !build_winui_opts(true) {
+        return false;
+    }
+    if !winui_dir.is_dir() {
+        eprintln!(
+            "WinUI bundle {} is missing; run `xtask build` first",
+            winui_dir.display()
+        );
+        return false;
+    }
+    #[cfg(windows)]
+    if let Err(error) = prune_winui_stage_extras(&winui_dir) {
+        eprintln!("failed to prune WinUI stage extras before MSI harvest: {error}");
         return false;
     }
     let wix_dir = Path::new("target").join("wix");
@@ -211,10 +470,40 @@ fn msi(out: &Path) -> bool {
         }
     }
 
+    let winui_wxs = wix_dir.join("winui.wxs");
     let wixobj = wix_dir.join("handfast.wixobj");
+    let winui_wixobj = wix_dir.join("winui.wixobj");
     let package = out.join(format!("handfast-{version}-x64.msi"));
+    let heat = wix_tool("heat.exe");
     let candle = wix_tool("candle.exe");
     let light = wix_tool("light.exe");
+
+    let heat_args = [
+        "dir".to_string(),
+        winui_dir.display().to_string(),
+        "-nologo".to_string(),
+        "-cg".to_string(),
+        "WinUIComponents".to_string(),
+        "-dr".to_string(),
+        "WINUIDIR".to_string(),
+        "-gg".to_string(),
+        "-scom".to_string(),
+        "-sreg".to_string(),
+        "-sfrag".to_string(),
+        "-srd".to_string(),
+        "-var".to_string(),
+        "var.WinUIDir".to_string(),
+        "-out".to_string(),
+        winui_wxs.display().to_string(),
+    ];
+    if !run_tool(&heat, &heat_args) {
+        return false;
+    }
+    if let Err(error) = verify_wxs_has_no_pdbs(&winui_wxs) {
+        eprintln!("{error}");
+        return false;
+    }
+
     let candle_args = [
         "-nologo".to_string(),
         "-arch".to_string(),
@@ -223,6 +512,7 @@ fn msi(out: &Path) -> bool {
         "WixUtilExtension".to_string(),
         format!("-dVersion={version}"),
         format!("-dBinaryPath={}", binary.display()),
+        format!("-dDllPath={}", dll.display()),
         format!("-dNoticesPath={}", notices.display()),
         "-out".to_string(),
         wixobj.display().to_string(),
@@ -231,15 +521,46 @@ fn msi(out: &Path) -> bool {
     if !run_tool(&candle, &candle_args) {
         return false;
     }
+    let candle_winui_args = [
+        "-nologo".to_string(),
+        "-arch".to_string(),
+        "x64".to_string(),
+        format!("-dWinUIDir={}", winui_dir.display()),
+        "-out".to_string(),
+        winui_wixobj.display().to_string(),
+        winui_wxs.display().to_string(),
+    ];
+    if !run_tool(&candle, &candle_winui_args) {
+        return false;
+    }
+    // WiX v3's 2009 darice.cub rejects modern Windows App SDK 1.6 MUI LCIDs
+    // (ICE03) and flags heat.exe-harvested file-keypath components under
+    // per-user LocalAppDataFolder (ICE38, ICE64, ICE91), AllowSameVersionUpgrades
+    // (ICE61), and cross-component shortcut targets (ICE69).
     let light_args = [
         "-nologo".to_string(),
         "-ext".to_string(),
         "WixUtilExtension".to_string(),
+        "-sice:ICE03".to_string(),
+        "-sice:ICE38".to_string(),
+        "-sice:ICE61".to_string(),
+        "-sice:ICE64".to_string(),
+        "-sice:ICE69".to_string(),
+        "-sice:ICE91".to_string(),
         "-out".to_string(),
         package.display().to_string(),
         wixobj.display().to_string(),
+        winui_wixobj.display().to_string(),
     ];
-    run_tool(&light, &light_args)
+    if !run_tool(&light, &light_args) {
+        return false;
+    }
+    if let Ok(meta) = std::fs::metadata(&package) {
+        let bytes = meta.len();
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        println!("wrote {} ({mib:.2} MiB, {bytes} bytes)", package.display());
+    }
+    true
 }
 
 fn run_tool(tool: &Path, args: &[String]) -> bool {
@@ -297,7 +618,6 @@ fn portable() -> bool {
     match std::fs::copy(&source, &destination) {
         Ok(_) => {
             println!("wrote {}", destination.display());
-            true
         }
         Err(error) => {
             eprintln!(
@@ -305,9 +625,46 @@ fn portable() -> bool {
                 source.display(),
                 destination.display()
             );
-            false
+            return false;
         }
     }
+
+    #[cfg(windows)]
+    {
+        let winui_dir = Path::new("target").join("release").join("winui");
+        let dll = Path::new("target")
+            .join("release")
+            .join("handfast_daemon.dll");
+        if winui_dir.is_dir() && dll.is_file() {
+            let zip_path = dist.join(format!("handfast-{target}-winui.zip"));
+            let _ = std::fs::remove_file(&zip_path);
+            let ps_script = format!(
+                "Compress-Archive -Path '{}','{}','THIRD-PARTY-NOTICES.md','{}' -DestinationPath '{}' -Force",
+                source.display(),
+                dll.display(),
+                winui_dir.display(),
+                zip_path.display()
+            );
+            match Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    println!("wrote {}", zip_path.display());
+                }
+                Ok(status) => {
+                    eprintln!("failed to create WinUI portable zip ({status})");
+                    return false;
+                }
+                Err(error) => {
+                    eprintln!("failed to spawn powershell for WinUI zip: {error}");
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn checksums() -> bool {
@@ -359,6 +716,265 @@ fn checksums() -> bool {
     }
 }
 
+fn bump_version(version: &str) -> bool {
+    match bump_version_at(Path::new("."), version) {
+        Ok(updated_files) => {
+            println!("bumped version to {version} across {updated_files} manifest(s)");
+            true
+        }
+        Err(error) => {
+            eprintln!("bump-version failed: {error}");
+            false
+        }
+    }
+}
+
+fn validate_semver(version: &str) -> Result<(), String> {
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "invalid version '{version}': expected strict MAJOR.MINOR.PATCH"
+        ));
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid version '{version}': '{part}' is not a non-negative integer"
+            ));
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return Err(format!(
+                "invalid version '{version}': leading zero in '{part}'"
+            ));
+        }
+        if part.parse::<u64>().is_err() {
+            return Err(format!(
+                "invalid version '{version}': component '{part}' overflows u64"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn detect_newline(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn rewrite_root_cargo_toml(content: &str, version: &str) -> Result<String, String> {
+    let newline = detect_newline(content);
+    let trailing_newline = content.ends_with('\n');
+    let mut in_workspace_package = false;
+    let mut updated = false;
+    let mut out_lines = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_workspace_package = trimmed == "[workspace.package]";
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_workspace_package && !updated {
+            if let Some(rest) = trimmed.strip_prefix("version") {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    if after_eq.trim_start().starts_with('"') {
+                        let indent_len = line.len() - line.trim_start().len();
+                        let indent = &line[..indent_len];
+                        out_lines.push(format!("{indent}version = \"{version}\""));
+                        updated = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !updated {
+        return Err("missing `version = \"...\"` under `[workspace.package]`".to_string());
+    }
+
+    let mut rendered = out_lines.join(newline);
+    if trailing_newline {
+        rendered.push_str(newline);
+    }
+    Ok(rendered)
+}
+
+fn replace_inline_version_attr(line: &str, version: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("handfast-") || trimmed.starts_with('#') {
+        return None;
+    }
+    let brace_start = line.find('{')?;
+    let brace_end = line[brace_start..].find('}')? + brace_start;
+    let inside = &line[brace_start + 1..brace_end];
+    if !inside.contains("path") {
+        return None;
+    }
+
+    // Locate the `version = "..."` attribute inside `{ ... }`.
+    let mut search_offset = 0usize;
+    while let Some(rel) = inside[search_offset..].find("version") {
+        let key_start = search_offset + rel;
+        let prev_ok = key_start == 0
+            || matches!(inside.as_bytes()[key_start - 1], b'{' | b',' | b' ' | b'\t');
+        let after_key = &inside[key_start + "version".len()..];
+        let trimmed_after = after_key.trim_start();
+        if prev_ok {
+            if let Some(after_eq) = trimmed_after.strip_prefix('=') {
+                let ws_before_eq = after_key.len() - trimmed_after.len();
+                let trimmed_val = after_eq.trim_start();
+                let ws_after_eq = after_eq.len() - trimmed_val.len();
+                if let Some(val_rest) = trimmed_val.strip_prefix('"') {
+                    let close_quote = val_rest.find('"')?;
+                    let quote_open_in_inside =
+                        key_start + "version".len() + ws_before_eq + 1 + ws_after_eq;
+                    let quote_close_in_inside = quote_open_in_inside + 1 + close_quote;
+                    let abs_open = brace_start + 1 + quote_open_in_inside;
+                    let abs_close = brace_start + 1 + quote_close_in_inside;
+                    let mut updated = String::with_capacity(line.len() + 8);
+                    updated.push_str(&line[..abs_open + 1]);
+                    updated.push_str(version);
+                    updated.push_str(&line[abs_close..]);
+                    return Some(updated);
+                }
+            }
+        }
+        search_offset = key_start + "version".len();
+    }
+    None
+}
+
+fn rewrite_crate_cargo_toml(content: &str, version: &str) -> (String, usize) {
+    let newline = detect_newline(content);
+    let trailing_newline = content.ends_with('\n');
+    let mut count = 0usize;
+    let mut out_lines = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(replaced) = replace_inline_version_attr(line, version) {
+            count += 1;
+            out_lines.push(replaced);
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    let mut rendered = out_lines.join(newline);
+    if trailing_newline {
+        rendered.push_str(newline);
+    }
+    (rendered, count)
+}
+
+fn rewrite_csproj_version(content: &str, version: &str) -> Result<String, String> {
+    const OPEN: &str = "<Version>";
+    const CLOSE: &str = "</Version>";
+
+    let Some(first_open) = content.find(OPEN) else {
+        return Err("missing `<Version>...</Version>` in WinUI csproj".to_string());
+    };
+    let val_start = first_open + OPEN.len();
+    let Some(rel_close) = content[val_start..].find(CLOSE) else {
+        return Err("unclosed `<Version>` tag in WinUI csproj".to_string());
+    };
+    let val_end = val_start + rel_close;
+    if content[val_end + CLOSE.len()..].contains(OPEN) {
+        return Err("multiple `<Version>` tags found in WinUI csproj".to_string());
+    }
+
+    let mut updated = String::with_capacity(content.len() + 8);
+    updated.push_str(&content[..val_start]);
+    updated.push_str(version);
+    updated.push_str(&content[val_end..]);
+    Ok(updated)
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest");
+    let temp = target.with_file_name(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    match std::fs::rename(&temp, target) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            #[cfg(windows)]
+            {
+                let res = std::fs::write(target, bytes);
+                let _ = std::fs::remove_file(&temp);
+                res.map_err(|_| rename_err)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&temp);
+                Err(rename_err)
+            }
+        }
+    }
+}
+
+fn bump_version_at(repo_root: &Path, version: &str) -> Result<usize, String> {
+    validate_semver(version)?;
+
+    let mut staged_writes: Vec<(PathBuf, String)> = Vec::new();
+
+    let root_toml = repo_root.join("Cargo.toml");
+    let root_text = std::fs::read_to_string(&root_toml)
+        .map_err(|e| format!("failed to read {}: {e}", root_toml.display()))?;
+    let new_root = rewrite_root_cargo_toml(&root_text, version)?;
+    staged_writes.push((root_toml, new_root));
+
+    let crates_dir = repo_root.join("crates");
+    let entries = std::fs::read_dir(&crates_dir)
+        .map_err(|e| format!("failed to read {}: {e}", crates_dir.display()))?;
+    let mut crate_manifests: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in {}: {e}", crates_dir.display()))?;
+        let manifest = entry.path().join("Cargo.toml");
+        if manifest.is_file() {
+            crate_manifests.push(manifest);
+        }
+    }
+    crate_manifests.sort();
+    for manifest in crate_manifests {
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("failed to read {}: {e}", manifest.display()))?;
+        let (rewritten, count) = rewrite_crate_cargo_toml(&text, version);
+        if count > 0 {
+            staged_writes.push((manifest, rewritten));
+        }
+    }
+
+    let csproj = repo_root
+        .join("ui")
+        .join("winui")
+        .join("Handfast.WinUI.csproj");
+    let csproj_text = std::fs::read_to_string(&csproj)
+        .map_err(|e| format!("failed to read {}: {e}", csproj.display()))?;
+    let new_csproj = rewrite_csproj_version(&csproj_text, version)?;
+    staged_writes.push((csproj, new_csproj));
+
+    let total = staged_writes.len();
+    for (path, content) in staged_writes {
+        write_file_atomic(&path, content.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    Ok(total)
+}
+
 fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let path = entry?.path();
@@ -402,4 +1018,267 @@ fn rustc_host() -> Option<String> {
         line.strip_prefix("host: ")
             .map(|host| host.trim().to_string())
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "handfast-xtask-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_semver_enforces_strict_major_minor_patch() {
+        for valid in ["0.3.0", "0.4.0", "1.0.0", "12.34.56"] {
+            assert!(validate_semver(valid).is_ok(), "{valid} should be valid");
+        }
+        for invalid in [
+            "",
+            "0.3",
+            "0.3.0.1",
+            "v0.3.0",
+            "0.3.0-rc.1",
+            "0.3.0+build1",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "a.b.c",
+        ] {
+            assert!(
+                validate_semver(invalid).is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_deb_rpm_arch_msi_and_bump_version_subcommands() {
+        let deb = Cli::try_parse_from([
+            "xtask", "deb", "--glibc", "auto", "--label", "debian13", "--out", "dist",
+        ])
+        .expect("parse deb");
+        assert!(matches!(
+            deb.task,
+            Task::Deb { ref glibc, ref label, .. } if glibc == "auto" && label == "debian13"
+        ));
+
+        let rpm = Cli::try_parse_from(["xtask", "rpm", "--label", "fedora", "--out", "dist"])
+            .expect("parse rpm");
+        assert!(matches!(
+            rpm.task,
+            Task::Rpm { ref label, .. } if label == "fedora"
+        ));
+
+        let arch = Cli::try_parse_from(["xtask", "arch", "--out", "dist"]).expect("parse arch");
+        assert!(matches!(arch.task, Task::Arch { .. }));
+
+        let bump =
+            Cli::try_parse_from(["xtask", "bump-version", "0.4.0"]).expect("parse bump-version");
+        assert!(matches!(
+            bump.task,
+            Task::BumpVersion { ref version } if version == "0.4.0"
+        ));
+    }
+
+    #[test]
+    fn rewrite_helpers_preserve_external_versions_and_line_endings() {
+        let root_toml = "[workspace]\nmembers = [\"crates/handfast-daemon\"]\n\n[workspace.package]\nversion = \"0.3.0\"\nedition = \"2021\"\n\n[workspace.dependencies]\nclap = { version = \"4.6.10\", features = [\"derive\"] }\n";
+        let updated_root = rewrite_root_cargo_toml(root_toml, "0.4.0").expect("rewrite root");
+        assert!(updated_root.contains("[workspace.package]\nversion = \"0.4.0\""));
+        assert!(updated_root.contains("clap = { version = \"4.6.10\""));
+
+        let crate_toml = "[package]\nname = \"handfast-daemon\"\nversion.workspace = true\n\n[dependencies]\nhandfast-proto = { path = \"../handfast-proto\", version = \"0.3.0\" }\neframe = { version = \"0.38.1\", optional = true }\n\n[dev-dependencies]\nhandfast-net = { path = \"../handfast-net\", version = \"0.3.0\", features = [\"test-support\"] }\n";
+        let (updated_crate, count) = rewrite_crate_cargo_toml(crate_toml, "0.4.0");
+        assert_eq!(count, 2);
+        assert!(updated_crate
+            .contains("handfast-proto = { path = \"../handfast-proto\", version = \"0.4.0\" }"));
+        assert!(updated_crate.contains(
+            "handfast-net = { path = \"../handfast-net\", version = \"0.4.0\", features = [\"test-support\"] }"
+        ));
+        assert!(updated_crate.contains("eframe = { version = \"0.38.1\", optional = true }"));
+
+        let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\r\n  <PropertyGroup>\r\n    <Version>0.3.0</Version>\r\n  </PropertyGroup>\r\n  <ItemGroup>\r\n    <PackageReference Include=\"Microsoft.WindowsAppSDK\" Version=\"1.6.250602001\" />\r\n  </ItemGroup>\r\n</Project>\r\n";
+        let updated_csproj = rewrite_csproj_version(csproj, "0.4.0").expect("rewrite csproj");
+        assert!(updated_csproj.contains("<Version>0.4.0</Version>\r\n"));
+        assert!(updated_csproj.contains("Version=\"1.6.250602001\""));
+    }
+
+    #[test]
+    fn bump_version_at_atomically_updates_temp_repo_tree() {
+        let temp = ScopedTempDir::new("bump");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("crates/handfast-proto")).unwrap();
+        std::fs::create_dir_all(root.join("crates/handfast-daemon")).unwrap();
+        std::fs::create_dir_all(root.join("ui/winui")).unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/handfast-proto/Cargo.toml"),
+            "[package]\nname = \"handfast-proto\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/handfast-daemon/Cargo.toml"),
+            "[package]\nname = \"handfast-daemon\"\n[dependencies]\nhandfast-proto = { path = \"../handfast-proto\", version = \"0.3.0\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/winui/Handfast.WinUI.csproj"),
+            "<Project><PropertyGroup><Version>0.3.0</Version></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+
+        // Invalid semver leaves every file untouched.
+        assert!(bump_version_at(root, "v0.4.0").is_err());
+        assert!(std::fs::read_to_string(root.join("Cargo.toml"))
+            .unwrap()
+            .contains("\"0.3.0\""));
+
+        let count = bump_version_at(root, "0.4.1").expect("bump succeeds");
+        assert_eq!(count, 3);
+        assert!(std::fs::read_to_string(root.join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"0.4.1\""));
+        assert!(
+            std::fs::read_to_string(root.join("crates/handfast-daemon/Cargo.toml"))
+                .unwrap()
+                .contains("version = \"0.4.1\"")
+        );
+        assert!(
+            std::fs::read_to_string(root.join("ui/winui/Handfast.WinUI.csproj"))
+                .unwrap()
+                .contains("<Version>0.4.1</Version>")
+        );
+    }
+
+    #[test]
+    fn is_winui_self_contained_requires_coreclr_and_included_frameworks() {
+        let temp = ScopedTempDir::new("self-contained");
+        let dir = temp.path();
+        assert!(!is_winui_self_contained(dir));
+
+        // Leftover coreclr.dll with a framework-dependent runtimeconfig must return false.
+        std::fs::write(dir.join("coreclr.dll"), b"pe").unwrap();
+        std::fs::write(
+            dir.join("Handfast.WinUI.runtimeconfig.json"),
+            r#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App"}}}"#,
+        )
+        .unwrap();
+        assert!(!is_winui_self_contained(dir));
+
+        // Self-contained runtimeconfig carries `includedFrameworks`.
+        std::fs::write(
+            dir.join("Handfast.WinUI.runtimeconfig.json"),
+            r#"{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}"#,
+        )
+        .unwrap();
+        assert!(is_winui_self_contained(dir));
+    }
+
+    #[test]
+    fn prune_winui_stage_extras_removes_pdbs_only() {
+        let temp = ScopedTempDir::new("prune-winui");
+        let dir = temp.path();
+        let nested = dir.join("en-US");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let keep_files = [
+            dir.join("Handfast.WinUI.exe"),
+            dir.join("handfast_daemon.dll"),
+            dir.join("resources.pri"),
+            nested.join("Microsoft.ui.xaml.dll.mui"),
+        ];
+        for file in &keep_files {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let pdb_root = dir.join("Handfast.WinUI.pdb");
+        let pdb_nested = nested.join("extra.PDB");
+        std::fs::write(&pdb_root, b"symbols").unwrap();
+        std::fs::write(&pdb_nested, b"symbols").unwrap();
+
+        let removed = prune_winui_stage_extras(dir).expect("prune succeeds");
+        assert_eq!(removed, 2);
+        assert!(!pdb_root.exists());
+        assert!(!pdb_nested.exists());
+        for file in &keep_files {
+            assert!(
+                file.is_file(),
+                "runtime asset preserved: {}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn verify_wxs_has_no_pdbs_rejects_pdb_entries() {
+        let temp = ScopedTempDir::new("wxs-pdb-check");
+        let clean = temp.path().join("clean.wxs");
+        std::fs::write(
+            &clean,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.exe\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        assert!(verify_wxs_has_no_pdbs(&clean).is_ok());
+
+        let dirty = temp.path().join("dirty.wxs");
+        std::fs::write(
+            &dirty,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.PDB\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        let err = verify_wxs_has_no_pdbs(&dirty).expect_err("must reject .pdb entry");
+        assert!(err.contains(".pdb"));
+    }
+
+    #[test]
+    fn handfast_wxs_enforces_packaging_and_upgrade_invariants() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask sits directly under repo root");
+        let wxs = repo_root.join("packaging/windows/handfast.wxs");
+        let text = std::fs::read_to_string(&wxs).expect("read packaging/windows/handfast.wxs");
+
+        for required in [
+            "CompressionLevel=\"high\"",
+            "InstallScope=\"perUser\"",
+            "ENABLE_AUTOSTART",
+            "CloseHandfastWinUI",
+            "ServiceStop",
+            "ServiceStart",
+            "ARPPRODUCTICON",
+            "AllowSameVersionUpgrades=\"yes\"",
+        ] {
+            assert!(
+                text.contains(required),
+                "packaging/windows/handfast.wxs is missing required invariant `{required}`"
+            );
+        }
+    }
 }

@@ -1,0 +1,147 @@
+<Page
+    x:Class="Handfast.WinUI.Views.PluginsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="OfflineEmptyCard"
+                Glyph="&#xEA86;"
+                Title="Daemon Not Running"
+                Description="Start the daemon to enable or disable features globally or per paired device."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
+                <!-- 1. Responsive Scope Switcher, Search, Category/Status Filters & Bulk Actions -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid x:Name="ScopeHeaderGrid" ColumnSpacing="12" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <Grid x:Name="ScopeSelectorGrid" ColumnSpacing="8" RowSpacing="8" VerticalAlignment="Center">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock
+                                    x:Name="ScopeLabelText"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    Text="Scope:"
+                                    Style="{StaticResource BodyStrongTextStyle}"
+                                    VerticalAlignment="Center" />
+                                <ToggleButton
+                                    x:Name="GlobalScopeButton"
+                                    Grid.Row="0"
+                                    Grid.Column="1"
+                                    Content="Global Defaults"
+                                    Click="OnGlobalScopeClicked" />
+                                <ComboBox
+                                    x:Name="DeviceScopeCombo"
+                                    AutomationProperties.Name="Feature scope paired device selector"
+                                    ToolTipService.ToolTip="Choose a specific paired device to customize per-device features"
+                                    Grid.Row="0"
+                                    Grid.Column="2"
+                                    MinWidth="170"
+                                    MaxWidth="250"
+                                    PlaceholderText="Or choose a device..."
+                                    SelectionChanged="OnDeviceScopeSelectionChanged" />
+                            </Grid>
+
+                            <StackPanel
+                                x:Name="BulkActionsPanel"
+                                Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <Button
+                                    x:Name="EnableAllSupportedButton"
+                                    Content="Enable Defaults"
+                                    Click="OnEnableAllSupportedClicked" />
+                                <Button
+                                    x:Name="ResetOverridesButton"
+                                    Content="Reset Overrides"
+                                    Click="OnResetOverridesClicked" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="PluginSearchBox"
+                                AutomationProperties.Name="Filter KDE Connect features by name or description"
+                                PlaceholderText="Filter features by name or description..."
+                                TextChanged="OnPluginSearchChanged" />
+                            <Button
+                                x:Name="ClearPluginSearchBtn"
+                                Grid.Column="1"
+                                Content="Clear"
+                                AutomationProperties.Name="Clear feature search filter"
+                                ToolTipService.ToolTip="Clear feature search filter"
+                                Visibility="Collapsed"
+                                Click="OnClearPluginSearchClicked" />
+                        </Grid>
+
+                        <!-- Responsive Category Filter Grid -->
+                        <Grid x:Name="CategoryFilterGrid" ColumnSpacing="6" RowSpacing="6">
+                            <ToggleButton x:Name="CatAllBtn" Content="All Features" HorizontalAlignment="Stretch" Tag="All" Click="OnCategoryClicked" />
+                            <ToggleButton x:Name="CatSharingBtn" Content="Sharing &amp; Storage" HorizontalAlignment="Stretch" Tag="SharingStorage" Click="OnCategoryClicked" />
+                            <ToggleButton x:Name="CatMessagingBtn" Content="Messaging &amp; Contacts" HorizontalAlignment="Stretch" Tag="MessagingContacts" Click="OnCategoryClicked" />
+                            <ToggleButton x:Name="CatMediaBtn" Content="Media &amp; Audio" HorizontalAlignment="Stretch" Tag="MediaAudio" Click="OnCategoryClicked" />
+                            <ToggleButton x:Name="CatInputBtn" Content="Input &amp; Slides" HorizontalAlignment="Stretch" Tag="InputPresentation" Click="OnCategoryClicked" />
+                            <ToggleButton x:Name="CatSystemBtn" Content="Device &amp; System" HorizontalAlignment="Stretch" Tag="TelemetrySystem" Click="OnCategoryClicked" />
+                        </Grid>
+
+                        <!-- Responsive Status Filter Grid -->
+                        <Grid x:Name="StatusFilterGrid" ColumnSpacing="6" RowSpacing="6">
+                            <ToggleButton x:Name="StAllBtn" Content="Any Status" HorizontalAlignment="Stretch" Tag="All" Click="OnStatusFilterClicked" />
+                            <ToggleButton x:Name="StEnabledBtn" Content="Enabled" HorizontalAlignment="Stretch" Tag="Enabled" Click="OnStatusFilterClicked" />
+                            <ToggleButton x:Name="StDisabledBtn" Content="Disabled" HorizontalAlignment="Stretch" Tag="Disabled" Click="OnStatusFilterClicked" />
+                            <ToggleButton x:Name="StOverriddenBtn" Content="Customized" HorizontalAlignment="Stretch" Tag="Overridden" Click="OnStatusFilterClicked" />
+                            <ToggleButton x:Name="StUnsupportedBtn" Content="OS Unsupported" HorizontalAlignment="Stretch" Tag="HostUnsupported" Visibility="Collapsed" Click="OnStatusFilterClicked" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Empty Filter Match State -->
+                <controls:EmptyStateCard
+                    x:Name="NoMatchingPluginsCard"
+                    Glyph="&#xE721;"
+                    Title="No Matching Features"
+                    Description="Clear or broaden your search, category, or status filters."
+                    ActionText="Reset Filters"
+                    Visibility="Collapsed"
+                    ActionClicked="OnResetFiltersClicked" />
+
+                <!-- 3. Feature / Plugin List -->
+                <StackPanel x:Name="PluginsListPanel" Spacing="8" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

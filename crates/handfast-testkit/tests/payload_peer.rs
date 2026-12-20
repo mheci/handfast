@@ -1,5 +1,7 @@
 //! Independent payload sender and receiver behavior.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -361,12 +363,14 @@ async fn a_stalled_receiver_triggers_the_sender_idle_timeout() {
     let payload = vec![3u8; 8 * 1024 * 1024];
     let sender = PayloadSender::new(PayloadSenderConfig {
         idle_timeout: Duration::from_millis(300),
+        socket_buffer_size: Some(16 * 1024),
         ..PayloadSenderConfig::default()
     })
     .unwrap();
     let receiver = PayloadReceiver::new(PayloadReceiverConfig {
         stall_before_read: Some(Duration::from_secs(1)),
         read_timeout: Duration::from_secs(5),
+        socket_buffer_size: Some(16 * 1024),
         ..PayloadReceiverConfig::default()
     })
     .unwrap();
@@ -399,6 +403,7 @@ async fn pause_second_until_first_completes_delays_the_second_payload() {
             pause_second_until_first_completes: true,
             idle_timeout: Duration::from_secs(5),
             accept_timeout: Duration::from_secs(5),
+            socket_buffer_size: Some(16 * 1024),
             ..PayloadSenderConfig::default()
         })
         .unwrap(),
@@ -407,6 +412,7 @@ async fn pause_second_until_first_completes_delays_the_second_payload() {
     let first_receiver = PayloadReceiver::new(PayloadReceiverConfig {
         stall_before_read: Some(Duration::from_secs(1)),
         read_timeout: Duration::from_secs(5),
+        socket_buffer_size: Some(16 * 1024),
         ..PayloadReceiverConfig::default()
     })
     .unwrap();
@@ -467,15 +473,17 @@ async fn pause_second_until_first_completes_delays_the_second_payload() {
 
 #[tokio::test]
 async fn the_eight_second_peer_timeout_fires_before_the_ten_second_receiver_timeout() {
-    let payload = vec![4u8; 8 * 1024 * 1024];
+    let payload = vec![4u8; 16 * 1024 * 1024];
     let sender = PayloadSender::new(PayloadSenderConfig {
         idle_timeout: Duration::from_secs(8),
+        socket_buffer_size: Some(16 * 1024),
         ..PayloadSenderConfig::default()
     })
     .unwrap();
     let receiver = PayloadReceiver::new(PayloadReceiverConfig {
         stall_before_read: Some(Duration::from_secs(9)),
         read_timeout: Duration::from_secs(10),
+        socket_buffer_size: Some(16 * 1024),
         ..PayloadReceiverConfig::default()
     })
     .unwrap();

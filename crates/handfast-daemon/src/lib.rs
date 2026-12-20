@@ -3,10 +3,19 @@
 //! [`run`] is the daemon composition root.
 
 pub mod control;
-#[cfg(feature = "gui")]
+pub mod dialogs;
+pub mod doctor;
+pub mod ffi;
+#[cfg(all(feature = "gui", not(windows)))]
 pub mod gui;
+pub mod icon;
+pub mod log_tail;
+pub mod prefs;
 pub mod service;
+pub mod tray;
 pub mod update;
+#[cfg(windows)]
+pub mod winui;
 
 mod daemon;
 mod identity;

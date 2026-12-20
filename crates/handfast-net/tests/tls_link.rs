@@ -4,6 +4,8 @@
 //! testkit listener reads the hello and acts as the TLS client. No test shares
 //! framing, TLS or identity code with `handfast-net`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

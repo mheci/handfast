@@ -149,10 +149,9 @@ fn sanitize_message(message: &str) -> String {
             continue;
         }
         escaped.push_str(&message[run_start..index]);
-        let c = message[index..]
-            .chars()
-            .next()
-            .expect("index is always a char boundary");
+        let Some(c) = message[index..].chars().next() else {
+            break;
+        };
         match c {
             '\t' => escaped.push_str("\\t"),
             '\r' => escaped.push_str("\\r"),

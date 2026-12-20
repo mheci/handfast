@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
@@ -46,26 +47,20 @@ const OUTPUT_BATCH: usize = 5;
 /// Largest accepted command key, in bytes.
 const MAX_KEY_BYTES: usize = 128;
 
-/// Largest command line the allowlist may hold, in bytes.
-const MAX_COMMAND_BYTES: usize = 4096;
-
 /// Longest single output line forwarded to the phone, in bytes.
 ///
 /// A command that prints a megabyte on one line would otherwise produce a
 /// packet the peer cannot decode.
 const MAX_LINE_BYTES: usize = 1024;
 
-/// One configured command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfiguredCommand {
-    /// Stable key the phone sends to trigger it.
-    pub key: String,
-    /// Human-readable name shown on the phone.
-    pub name: String,
-    /// Program and arguments, already split.
-    program: String,
-    args: Vec<String>,
-}
+/// Maximum number of commands executing concurrently for one paired peer.
+const MAX_RUNNING_COMMANDS: usize = 8;
+
+/// Maximum queued output packets buffered between ticks.
+const MAX_QUEUED_OUTPUT: usize = 256;
+
+/// One configured command, tokenized into an executable and direct arguments.
+pub type ConfiguredCommand = handfast_runtime::TokenizedCommand;
 
 /// Why a command request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,53 +85,13 @@ impl std::fmt::Display for RunCommandError {
 
 impl std::error::Error for RunCommandError {}
 
-/// Parse the `commands` config value into an ordered allowlist.
-///
-/// The syntax is `key:command` entries separated by commas; the key may also
-/// carry a display name as `key:name:command`, which is how a desktop UI can
-/// show something friendlier than `lock`. An entry that does not split into a
-/// usable program is skipped rather than executed.
+/// Parse the `commands` allowlist value into tokenized commands via
+/// [`handfast_runtime::PluginConfig`].
 #[must_use]
 pub fn parse_commands(configured: &str) -> Vec<ConfiguredCommand> {
-    let mut commands = Vec::new();
-    for entry in configured.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let mut parts = entry.splitn(3, ':');
-        let Some(key) = parts.next().map(str::trim) else {
-            continue;
-        };
-        if key.is_empty() || key.len() > MAX_KEY_BYTES {
-            continue;
-        }
-        let (name, command) = match (parts.next(), parts.next()) {
-            // key:name:command
-            (Some(name), Some(command)) => (name.trim(), command.trim()),
-            // key:command
-            (Some(command), None) => (key, command.trim()),
-            _ => continue,
-        };
-        if command.is_empty() || command.len() > MAX_COMMAND_BYTES {
-            continue;
-        }
-        let mut words = command.split_whitespace();
-        let Some(program) = words.next() else {
-            continue;
-        };
-        commands.push(ConfiguredCommand {
-            key: key.to_string(),
-            name: if name.is_empty() {
-                key.to_string()
-            } else {
-                name.to_string()
-            },
-            program: program.to_string(),
-            args: words.map(str::to_string).collect(),
-        });
-    }
-    commands
+    let mut config = handfast_runtime::PluginConfig::new();
+    config.insert(roster::RUNCOMMAND.name, "commands", configured);
+    config.tokenized_run_commands()
 }
 
 /// The `commandList` payload: a JSON object rendered as a string, exactly as
@@ -158,9 +113,12 @@ fn command_list(commands: &[ConfiguredCommand]) -> Result<String, PluginError> {
         .map_err(|error| PluginError::InvalidPacket(error.to_string()))
 }
 
-/// One running command, tracked so `stop` can terminate it.
+/// One running command, tracked so `stop` can terminate it and output pipes
+/// always flush before `commandFinished` is emitted.
 struct Running {
     child: tokio::process::Child,
+    exit_code: Option<i32>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Runs allowlisted commands on request.
@@ -221,11 +179,9 @@ impl RunCommandPlugin {
             return;
         }
         self.loaded = true;
-        let configured = ctx
+        self.commands = ctx
             .config
-            .get(roster::RUNCOMMAND.name, "commands")
-            .unwrap_or_default();
-        self.commands = parse_commands(configured)
+            .tokenized_run_commands()
             .into_iter()
             .map(|command| (command.key.clone(), command))
             .collect();
@@ -359,31 +315,80 @@ impl Plugin for RunCommandPlugin {
             }))
     }
 
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        for (_, mut running) in self.running.drain(..) {
+            let _ = running.child.start_kill();
+            for reader in running.readers {
+                reader.abort();
+            }
+        }
+        self.queued.clear();
+        while self.output.try_recv().is_ok() {}
+        Ok(PluginOutput::new())
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.running.is_empty() || !self.queued.is_empty() || !self.output.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if !self.queued.is_empty() || !self.output.is_empty() {
+            Some(Duration::ZERO)
+        } else if !self.running.is_empty() {
+            Some(Duration::from_millis(200))
+        } else {
+            None
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        // Reap finished children and emit their exit codes.
+        // Poll running children; wait for stdout/stderr reader tasks to finish
+        // pushing their final `commandOutput` batches before emitting `commandFinished`.
         let mut finished = Vec::new();
         let mut index = 0;
         while index < self.running.len() {
-            match self.running[index].1.child.try_wait() {
-                Ok(Some(status)) => {
-                    let (id, _running) = self.running.remove(index);
-                    finished.push((id, status.code().unwrap_or(-1)));
-                }
-                Ok(None) => index += 1,
-                Err(_) => {
-                    let (id, _) = self.running.remove(index);
-                    finished.push((id, -1));
+            if self.running[index].1.exit_code.is_none() {
+                match self.running[index].1.child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.running[index].1.exit_code = Some(status.code().unwrap_or(-1));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.running[index].1.exit_code = Some(-1);
+                    }
                 }
             }
+            let readers_done = self.running[index]
+                .1
+                .readers
+                .iter()
+                .all(tokio::task::JoinHandle::is_finished);
+            if let (Some(code), true) = (self.running[index].1.exit_code, readers_done) {
+                let (id, _) = self.running.remove(index);
+                finished.push((id, code));
+            } else {
+                index += 1;
+            }
+        }
+        // Drain whatever the child wrote since the last tick BEFORE appending
+        // `commandFinished`, so output lines always precede completion on the wire.
+        while self.queued.len() < MAX_QUEUED_OUTPUT {
+            let Ok(packet) = self.output.try_recv() else {
+                break;
+            };
+            self.queued.push(packet);
         }
         for (id, code) in finished {
             if let Some(packet) = RunCommandPlugin::finished_packet(id, code) {
                 self.queued.push(packet);
             }
-        }
-        // Drain whatever the child wrote since the last tick.
-        while let Ok(packet) = self.output.try_recv() {
-            self.queued.push(packet);
         }
         if self.queued.is_empty() {
             return Ok(PluginOutput::new());
@@ -436,7 +441,7 @@ impl Plugin for RunCommandPlugin {
                 message: "runcommand request without a key".to_string(),
             }));
         };
-        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
             return Ok(refuse("runcommand key is unusable"));
         }
         let Some(command) = self.commands.get(key).cloned() else {
@@ -447,6 +452,12 @@ impl Plugin for RunCommandPlugin {
             )));
         };
 
+        if self.running.len() >= MAX_RUNNING_COMMANDS {
+            return Ok(refuse(
+                "refused runcommand: maximum concurrent running commands reached",
+            ));
+        }
+
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
 
@@ -455,6 +466,7 @@ impl Plugin for RunCommandPlugin {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(child) => child,
@@ -478,14 +490,32 @@ impl Plugin for RunCommandPlugin {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut readers = Vec::with_capacity(2);
         if let Some(stdout) = stdout {
-            tokio::spawn(stream_output(stdout, false, id, self.sink.clone()));
+            readers.push(tokio::spawn(stream_output(
+                stdout,
+                false,
+                id,
+                self.sink.clone(),
+            )));
         }
         if let Some(stderr) = stderr {
-            tokio::spawn(stream_output(stderr, true, id, self.sink.clone()));
+            readers.push(tokio::spawn(stream_output(
+                stderr,
+                true,
+                id,
+                self.sink.clone(),
+            )));
         }
 
-        self.running.push((id, Running { child }));
+        self.running.push((
+            id,
+            Running {
+                child,
+                exit_code: None,
+                readers,
+            },
+        ));
         if let Some(packet) = packet(
             types::RUNCOMMAND_OUTPUT,
             json!({ "commandStarted": true, "command": command.name, "id": id }),
@@ -618,29 +648,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_config_parser_handles_both_entry_shapes() {
-        let commands =
-            parse_commands("lock:loginctl lock-session, music:Play music:playerctl play-pause");
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0].key, "lock");
-        assert_eq!(commands[0].name, "lock");
-        assert_eq!(commands[0].program, "loginctl");
-        assert_eq!(commands[0].args, vec!["lock-session"]);
-        assert_eq!(commands[1].key, "music");
-        assert_eq!(commands[1].name, "Play music");
-        assert_eq!(commands[1].program, "playerctl");
-    }
-
-    #[test]
-    fn malformed_entries_are_skipped_not_executed() {
-        // No command, empty key, and a bare key with nothing after the colon.
-        let commands = parse_commands(":oops, , nocommand:, good:true");
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].key, "good");
-        assert_eq!(commands[0].program, "true");
-    }
-
     #[tokio::test]
     async fn no_config_means_no_executable_commands() {
         let mut harness = Harness::new("");
@@ -728,5 +735,59 @@ mod tests {
         let output = harness.send(json!({ "stop": true })).await;
         assert!(output.packets.is_empty());
         assert_eq!(harness.plugin.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn running_cap_is_enforced_and_disconnect_terminates_children() {
+        let slow_cmd = if cfg!(windows) {
+            "hold:ping -n 30 127.0.0.1"
+        } else {
+            "hold:sleep 30"
+        };
+        let mut harness = Harness::new(slow_cmd);
+        harness.connect().await;
+
+        for _ in 0..MAX_RUNNING_COMMANDS {
+            harness.send(json!({ "key": "hold" })).await;
+        }
+        assert_eq!(harness.plugin.running(), MAX_RUNNING_COMMANDS);
+
+        let refused = harness.send(json!({ "key": "hold" })).await;
+        assert_eq!(harness.plugin.running(), MAX_RUNNING_COMMANDS);
+        assert!(matches!(
+            refused.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
+
+        let Harness {
+            plugin,
+            desktop,
+            device,
+            config,
+        } = &mut harness;
+        let mut ctx = PluginContext {
+            device,
+            desktop,
+            config,
+        };
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert_eq!(plugin.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn control_character_key_is_refused() {
+        let mut harness = Harness::new("");
+        let out = harness.send(json!({ "key": "lock\ninjected" })).await;
+        assert_eq!(harness.plugin.running(), 0);
+        assert!(matches!(
+            out.events.as_slice(),
+            [PluginEvent::Log {
+                level: LogLevel::Warn,
+                ..
+            }]
+        ));
     }
 }

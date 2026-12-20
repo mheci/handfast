@@ -1,7 +1,7 @@
 {
-  "id": 0,
+  "id": 1731691234569,
   "type": "kdeconnect.sftp.request",
   "body": {
-    "start": true
+    "startBrowsing": true
   }
 }

@@ -1,0 +1,195 @@
+<Page
+    x:Class="Handfast.WinUI.Views.RemoteInputPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="EmptyGuardCard"
+                Glyph="&#xE962;"
+                Title="Daemon Not Running"
+                Description="Start the daemon to control a remote cursor, keyboard, presentation slides, or screen lock."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="WorkspaceContainer" Spacing="16" Visibility="Collapsed">
+                <!-- 1. Interactive Virtual Touchpad & Laser Presenter -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid x:Name="PadHeaderGrid" ColumnSpacing="12" RowSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <StackPanel x:Name="PadTitlePanel" Spacing="2">
+                                <TextBlock x:Name="PadCardTitleText" Text="Virtual Touchpad" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock x:Name="PadCardSubText" Text="Drag to move the remote cursor, tap to click, or two-finger / wheel scroll" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+
+                            <StackPanel x:Name="PadModeButtonsPanel" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Button
+                                    x:Name="StopLaserButton"
+                                    Content="Stop Laser"
+                                    Visibility="Collapsed"
+                                    Click="OnStopLaserClicked" />
+                                <ToggleButton
+                                    x:Name="TrackpadModeButton"
+                                    Content="Mouse Trackpad"
+                                    Click="OnTrackpadModeClicked" />
+                                <ToggleButton
+                                    x:Name="LaserModeButton"
+                                    Content="Laser Pointer"
+                                    Click="OnLaserModeClicked" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Sensitivity" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                            <Slider
+                                x:Name="SensitivitySlider"
+                                AutomationProperties.Name="Touchpad pointer sensitivity"
+                                Grid.Column="1"
+                                MaxWidth="240"
+                                HorizontalAlignment="Left"
+                                Width="200"
+                                Minimum="0.25"
+                                Maximum="5.0"
+                                StepFrequency="0.05" />
+                            <TextBlock x:Name="SensitivityValueText" Grid.Column="2" Style="{StaticResource MonoTextStyle}" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <controls:TouchpadSurface
+                            x:Name="PadSurface"
+                            Height="230"
+                            PointerDeltaMoved="OnPadPointerDeltaMoved"
+                            PresenterDeltaMoved="OnPadPresenterDeltaMoved"
+                            PadClicked="OnPadClicked"
+                            ScrollDeltaMoved="OnPadScrollDeltaMoved" />
+
+                        <!-- Responsive Mouse & Presentation Slide Buttons -->
+                        <Grid x:Name="MouseButtonsGrid" ColumnSpacing="6" RowSpacing="6">
+                            <Button x:Name="BtnLeftClick" Content="Left Click" HorizontalAlignment="Stretch" Tag="Single" Click="OnExplicitMouseClick" />
+                            <Button x:Name="BtnDoubleClick" Content="Double Click" HorizontalAlignment="Stretch" Tag="Double" Click="OnExplicitMouseClick" />
+                            <Button x:Name="BtnMiddleClick" Content="Middle Click" HorizontalAlignment="Stretch" Tag="Middle" Click="OnExplicitMouseClick" />
+                            <Button x:Name="BtnRightClick" Content="Right Click" HorizontalAlignment="Stretch" Tag="Right" Click="OnExplicitMouseClick" />
+                            <Button x:Name="BtnDragHold" Content="Drag Hold" HorizontalAlignment="Stretch" Tag="Press" Click="OnExplicitMouseClick" />
+                            <Button x:Name="BtnReleaseHold" Content="Release Hold" HorizontalAlignment="Stretch" Tag="Release" Click="OnExplicitMouseClick" />
+                        </Grid>
+
+                        <Grid x:Name="SlideButtonsGrid" ColumnSpacing="6" RowSpacing="6">
+                            <Button x:Name="BtnScrollUp" Content="Scroll Up" HorizontalAlignment="Stretch" Click="OnScrollUpClicked" />
+                            <Button x:Name="BtnScrollDown" Content="Scroll Down" HorizontalAlignment="Stretch" Click="OnScrollDownClicked" />
+                            <Button x:Name="BtnPrevSlide" Content="Previous Slide" HorizontalAlignment="Stretch" Click="OnPrevSlideClicked" />
+                            <Button x:Name="BtnNextSlide" Content="Next Slide" HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}" Click="OnNextSlideClicked" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Remote Keyboard & Responsive Special Keys -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Remote Keyboard" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    x:Name="KeyboardSubtitleText"
+                                    Text="Type text, hold modifier keys, or send navigation and function keys"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <controls:StatusPill x:Name="InputSharePill" Text="Edge share active" Tone="Accent" Visibility="Collapsed" />
+                                <controls:StatusPill x:Name="KeyboardReadyPill" Text="Ready" Tone="Neutral" />
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Sticky Modifier Toggles -->
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBlock Text="Modifiers:" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                            <ToggleButton x:Name="ModCtrlBtn" Content="Ctrl" AutomationProperties.Name="Hold Control modifier" ToolTipService.ToolTip="Hold Control modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModAltBtn" Content="Alt" AutomationProperties.Name="Hold Alt modifier" ToolTipService.ToolTip="Hold Alt modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModShiftBtn" Content="Shift" AutomationProperties.Name="Hold Shift modifier" ToolTipService.ToolTip="Hold Shift modifier for next key" Click="OnModifierToggled" />
+                            <ToggleButton x:Name="ModSuperBtn" Content="Win" AutomationProperties.Name="Hold Windows Super modifier" ToolTipService.ToolTip="Hold Windows/Super modifier for next key" Click="OnModifierToggled" />
+                            <Button x:Name="ResetModsBtn" Content="Reset" AutomationProperties.Name="Reset active modifier keys" ToolTipService.ToolTip="Clear all held modifier keys" Visibility="Collapsed" Click="OnResetModifiersClicked" />
+                        </StackPanel>
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="RemoteKeyBox"
+                                AutomationProperties.Name="Remote keyboard text input"
+                                PlaceholderText="Type text or key shortcut (press Enter to send)..."
+                                TextChanged="OnRemoteKeyTextChanged"
+                                KeyDown="OnRemoteKeyBoxKeyDown" />
+                            <Button
+                                x:Name="SendKeyTextBtn"
+                                Grid.Column="1"
+                                Content="Send Text"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Click="OnSendKeyTextClicked" />
+                        </Grid>
+
+                        <TextBlock Text="Navigation &amp; Editing Keys" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        <Grid x:Name="NavigationKeysGrid" ColumnSpacing="6" RowSpacing="6" />
+
+                        <TextBlock Text="Function Keys (F1 – F12)" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        <Grid x:Name="FunctionKeysGrid" ColumnSpacing="6" RowSpacing="6" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 3. Remote Peer Screen Lock Card -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <Grid x:Name="LockCardGrid" ColumnSpacing="16" RowSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <StackPanel x:Name="LockTitlePanel" Spacing="4">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <TextBlock Text="Remote Screen Lock" Style="{StaticResource CardTitleTextStyle}" VerticalAlignment="Center" />
+                                <controls:StatusPill x:Name="LockStatusPill" Text="Unreported" Tone="Neutral" />
+                            </StackPanel>
+                            <TextBlock
+                                x:Name="LockSubtitleText"
+                                Text="Lock or unlock the remote session screen"
+                                Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="LockButtonsPanel" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="Lock Screen" Style="{StaticResource AccentButtonStyle}" Click="OnLockPeerClicked" />
+                            <Button Content="Unlock Screen" Click="OnUnlockPeerClicked" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

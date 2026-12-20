@@ -11,10 +11,10 @@
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
+    PluginMeta, PluginOutput,
 };
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::roster;
 
@@ -85,6 +85,14 @@ impl Plugin for PresenterPlugin {
         &roster::PRESENTER
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,
@@ -128,6 +136,36 @@ impl Plugin for PresenterPlugin {
                 message: format!("failed to close the presentation view: {error}"),
             })),
         }
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        let body = match action {
+            PluginAction::PresenterPointer { dx_milli, dy_milli } => {
+                if !(-1000..=1000).contains(dx_milli) || !(-1000..=1000).contains(dy_milli) {
+                    return Err(PluginError::InvalidAction(
+                        "presenter delta must be within -1000..=1000 milli-units".to_string(),
+                    ));
+                }
+                if *dx_milli == 0 && *dy_milli == 0 {
+                    return Err(PluginError::InvalidAction(
+                        "presenter delta cannot be zero".to_string(),
+                    ));
+                }
+                json!({
+                    "dx": f64::from(*dx_milli) / 1000.0,
+                    "dy": f64::from(*dy_milli) / 1000.0,
+                })
+            }
+            PluginAction::PresenterStop => json!({ "stop": true }),
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        let packet = Packet::new(types::PRESENTER, body)
+            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+        Ok(PluginOutput::new().with_packet(packet))
     }
 }
 

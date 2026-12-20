@@ -3,6 +3,8 @@
 //! Every test that binds a port in 1739-1764 holds [`PORTS`] so parallel tests
 //! in this binary cannot collide.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -49,6 +51,17 @@ fn limits() -> PayloadLimits {
         io_timeout: Duration::from_secs(2),
         ..PayloadLimits::default()
     }
+    .with_ephemeral_ports()
+}
+
+fn production_port_limits() -> PayloadLimits {
+    PayloadLimits {
+        connect_timeout: Duration::from_secs(2),
+        handshake_timeout: Duration::from_secs(2),
+        accept_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        ..PayloadLimits::default()
+    }
 }
 
 fn payload(size: usize) -> Vec<u8> {
@@ -81,13 +94,8 @@ fn dummy_peer() -> PayloadPeer {
 }
 
 fn free_port() -> u16 {
-    for port in 1739..=1764 {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
-            return port;
-        }
-    }
-    panic!("no free payload port in 1739-1764");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
 }
 
 fn loopback(port: u16) -> SocketAddr {
@@ -807,9 +815,9 @@ async fn pending_cap_waits_then_times_out() {
 
 #[tokio::test]
 async fn ports_outside_the_range_are_rejected_before_dialing() {
-    let (service, _certificate) = payload_service(limits());
+    let (service, _certificate) = payload_service(production_port_limits());
     let peer = dummy_peer();
-    for port in [1716, 1765] {
+    for port in [0, 1716, 1765] {
         let error = service
             .connect(
                 peer.clone(),
@@ -825,6 +833,19 @@ async fn ports_outside_the_range_are_rejected_before_dialing() {
             "{error:?}"
         );
     }
+
+    let (ephemeral_service, _) = payload_service(limits());
+    let zero_err = ephemeral_service
+        .connect(
+            peer,
+            PayloadOffer {
+                size: PayloadSize::Known(1),
+                port: 0,
+            },
+        )
+        .await
+        .expect_err("port 0 is always invalid");
+    assert!(matches!(zero_err, PayloadError::PortOutOfRange(0)));
 }
 
 #[tokio::test]
@@ -1245,4 +1266,232 @@ async fn progress_does_not_change_the_size_rules() {
     assert_eq!(outcome.extra_bytes, extra);
     assert_eq!(sink.len() as u64, 1 + extra);
     assert_eq!(updates.last(), Some(&(1 + extra)));
+}
+
+struct GatedSource {
+    initial_chunk: Vec<u8>,
+    emitted: usize,
+    chunk_delivered: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncRead for GatedSource {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.emitted < self.initial_chunk.len() {
+            let remaining = &self.initial_chunk[self.emitted..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            self.emitted += take;
+            if self.emitted == self.initial_chunk.len() {
+                if let Some(tx) = self.chunk_delivered.take() {
+                    let _ = tx.send(());
+                }
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        // Hold mid-transfer so the caller can drop the active send future.
+        std::task::Poll::Pending
+    }
+}
+
+struct NotifyingSink {
+    bytes: Vec<u8>,
+    threshold: usize,
+    reached: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncWrite for NotifyingSink {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.bytes.len() >= self.threshold {
+            // Hold mid-transfer so the caller can drop `PayloadService::receive` cleanly.
+            return std::task::Poll::Pending;
+        }
+        self.bytes.extend_from_slice(buf);
+        if self.bytes.len() >= self.threshold {
+            if let Some(tx) = self.reached.take() {
+                let _ = tx.send(());
+            }
+        }
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn mid_transfer_cancellation_aborts_io_closes_sockets_and_releases_permits(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ports = ports().await;
+    let tight_limits = PayloadLimits {
+        max_active: 1,
+        max_pending_connects: 1,
+        ..limits()
+    };
+
+    // 1. Outbound mid-transfer cancellation (`PreparedSend::start` dropped after 256 KiB streamed).
+    let (service, local_cert) = payload_service(tight_limits.clone());
+    let receiver = PayloadReceiver::new(PayloadReceiverConfig {
+        expected_peer_certificate: Some(local_cert.clone()),
+        ..PayloadReceiverConfig::default()
+    })?;
+    let receiver_cert = receiver
+        .cert_der()
+        .ok_or("receiver missing certificate")?
+        .to_vec();
+    let peer = payload_peer(PEER_DEVICE_ID, loopback(0), &receiver_cert);
+
+    let (chunk_tx, chunk_rx) = tokio::sync::oneshot::channel();
+    let gated = PayloadSource {
+        size: Some(4 * 1024 * 1024),
+        reader: Box::new(GatedSource {
+            initial_chunk: payload(256 * 1024),
+            emitted: 0,
+            chunk_delivered: Some(chunk_tx),
+        }),
+    };
+    let prepared = service.prepare_send(peer.clone(), gated).await?;
+    let addr = loopback(prepared.port());
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel(8);
+
+    let mut send_task = tokio::spawn(async move { prepared.start(Some(prog_tx)).await });
+    let recv_task = tokio::spawn(async move {
+        let mut sink = Vec::new();
+        receiver.receive(addr, 4 * 1024 * 1024, &mut sink).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), chunk_rx).await??;
+    // Yield briefly so the first 256 KiB crosses TLS before aborting mid-stream.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let abort_at = Instant::now();
+    send_task.abort();
+    let _ = (&mut send_task).await;
+
+    // Remote receiver must promptly observe socket close (short read / EOF) well under io_timeout (2s).
+    let recv_outcome = tokio::time::timeout(Duration::from_millis(600), recv_task).await??;
+    assert!(
+        abort_at.elapsed() < Duration::from_millis(600),
+        "outbound drop must close remote socket promptly"
+    );
+    if let Ok(read_summary) = recv_outcome {
+        assert!(read_summary.bytes < 4 * 1024 * 1024);
+    }
+    // Progress channel sender was owned by the cancelled future and must close cleanly.
+    while tokio::time::timeout(Duration::from_millis(100), prog_rx.recv())
+        .await?
+        .is_some()
+    {}
+
+    // The single `max_active: 1` permit and pooled slab must be immediately reusable.
+    let receiver2 = PayloadReceiver::new(PayloadReceiverConfig {
+        expected_peer_certificate: Some(local_cert.clone()),
+        ..PayloadReceiverConfig::default()
+    })?;
+    let receiver2_cert = receiver2
+        .cert_der()
+        .ok_or("receiver2 missing certificate")?
+        .to_vec();
+    let peer2 = payload_peer(PEER_DEVICE_ID, loopback(0), &receiver2_cert);
+    let follow_bytes = payload(64 * 1024);
+    let prepared2 = service.prepare_send(peer2, source(&follow_bytes)).await?;
+    let addr2 = loopback(prepared2.port());
+    let mut follow_sink = Vec::new();
+    let (s2, r2) = tokio::join!(
+        prepared2.start(None),
+        receiver2.receive(addr2, follow_bytes.len() as u64, &mut follow_sink),
+    );
+    assert_eq!(s2?.bytes, follow_bytes.len() as u64);
+    assert_eq!(r2?.bytes, follow_bytes.len() as u64);
+    assert_eq!(follow_sink, follow_bytes);
+
+    // 2. Inbound mid-transfer cancellation (`PayloadService::receive` dropped after 256 KiB received).
+    let inbound_port = free_port();
+    let mid_sender = PayloadSender::new(PayloadSenderConfig {
+        bind_port: Some(inbound_port),
+        expected_peer_certificate: Some(local_cert.clone()),
+        ..PayloadSenderConfig::default()
+    })?;
+    let inbound_peer = payload_peer(
+        PEER_DEVICE_ID,
+        loopback(mid_sender.port()),
+        mid_sender.cert_der(),
+    );
+    let large_bytes = payload(16 * 1024 * 1024);
+    let offer = PayloadOffer {
+        size: PayloadSize::Known(large_bytes.len() as u64),
+        port: mid_sender.port(),
+    };
+    let server_task = tokio::spawn(async move { mid_sender.accept_and_send(&large_bytes).await });
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (in_prog_tx, mut in_prog_rx) = tokio::sync::mpsc::channel(8);
+    let svc_clone = Arc::clone(&service);
+    let mut recv_mid_task = tokio::spawn(async move {
+        let mut sink = NotifyingSink {
+            bytes: Vec::new(),
+            threshold: 256 * 1024,
+            reached: Some(reached_tx),
+        };
+        svc_clone
+            .receive(inbound_peer, offer, &mut sink, Some(in_prog_tx))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), reached_rx).await??;
+    let inbound_abort_at = Instant::now();
+    recv_mid_task.abort();
+    let _ = (&mut recv_mid_task).await;
+
+    // Sender blocked writing 16 MiB must observe socket teardown promptly (< 600 ms, well under 8s idle_timeout).
+    let sender_res = tokio::time::timeout(Duration::from_millis(600), server_task).await??;
+    assert!(
+        sender_res.is_err(),
+        "cancelled receiver must abort active sender TCP/TLS write"
+    );
+    assert!(inbound_abort_at.elapsed() < Duration::from_millis(600));
+    while tokio::time::timeout(Duration::from_millis(100), in_prog_rx.recv())
+        .await?
+        .is_some()
+    {}
+
+    // Both `max_pending_connects: 1` and `max_active: 1` permits are immediately available again.
+    let port3 = free_port();
+    let sender3 = PayloadSender::new(PayloadSenderConfig {
+        bind_port: Some(port3),
+        expected_peer_certificate: Some(local_cert),
+        ..PayloadSenderConfig::default()
+    })?;
+    let peer3 = payload_peer(PEER_DEVICE_ID, loopback(sender3.port()), sender3.cert_der());
+    let final_bytes = payload(32 * 1024);
+    let offer3 = PayloadOffer {
+        size: PayloadSize::Known(final_bytes.len() as u64),
+        port: sender3.port(),
+    };
+    let mut final_sink = Vec::new();
+    let (s3, r3) = tokio::join!(
+        sender3.accept_and_send(&final_bytes),
+        service.receive(peer3, offer3, &mut final_sink, None),
+    );
+    s3?;
+    assert_eq!(r3?.bytes, final_bytes.len() as u64);
+    assert_eq!(final_sink, final_bytes);
+    Ok(())
 }

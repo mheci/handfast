@@ -1,0 +1,166 @@
+<Page
+    x:Class="Handfast.WinUI.Views.DevicesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer
+        x:Name="PageScroller"
+        HorizontalScrollMode="Disabled"
+        HorizontalScrollBarVisibility="Disabled"
+        VerticalScrollBarVisibility="Auto"
+        SizeChanged="OnPageSizeChanged"
+        Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="OfflineEmptyCard"
+                Glyph="&#xE8EA;"
+                Title="Daemon Not Running"
+                Description="Start the Handfast daemon to discover nearby KDE Connect devices and manage pairings."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
+                <!-- 1. Outbound SAS Verification Banners -->
+                <StackPanel x:Name="OutboundSasPanel" Spacing="10" Visibility="Collapsed" />
+
+                <!-- 2. Pending Inbound Pairing Requests -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Pending Pairing Requests" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    Text="Confirm the 8-character security key matches on both screens before accepting"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <controls:StatusPill x:Name="PendingCountPill" Grid.Column="1" Text="0 pending" Tone="Neutral" ShowDot="False" />
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="NoPendingText"
+                            Text="No pending pairing requests right now."
+                            Style="{StaticResource CaptionSecondaryTextStyle}" />
+
+                        <StackPanel x:Name="PendingRequestsPanel" Spacing="10" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 3. Responsive Search & Custom Ping Toolbar -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <Grid x:Name="FilterToolbarGrid" ColumnSpacing="16" RowSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel x:Name="FilterSearchCell" Grid.Column="0" Spacing="6">
+                            <TextBlock Text="Filter Devices" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox
+                                    x:Name="SearchBox"
+                                    AutomationProperties.Name="Filter devices by name or type"
+                                    PlaceholderText="Filter by device name or type..."
+                                    TextChanged="OnSearchTextChanged" />
+                                <Button
+                                    x:Name="ClearSearchButton"
+                                    Grid.Column="1"
+                                    Content="Clear"
+                                    AutomationProperties.Name="Clear device filter"
+                                    ToolTipService.ToolTip="Clear device search filter"
+                                    Visibility="Collapsed"
+                                    Click="OnClearSearchClicked" />
+                            </Grid>
+                        </StackPanel>
+
+                        <StackPanel x:Name="FilterPingCell" Grid.Column="1" Spacing="6">
+                            <TextBlock Text="Custom Ping Message (Optional)" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox
+                                    x:Name="CustomPingBox"
+                                    AutomationProperties.Name="Custom ping message"
+                                    PlaceholderText="Optional message sent when clicking Ping..."
+                                    TextChanged="OnCustomPingTextChanged" />
+                                <Button
+                                    x:Name="ClearPingButton"
+                                    Grid.Column="1"
+                                    Content="Clear"
+                                    AutomationProperties.Name="Clear custom ping message"
+                                    ToolTipService.ToolTip="Clear custom ping message"
+                                    Visibility="Collapsed"
+                                    Click="OnClearPingClicked" />
+                            </Grid>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- 4. Paired Devices Directory -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Paired Devices" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    Text="Devices trusted to connect automatically on your local network"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <controls:StatusPill x:Name="PairedCountPill" Grid.Column="1" Text="0 paired" Tone="Neutral" ShowDot="False" />
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="NoPairedText"
+                            Text="No paired devices yet."
+                            Style="{StaticResource CaptionSecondaryTextStyle}"
+                            Visibility="Collapsed" />
+
+                        <StackPanel x:Name="PairedDevicesPanel" Spacing="10" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 5. Nearby Unpaired Peers on LAN -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Nearby Unpaired Devices" Style="{StaticResource CardTitleTextStyle}" />
+                                <TextBlock
+                                    Text="Devices discovered on your local network ready to pair"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            </StackPanel>
+                            <controls:StatusPill x:Name="NearbyCountPill" Grid.Column="1" Text="0 nearby" Tone="Neutral" ShowDot="False" />
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="NoNearbyText"
+                            Text="No unpaired devices currently visible on the network."
+                            Style="{StaticResource CaptionSecondaryTextStyle}"
+                            Visibility="Collapsed" />
+
+                        <StackPanel x:Name="NearbyDevicesPanel" Spacing="10" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

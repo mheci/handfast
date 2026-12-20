@@ -1,18 +1,20 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
-use handfast_daemon::control::{
-    send_request, ControlError, ControlRequest, ControlResponse, DaemonStatus, PairingSummary,
-};
-use handfast_daemon::service::{LocalControl, Service, SystemCommands};
+use handfast_daemon::control::{ControlClient, ControlError, DaemonStatus, PairingSummary};
+use handfast_daemon::doctor::run_doctor;
+use handfast_daemon::service::{Service, SystemCommands};
 use handfast_daemon::update::{Authenticode, GitHub, Updater};
 use handfast_daemon::{
     default_data_dir, no_subcommand, parse_tcp_port, run, DaemonArgs, NoSubcommand,
     DEFAULT_TCP_PORT, SHUTDOWN_GRACE,
 };
 use handfast_proto::DeviceId;
+use handfast_runtime::PluginAction;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -34,18 +36,27 @@ struct Cli {
 enum Command {
     /// Run the daemon.
     Daemon(DaemonArgs),
-    /// Send a file to a connected device.
+    /// Send a file, text snippet, or URL to a connected device.
     Share(ShareArgs),
-    /// Accept or reject a pending pairing request.
+    /// Accept, reject, initiate, or remove device pairing.
     Pair(PairArgs),
+    /// Send a ping to a connected paired device.
+    Ping(PingArgs),
+    /// Ring a connected paired device (Find My Phone).
+    #[command(alias = "findmyphone")]
+    Ring(RingArgs),
+    /// Send a remote plugin action (MPRIS, RunCommand, Volume, SFTP, Contacts).
+    Remote(RemoteArgs),
     /// Print the running daemon's status.
     Status(StatusArgs),
+    /// Run local environment and daemon health diagnostics.
+    Doctor(DoctorArgs),
     /// Install and control the per-user autostart service.
     Service(ServiceArgs),
     /// Check for and install a newer release.
     Update(UpdateArgs),
     /// Open the Handfast window.
-    Gui,
+    Gui(GuiArgs),
     /// Print this device's identity packet and exit.
     Identity(IdentityArgs),
     /// Print the version.
@@ -53,13 +64,23 @@ enum Command {
 }
 
 #[derive(Debug, Parser)]
+#[command(group(ArgGroup::new("payload").required(true)))]
 struct ShareArgs {
     /// Device ID of the connected peer.
     #[arg(long, value_parser = parse_device_id)]
     device: DeviceId,
 
     /// Local file to send.
-    path: PathBuf,
+    #[arg(group = "payload")]
+    path: Option<PathBuf>,
+
+    /// Plain text to share to the peer's clipboard.
+    #[arg(long, group = "payload")]
+    text: Option<String>,
+
+    /// Safe http/https/mailto URL to open on the peer.
+    #[arg(long, group = "payload")]
+    url: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -72,6 +93,116 @@ struct PairArgs {
     /// Reject the pairing request from this device ID.
     #[arg(long, value_name = "DEVICE_ID", group = "answer")]
     reject: Option<String>,
+
+    /// Initiate an outbound pairing request to this connected device ID.
+    #[arg(long, value_name = "DEVICE_ID", group = "answer")]
+    request: Option<String>,
+
+    /// Unpair this device ID (or cancel a pending pairing request).
+    #[arg(long, value_name = "DEVICE_ID", group = "answer")]
+    unpair: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct PingArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+
+    /// Optional message body to include in the ping.
+    #[arg(long)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct RingArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+}
+
+#[derive(Debug, Parser, Default)]
+struct GuiArgs {
+    /// Start hidden in the system tray instead of opening the main window immediately.
+    #[arg(long, alias = "tray")]
+    minimized: bool,
+}
+
+#[derive(Debug, Parser)]
+struct RemoteArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+
+    #[command(subcommand)]
+    action: RemoteCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    /// Request the peer's MPRIS player list.
+    MprisList,
+    /// Request now-playing metadata and volume for one remote MPRIS player.
+    MprisState {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+    },
+    /// Send a transport action (Play, Pause, PlayPause, Stop, Next, Previous, FastForward, Rewind).
+    MprisControl {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Wire action name.
+        #[arg(long)]
+        action: String,
+    },
+    /// Set volume (0-100) on a remote MPRIS player.
+    MprisVolume {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Volume percentage 0..=100.
+        #[arg(long)]
+        volume: u8,
+    },
+    /// Seek a remote MPRIS player by signed milliseconds.
+    MprisSeek {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Signed seek offset in milliseconds.
+        #[arg(long, allow_hyphen_values = true)]
+        offset_ms: i64,
+    },
+    /// Run a remote command advertised by the peer.
+    Command {
+        /// Remote command key.
+        #[arg(long)]
+        key: String,
+    },
+    /// Set volume (0-100) on a remote audio sink.
+    Volume {
+        /// Remote sink name.
+        #[arg(long)]
+        sink: String,
+        /// Volume percentage 0..=100.
+        #[arg(long)]
+        volume: u8,
+    },
+    /// Mute or unmute a remote audio sink.
+    Mute {
+        /// Remote sink name.
+        #[arg(long)]
+        sink: String,
+        /// Unmute instead of mutating to muted.
+        #[arg(long)]
+        unmute: bool,
+    },
+    /// Ask the peer to start its SFTP server for browsing.
+    Sftp,
+    /// Request contact UIDs and timestamps from the peer.
+    ContactsSync,
 }
 
 #[derive(Debug, Parser)]
@@ -79,6 +210,16 @@ struct StatusArgs {
     /// Print the status as JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct DoctorArgs {
+    /// Print the diagnostic report as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Compact `state.db` in place when the daemon is not running.
+    #[arg(long)]
+    compact_store: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -133,7 +274,7 @@ fn main() -> ExitCode {
     }
     let Some(command) = cli.command else {
         return match no_subcommand() {
-            NoSubcommand::Gui => run_gui(cli.data_dir, true),
+            NoSubcommand::Gui => run_gui(cli.data_dir, true, false),
             NoSubcommand::Help => print_help(),
         };
     };
@@ -157,6 +298,9 @@ fn main() -> ExitCode {
         }
         Command::Daemon(mut args) => {
             args.data_dir = cli.data_dir;
+            if args.log_file.is_some() && !args.print_identity {
+                handfast_daemon::service::hide_console_when_alone();
+            }
             if let Err(error) = init_tracing(args.log_file.as_deref()) {
                 return fail(error);
             }
@@ -170,9 +314,62 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_pair(args, data_dir)
         }
+        Command::Ping(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_plugin_action(
+                args.device,
+                PluginAction::Ping {
+                    message: args.message,
+                },
+                "ping sent",
+                data_dir,
+            )
+        }
+        Command::Ring(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_plugin_action(
+                args.device,
+                PluginAction::FindMyPhone,
+                "ring request sent",
+                data_dir,
+            )
+        }
+        Command::Remote(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            let action = match args.action {
+                RemoteCommand::MprisList => PluginAction::MprisListPlayers,
+                RemoteCommand::MprisState { player } => {
+                    PluginAction::MprisRequestNowPlaying { player }
+                }
+                RemoteCommand::MprisControl { player, action } => {
+                    PluginAction::MprisControl { player, action }
+                }
+                RemoteCommand::MprisVolume { player, volume } => {
+                    PluginAction::MprisSetVolume { player, volume }
+                }
+                RemoteCommand::MprisSeek { player, offset_ms } => {
+                    PluginAction::MprisSeek { player, offset_ms }
+                }
+                RemoteCommand::Command { key } => PluginAction::RemoteCommandRun { key },
+                RemoteCommand::Volume { sink, volume } => {
+                    PluginAction::RemoteVolumeSet { name: sink, volume }
+                }
+                RemoteCommand::Mute { sink, unmute } => PluginAction::RemoteVolumeMute {
+                    name: sink,
+                    muted: !unmute,
+                },
+                RemoteCommand::Sftp => PluginAction::SftpStartBrowsing,
+                RemoteCommand::ContactsSync => PluginAction::ContactsSync,
+            };
+            run_plugin_action(args.device, action, "remote action sent", data_dir)
+        }
         Command::Status(args) => {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_status(args, data_dir)
+        }
+        Command::Doctor(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_doctor_cli(args, data_dir)
         }
         Command::Service(args) => {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
@@ -182,18 +379,24 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_update(args, data_dir)
         }
-        Command::Gui => run_gui(cli.data_dir, false),
+        Command::Gui(args) => run_gui(cli.data_dir, false, args.minimized),
     }
 }
 
-#[cfg(feature = "gui")]
-fn run_gui(data_dir: Option<PathBuf>, hide_console: bool) -> ExitCode {
+#[cfg(all(feature = "gui", not(windows)))]
+fn run_gui(data_dir: Option<PathBuf>, hide_console: bool, minimized: bool) -> ExitCode {
     let data_dir = data_dir.unwrap_or_else(default_data_dir);
-    handfast_daemon::gui::run(data_dir, hide_console)
+    handfast_daemon::gui::run_with_options(data_dir, hide_console, minimized)
+}
+
+#[cfg(all(feature = "gui", windows))]
+fn run_gui(data_dir: Option<PathBuf>, hide_console: bool, minimized: bool) -> ExitCode {
+    let data_dir = data_dir.unwrap_or_else(default_data_dir);
+    handfast_daemon::winui::launch(data_dir, hide_console, minimized)
 }
 
 #[cfg(not(feature = "gui"))]
-fn run_gui(_data_dir: Option<PathBuf>, _hide_console: bool) -> ExitCode {
+fn run_gui(_data_dir: Option<PathBuf>, _hide_console: bool, _minimized: bool) -> ExitCode {
     eprintln!("handfast: this build has no GUI; build with --features gui");
     ExitCode::from(2)
 }
@@ -207,7 +410,9 @@ fn print_help() -> ExitCode {
 }
 
 fn run_daemon(args: DaemonArgs) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(6)
+        .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()
     {
@@ -249,55 +454,75 @@ async fn shutdown_signal() {
 }
 
 fn run_share(args: ShareArgs, data_dir: PathBuf) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(send_share(args, data_dir)) {
+    let device = args.device;
+    let result = if let Some(path) = args.path {
+        client
+            .share_file(&device, path)
+            .map(|bytes| println!("sent {bytes} bytes to {device}"))
+    } else if let Some(text) = args.text {
+        client
+            .plugin_action(&device, PluginAction::ShareText { text })
+            .map(|()| println!("shared text to {device}"))
+    } else if let Some(url) = args.url {
+        client
+            .plugin_action(&device, PluginAction::ShareUrl { url })
+            .map(|()| println!("shared url to {device}"))
+    } else {
+        Err(ControlError::Remote(
+            "share needs a file path, --text, or --url".to_string(),
+        ))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }
 }
 
-async fn send_share(args: ShareArgs, data_dir: PathBuf) -> Result<(), ControlError> {
-    let device = args.device;
-    let request = ControlRequest::Share {
-        device_id: device.clone(),
-        path: args.path,
+fn run_plugin_action(
+    device: DeviceId,
+    action: PluginAction,
+    label: &str,
+    data_dir: PathBuf,
+) -> ExitCode {
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
+        Err(error) => return fail(error),
     };
-    match send_request(&data_dir, &request).await? {
-        ControlResponse::Ok { bytes } => {
-            println!("sent {bytes} bytes to {device}");
-            Ok(())
+    match client.plugin_action(&device, action) {
+        Ok(()) => {
+            println!("{label} to {device}");
+            ExitCode::SUCCESS
         }
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Status { .. }
-        | ControlResponse::ShuttingDown
-        | ControlResponse::Decided => Err(ControlError::Remote(
-            "unexpected control response".to_string(),
-        )),
+        Err(error) => fail(error),
     }
 }
 
 fn run_pair(args: PairArgs, data_dir: PathBuf) -> ExitCode {
-    let (device_id, accept) = match (args.accept, args.reject) {
-        (Some(device_id), _) => (device_id, true),
-        (None, Some(device_id)) => (device_id, false),
-        (None, None) => {
-            return fail("pair needs --accept <device-id> or --reject <device-id>");
-        }
-    };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(send_pair(device_id, accept, data_dir)) {
+    let result = if let Some(device_id) = args.accept {
+        send_pair(&client, &device_id, true)
+    } else if let Some(device_id) = args.reject {
+        send_pair(&client, &device_id, false)
+    } else if let Some(device_id) = args.request {
+        parse_pair_device_id(&device_id).and_then(|id| {
+            client.pair_request(&id).map(|verification_key| {
+                format!("pairing requested for {device_id} (verification key: {verification_key})")
+            })
+        })
+    } else if let Some(device_id) = args.unpair {
+        parse_pair_device_id(&device_id)
+            .and_then(|id| client.unpair(&id).map(|()| format!("unpaired {device_id}")))
+    } else {
+        return fail("pair needs --accept, --reject, --request, or --unpair <device-id>");
+    };
+    match result {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -306,24 +531,25 @@ fn run_pair(args: PairArgs, data_dir: PathBuf) -> ExitCode {
     }
 }
 
-async fn send_pair(
-    device_id: String,
+fn parse_pair_device_id(raw: &str) -> Result<DeviceId, ControlError> {
+    DeviceId::new(raw).map_err(|_| ControlError::Remote(format!("{raw} is not a device ID")))
+}
+
+fn send_pair(
+    client: &ControlClient,
+    device_id: &str,
     accept: bool,
-    data_dir: PathBuf,
 ) -> Result<String, ControlError> {
-    let status = request_status(&data_dir).await?;
-    let Some(fingerprint) = pending_fingerprint(&status.pending_pairings, &device_id) else {
+    let id = parse_pair_device_id(device_id)?;
+    let status = client.status()?;
+    let Some(fingerprint) = pending_fingerprint(&status.pending_pairings, id.as_str()) else {
         return Err(ControlError::Remote(format!(
             "no pairing request from {device_id}"
         )));
     };
-    let request = ControlRequest::PairingDecision {
-        device_id: device_id.clone(),
-        accept,
-        fingerprint: fingerprint.to_string(),
-    };
-    let response = send_request(&data_dir, &request).await?;
-    decision_message(&device_id, accept, response)
+    client.pairing_decision(&id, accept, fingerprint)?;
+    let answer = if accept { "accepted" } else { "rejected" };
+    Ok(format!("pairing {answer} for {device_id}"))
 }
 
 /// The fingerprint of the pending row for `device_id`, so a stale command
@@ -335,57 +561,24 @@ fn pending_fingerprint<'a>(pending: &'a [PairingSummary], device_id: &str) -> Op
         .map(|pairing| pairing.fingerprint.as_str())
 }
 
-fn decision_message(
-    device_id: &str,
-    accept: bool,
-    response: ControlResponse,
-) -> Result<String, ControlError> {
-    let answer = if accept { "accepted" } else { "rejected" };
-    match response {
-        ControlResponse::Decided => Ok(format!("pairing {answer} for {device_id}")),
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Ok { .. }
-        | ControlResponse::Status { .. }
-        | ControlResponse::ShuttingDown => Err(ControlError::Remote(
-            "unexpected control response".to_string(),
-        )),
-    }
-}
-
 fn run_status(args: StatusArgs, data_dir: PathBuf) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(fetch_status(args.json, data_dir)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(error),
-    }
-}
-
-async fn fetch_status(json: bool, data_dir: PathBuf) -> Result<(), ControlError> {
-    let status = request_status(&data_dir).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+    let status = match client.status() {
+        Ok(status) => status,
+        Err(error) => return fail(error),
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&status) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(error) => return fail(error),
+        }
     } else {
         print_status(&status);
     }
-    Ok(())
-}
-
-async fn request_status(data_dir: &Path) -> Result<DaemonStatus, ControlError> {
-    match send_request(data_dir, &ControlRequest::Status).await? {
-        ControlResponse::Status { status } => Ok(*status),
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Ok { .. } | ControlResponse::ShuttingDown | ControlResponse::Decided => {
-            Err(ControlError::Remote(
-                "unexpected control response".to_string(),
-            ))
-        }
-    }
+    ExitCode::SUCCESS
 }
 
 fn print_status(status: &DaemonStatus) {
@@ -419,10 +612,16 @@ fn print_status(status: &DaemonStatus) {
     }
     println!("pairing requests: {}", status.pending_pairings.len());
     for pairing in &status.pending_pairings {
-        println!(
-            "  {}  {}  {}",
-            pairing.device_id, pairing.device_name, pairing.fingerprint
-        );
+        match pairing.verification_key.as_deref() {
+            Some(key) => println!(
+                "  {}  {}  {}  key={}",
+                pairing.device_id, pairing.device_name, pairing.fingerprint, key
+            ),
+            None => println!(
+                "  {}  {}  {}",
+                pairing.device_id, pairing.device_name, pairing.fingerprint
+            ),
+        }
     }
     println!("transfers: {}", status.transfers.len());
     for transfer in &status.transfers {
@@ -450,7 +649,7 @@ fn run_service(args: ServiceArgs, data_dir: PathBuf) -> ExitCode {
         Ok(service) => service,
         Err(error) => return fail(error),
     };
-    let control = match LocalControl::new(data_dir) {
+    let control = match ControlClient::new(data_dir) {
         Ok(control) => control,
         Err(error) => return fail(error),
     };
@@ -491,7 +690,7 @@ fn run_update(args: UpdateArgs, data_dir: PathBuf) -> ExitCode {
         Ok(service) => service,
         Err(error) => return fail(error),
     };
-    let control = match LocalControl::new(data_dir) {
+    let control = match ControlClient::new(data_dir) {
         Ok(control) => control,
         Err(error) => return fail(error),
     };
@@ -521,6 +720,23 @@ fn fail(error: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn run_doctor_cli(args: DoctorArgs, data_dir: PathBuf) -> ExitCode {
+    let report = run_doctor(&data_dir, args.compact_store);
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(error) => return fail(error),
+        }
+    } else {
+        print!("{report}");
+    }
+    if report.healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let stderr_layer = tracing_subscriber::fmt::layer()
@@ -534,9 +750,9 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     };
 
-    let file = open_log(path)?;
+    let writer = RotatingLogWriter::open(path, LOG_ROTATE_BYTES)?;
     let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(Mutex::new(file))
+        .with_writer(writer)
         .with_target(false)
         .with_ansi(false);
     tracing_subscriber::registry()
@@ -547,31 +763,130 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    rotate_log(path);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+struct RotatingLogState {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes_written: u64,
+    max_bytes: u64,
 }
 
-fn rotate_log(path: &Path) {
+impl RotatingLogState {
+    fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+
+    fn rotate_in_place(&mut self) -> std::io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.flush();
+            // Drop the handle before renaming so Windows allows replacing the file.
+            drop(file);
+        }
+        let rotated = rotated_log_path(&self.path);
+        let _ = std::fs::remove_file(&rotated);
+        if let Err(error) = std::fs::rename(&self.path, &rotated) {
+            eprintln!(
+                "handfast: cannot rotate {} to {}: {error}",
+                self.path.display(),
+                rotated.display()
+            );
+        }
+        let fresh = Self::open_append(&self.path)?;
+        self.bytes_written = fresh.metadata().map(|m| m.len()).unwrap_or(0);
+        self.file = Some(fresh);
+        Ok(())
+    }
+}
+
+/// Thread-safe log writer that rotates `handfast.log` to `handfast.log.1` both
+/// on startup and at runtime whenever a write crosses `max_bytes`.
+struct RotatingLogWriter {
+    state: Mutex<RotatingLogState>,
+}
+
+impl RotatingLogWriter {
+    fn open(path: &Path, max_bytes: u64) -> std::io::Result<Self> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        rotate_log_if_over(path, max_bytes);
+        let file = RotatingLogState::open_append(path)?;
+        let bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            state: Mutex::new(RotatingLogState {
+                path: path.to_path_buf(),
+                file: Some(file),
+                bytes_written,
+                max_bytes: max_bytes.max(1),
+            }),
+        })
+    }
+}
+
+struct RotatingLogGuard<'a> {
+    guard: MutexGuard<'a, RotatingLogState>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        RotatingLogGuard { guard }
+    }
+}
+
+impl Write for RotatingLogGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.guard.bytes_written > 0
+            && self.guard.bytes_written.saturating_add(buf.len() as u64) > self.guard.max_bytes
+        {
+            self.guard.rotate_in_place()?;
+        }
+        if self.guard.file.is_none() {
+            let fresh = RotatingLogState::open_append(&self.guard.path)?;
+            self.guard.bytes_written = fresh.metadata().map(|m| m.len()).unwrap_or(0);
+            self.guard.file = Some(fresh);
+        }
+        let Some(file) = self.guard.file.as_mut() else {
+            return Err(std::io::Error::other("log file unavailable"));
+        };
+        let written = file.write(buf)?;
+        self.guard.bytes_written = self.guard.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.guard.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
+fn rotate_log_if_over(path: &Path, max_bytes: u64) {
     let oversized = path
         .metadata()
-        .map(|metadata| metadata.len() > LOG_ROTATE_BYTES)
+        .map(|metadata| metadata.len() > max_bytes)
         .unwrap_or(false);
     if !oversized {
         return;
     }
-    let mut rotated = path.as_os_str().to_os_string();
-    rotated.push(".1");
-    let rotated = PathBuf::from(rotated);
+    let rotated = rotated_log_path(path);
     let _ = std::fs::remove_file(&rotated);
     if let Err(error) = std::fs::rename(path, &rotated) {
         eprintln!(
@@ -608,6 +923,18 @@ mod tests {
         assert_eq!(args.reject.as_deref(), Some(DEVICE));
         assert!(args.accept.is_none());
 
+        let cli = parse(&["pair", "--request", DEVICE]).expect("--request parses");
+        let Some(Command::Pair(args)) = cli.command else {
+            panic!("expected the pair subcommand");
+        };
+        assert_eq!(args.request.as_deref(), Some(DEVICE));
+
+        let cli = parse(&["pair", "--unpair", DEVICE]).expect("--unpair parses");
+        let Some(Command::Pair(args)) = cli.command else {
+            panic!("expected the pair subcommand");
+        };
+        assert_eq!(args.unpair.as_deref(), Some(DEVICE));
+
         assert!(parse(&["pair"]).is_err(), "an answer is required");
         assert!(
             parse(&["pair", "--accept", DEVICE, "--reject", DEVICE]).is_err(),
@@ -616,17 +943,48 @@ mod tests {
     }
 
     #[test]
-    fn a_decided_response_prints_the_answer() {
-        assert_eq!(
-            decision_message(DEVICE, true, ControlResponse::Decided)
-                .expect("a decided response is a success"),
-            format!("pairing accepted for {DEVICE}")
-        );
-        assert_eq!(
-            decision_message(DEVICE, false, ControlResponse::Decided)
-                .expect("a decided response is a success"),
-            format!("pairing rejected for {DEVICE}")
-        );
+    fn share_ping_ring_and_remote_parse() {
+        let cli = parse(&["share", "--device", DEVICE, "--text", "hello"]).expect("share --text");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Share(ShareArgs {
+                text: Some(_),
+                path: None,
+                url: None,
+                ..
+            }))
+        ));
+        let cli = parse(&["share", "--device", DEVICE, "--url", "https://example.com"])
+            .expect("share --url");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Share(ShareArgs {
+                url: Some(_),
+                path: None,
+                text: None,
+                ..
+            }))
+        ));
+        assert!(parse(&["share", "--device", DEVICE]).is_err());
+
+        let cli = parse(&["ping", "--device", DEVICE, "--message", "hi"]).expect("ping");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ping(PingArgs {
+                message: Some(_),
+                ..
+            }))
+        ));
+        let cli = parse(&["ring", "--device", DEVICE]).expect("ring");
+        assert!(matches!(cli.command, Some(Command::Ring(_))));
+        let cli = parse(&["remote", "--device", DEVICE, "mpris-list"]).expect("remote mpris-list");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Remote(RemoteArgs {
+                action: RemoteCommand::MprisList,
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -637,6 +995,7 @@ mod tests {
             device_id: device,
             device_name: "Tablet".to_string(),
             fingerprint: fingerprint.clone(),
+            verification_key: Some("1A2B3C4D".to_string()),
         }];
         assert_eq!(
             pending_fingerprint(&rows, DEVICE),
@@ -651,22 +1010,87 @@ mod tests {
     }
 
     #[test]
-    fn a_pairing_error_is_relayed() {
-        let error = decision_message(
-            DEVICE,
-            true,
-            ControlResponse::Err {
-                message: format!("no pairing request from {DEVICE}"),
-            },
-        )
-        .expect_err("an error response fails");
-        assert!(error.to_string().contains("no pairing request"), "{error}");
+    fn gui_minimized_and_tray_flags_parse() {
+        let plain = parse(&["gui"]).expect("gui");
+        assert!(matches!(
+            plain.command,
+            Some(Command::Gui(GuiArgs { minimized: false }))
+        ));
 
-        let error = decision_message(DEVICE, true, ControlResponse::ShuttingDown)
-            .expect_err("an unexpected response fails");
+        let min = parse(&["gui", "--minimized"]).expect("gui --minimized");
+        assert!(matches!(
+            min.command,
+            Some(Command::Gui(GuiArgs { minimized: true }))
+        ));
+
+        let tray = parse(&["gui", "--tray"]).expect("gui --tray");
+        assert!(matches!(
+            tray.command,
+            Some(Command::Gui(GuiArgs { minimized: true }))
+        ));
+    }
+
+    #[test]
+    fn doctor_cli_flags_parse() {
+        let plain = parse(&["doctor"]).expect("doctor");
+        assert!(matches!(
+            plain.command,
+            Some(Command::Doctor(DoctorArgs {
+                json: false,
+                compact_store: false
+            }))
+        ));
+
+        let full = parse(&["doctor", "--json", "--compact-store"]).expect("doctor full");
+        assert!(matches!(
+            full.command,
+            Some(Command::Doctor(DoctorArgs {
+                json: true,
+                compact_store: true
+            }))
+        ));
+    }
+
+    #[test]
+    fn rotating_log_writer_rotates_in_place_at_runtime() {
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("handfast.log");
+        let rotated_path = dir.path().join("handfast.log.1");
+
+        let writer = RotatingLogWriter::open(&log_path, 128).expect("open rotating writer");
+        let line_a = format!("{}\n", "a".repeat(79)); // 80 bytes
+        let line_b = format!("{}\n", "b".repeat(79)); // 80 bytes -> triggers rotation (80+80 > 128)
+        let line_c = format!("{}\n", "c".repeat(39)); // 40 bytes -> stays in active log (80+40 = 120 <= 128)
+
+        writer
+            .make_writer()
+            .write_all(line_a.as_bytes())
+            .expect("write line_a");
         assert!(
-            error.to_string().contains("unexpected control response"),
-            "{error}"
+            !rotated_path.exists(),
+            "first write under cap must not rotate"
         );
+
+        writer
+            .make_writer()
+            .write_all(line_b.as_bytes())
+            .expect("write line_b");
+        assert!(
+            rotated_path.exists(),
+            "crossing max_bytes at runtime must rotate to handfast.log.1"
+        );
+        writer
+            .make_writer()
+            .write_all(line_c.as_bytes())
+            .expect("write line_c");
+        writer.make_writer().flush().expect("flush");
+
+        let old = std::fs::read_to_string(&rotated_path).expect("read rotated log");
+        let current = std::fs::read_to_string(&log_path).expect("read active log");
+        assert_eq!(old, line_a);
+        assert_eq!(current, format!("{line_b}{line_c}"));
+        assert!(current.len() <= 128);
     }
 }

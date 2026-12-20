@@ -161,6 +161,22 @@ impl Plugin for SendNotificationsPlugin {
         &roster::SENDNOTIFICATIONS
     }
 
+    fn has_tick_work(&self) -> bool {
+        self.filtered > 0 || !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<std::time::Duration> {
+        if self.filtered > 0 || !self.pending.is_empty() {
+            Some(std::time::Duration::ZERO)
+        } else {
+            None
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         let filtered = std::mem::take(&mut self.filtered);
         let mut output = PluginOutput::new();

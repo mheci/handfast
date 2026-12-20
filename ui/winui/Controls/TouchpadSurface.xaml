@@ -1,0 +1,97 @@
+<UserControl
+    x:Class="Handfast.WinUI.Controls.TouchpadSurface"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="True"
+    UseSystemFocusVisuals="True"
+    KeyDown="OnPadKeyDown"
+    MinWidth="240"
+    MinHeight="230">
+    <Border
+        x:Name="PadBorder"
+        MinHeight="230"
+        BorderThickness="1.5"
+        CornerRadius="10"
+        Background="Transparent"
+        PointerPressed="OnPadPointerPressed"
+        PointerMoved="OnPadPointerMoved"
+        PointerReleased="OnPadPointerReleased"
+        PointerCanceled="OnPadPointerCanceled"
+        PointerCaptureLost="OnPadPointerCaptureLost"
+        PointerEntered="OnPadPointerEntered"
+        PointerExited="OnPadPointerExited"
+        PointerWheelChanged="OnPadPointerWheelChanged">
+        <Grid>
+            <!-- Rule-of-thirds precision trackpad grid -->
+            <Grid IsHitTestVisible="False">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Border Grid.Column="0" Grid.RowSpan="3" BorderThickness="0,0,1,0" x:Name="GridV1" />
+                <Border Grid.Column="1" Grid.RowSpan="3" BorderThickness="0,0,1,0" x:Name="GridV2" />
+                <Border Grid.Row="0" Grid.ColumnSpan="3" BorderThickness="0,0,0,1" x:Name="GridH1" />
+                <Border Grid.Row="1" Grid.ColumnSpan="3" BorderThickness="0,0,0,1" x:Name="GridH2" />
+            </Grid>
+
+            <!-- Center guidance hint when idle -->
+            <StackPanel
+                x:Name="HintStack"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="4"
+                IsHitTestVisible="False">
+                <TextBlock
+                    x:Name="HintTitleText"
+                    Text="Drag to steer remote cursor"
+                    FontSize="13.5"
+                    FontWeight="SemiBold"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    x:Name="HintSubText"
+                    Text="Tap = Left Click   •   Double-Tap = Double Click   •   Right-Click   •   Scroll Wheel"
+                    FontSize="11.5"
+                    HorizontalAlignment="Center"
+                    TextAlignment="Center" />
+            </StackPanel>
+
+            <!-- Live HUD readout badge -->
+            <Border
+                x:Name="HudBadge"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Bottom"
+                Margin="12,10"
+                Padding="8,3"
+                CornerRadius="6"
+                BorderThickness="1"
+                IsHitTestVisible="False">
+                <TextBlock
+                    x:Name="HudText"
+                    FontFamily="Cascadia Mono, Consolas"
+                    FontSize="11"
+                    Text="IDLE" />
+            </Border>
+
+            <!-- Active pointer / laser reticle -->
+            <Canvas x:Name="ReticleCanvas" IsHitTestVisible="False">
+                <Ellipse
+                    x:Name="ReticleRing"
+                    Width="26"
+                    Height="26"
+                    StrokeThickness="1.5"
+                    Visibility="Collapsed" />
+                <Ellipse
+                    x:Name="ReticleDot"
+                    Width="8"
+                    Height="8"
+                    Visibility="Collapsed" />
+            </Canvas>
+        </Grid>
+    </Border>
+</UserControl>

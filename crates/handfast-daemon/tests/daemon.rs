@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Daemon composition tests.
 //!
 //! The Unix startup test observes the daemon's own discovery announcement and
@@ -241,10 +243,10 @@ async fn paired_peer_reaches_a_session_and_dispatches_a_ping() {
     peer.send(&config.identity.ping_packet("after pairing"))
         .await
         .expect("send a ping after pairing");
-    wait_for_log(&log, "plugin events", &mut daemon).await;
+    wait_for_log(&log, "Ping", &mut daemon).await;
     let log_text = read_log(&log);
     assert!(
-        log_text.contains("Ping"),
+        log_text.contains("plugin events") && log_text.contains("Ping"),
         "the ping reached the session and the ping plugin: {log_text}"
     );
 
@@ -695,6 +697,9 @@ fn spawn_daemon_filtered(
         // Keep the control socket under the temp data directory instead of the
         // real runtime directory, so parallel tests cannot share it.
         .env_remove("XDG_RUNTIME_DIR")
+        // Never touch the host's real browser (`ShellExecuteW`/`xdg-open`),
+        // clipboard, notifications, or input devices during integration tests.
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .env("RUST_LOG", filter)
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr));
@@ -915,8 +920,20 @@ fn free_payload_port() -> u16 {
 }
 
 fn occupy_payload_ports() -> Vec<std::net::TcpListener> {
+    let deadline = Instant::now() + Duration::from_secs(3);
     (PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX)
-        .map(|port| std::net::TcpListener::bind(("0.0.0.0", port)).expect("occupy a payload port"))
+        .map(|port| loop {
+            match std::net::TcpListener::bind(("0.0.0.0", port)) {
+                Ok(listener) => break listener,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(error) => panic!("occupy payload port {port}: {error}"),
+            }
+        })
         .collect()
 }
 
@@ -1018,6 +1035,7 @@ async fn spawn_and_pair(
     (daemon, peer, config, daemon_id)
 }
 
+#[cfg(unix)]
 async fn wait_for_path(path: &Path, daemon: &mut Child) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {
@@ -1032,6 +1050,28 @@ async fn wait_for_path(path: &Path, daemon: &mut Child) {
             path.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_control(data_dir: &Path, daemon: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if send_request(data_dir, &ControlRequest::Status)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "handfast exited before the control endpoint became ready"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "control endpoint never became ready for {}",
+            data_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1133,14 +1173,20 @@ async fn fetch_status(data_dir: &Path) -> DaemonStatus {
 }
 
 async fn wait_for_transfer(data_dir: &Path) -> TransferSummary {
+    wait_for_transfer_progress(data_dir, 0).await
+}
+
+async fn wait_for_transfer_progress(data_dir: &Path, min_bytes: u64) -> TransferSummary {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(transfer) = fetch_status(data_dir).await.transfers.into_iter().next() {
-            return transfer;
+            if transfer.bytes >= min_bytes {
+                return transfer;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "the status never showed the in-flight transfer"
+            "the status never showed an in-flight transfer with at least {min_bytes} bytes"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1363,9 +1409,11 @@ async fn status_reports_identity_devices_and_transfers() {
         .expect("the payload reaches the halfway point")
         .expect("the sender signals the halfway point");
 
-    let transfer = wait_for_transfer(&data_dir).await;
+    let transfer = wait_for_transfer_progress(&data_dir, 4 * 1024 * 1024).await;
     assert_eq!(transfer.device_id.as_str(), TEST_PEER_ID);
     assert_eq!(transfer.total, Some(total));
+    assert_eq!(transfer.filename.as_deref(), Some("big.bin"));
+    assert_eq!(transfer.direction.as_deref(), Some("inbound"));
     assert!(
         transfer.bytes >= 4 * 1024 * 1024,
         "a progress event fills the transfer row: {transfer:?}"
@@ -1413,6 +1461,10 @@ async fn paired_peer_sends_text_and_url_and_logs_redacted_events() {
     assert!(
         !log_text.contains("SECRET-SHARE-TEXT-BODY"),
         "the log must not contain the text body: {log_text}"
+    );
+    assert!(
+        log_text.contains("shell: false"),
+        "integration tests must keep real OS shell disabled: {log_text}"
     );
     assert!(
         !log_text.contains("SECRET-SHARE-URL-BODY"),
@@ -1785,15 +1837,15 @@ async fn full_share_channel_closes_the_link() {
     let _ = task.await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_share_reaches_a_testkit_receiver() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("report.pdf");
@@ -1848,15 +1900,15 @@ async fn outbound_share_reaches_a_testkit_receiver() {
     stop(daemon);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_empty_file_sends_no_payload_listener() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, _config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     // Every payload port is taken. An empty share must still succeed because it
     // binds no listener.
@@ -1902,15 +1954,15 @@ async fn outbound_empty_file_sends_no_payload_listener() {
     stop(daemon);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_with_no_free_payload_port_sends_no_packet() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, _config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     let occupied = occupy_payload_ports();
     let source_dir = tempfile::tempdir().unwrap();
@@ -2255,6 +2307,86 @@ async fn running_daemon_advertises_share() {
         );
     }
 
+    peer.close().await.expect("close the testkit link");
+    stop(daemon);
+}
+
+#[tokio::test]
+async fn control_cancel_transfer_aborts_live_receive_and_cleans_part_file() {
+    let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("daemon.log");
+    let (daemon, mut peer, config, _) =
+        spawn_and_pair(directory.path(), &log, free_udp_port()).await;
+    let data_dir = directory.path().to_path_buf();
+
+    let port = free_payload_port();
+    let (listener, acceptor) = payload_server(&config, port);
+    let bytes: Vec<u8> = (0..2 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let total = bytes.len() as u64;
+    let (half, half_rx) = oneshot::channel();
+    let (_release, release_rx) = oneshot::channel();
+    let send = tokio::spawn(serve_half_payload(
+        listener, acceptor, bytes, half, release_rx,
+    ));
+
+    peer.send(&share_file_wire("abort-me.bin", total, port))
+        .await
+        .expect("send share request");
+    tokio::time::timeout(Duration::from_secs(10), half_rx)
+        .await
+        .expect("payload reaches halfway point")
+        .expect("sender signals halfway");
+
+    let transfer = wait_for_transfer(&data_dir).await;
+    assert_eq!(transfer.device_id.as_str(), TEST_PEER_ID);
+    assert_eq!(transfer.filename.as_deref(), Some("abort-me.bin"));
+    assert_eq!(transfer.direction.as_deref(), Some("inbound"));
+    assert_eq!(transfer.total, Some(total));
+
+    let cancel_resp = send_request(
+        &data_dir,
+        &ControlRequest::CancelTransfer {
+            device_id: transfer.device_id.clone(),
+            transfer_id: transfer.transfer_id,
+        },
+    )
+    .await
+    .expect("cancel_transfer IPC succeeds");
+    assert_eq!(
+        cancel_resp,
+        ControlResponse::TransferCancelled { cancelled: true }
+    );
+
+    let unknown_resp = send_request(
+        &data_dir,
+        &ControlRequest::CancelTransfer {
+            device_id: transfer.device_id.clone(),
+            transfer_id: 99_999,
+        },
+    )
+    .await
+    .expect("cancel unknown transfer IPC succeeds");
+    assert_eq!(
+        unknown_resp,
+        ControlResponse::TransferCancelled { cancelled: false }
+    );
+
+    wait_for_no_transfers(&data_dir).await;
+    assert!(
+        !incoming_dir(directory.path()).join("abort-me.bin").exists(),
+        "cancelled transfer must not commit destination file"
+    );
+    assert_eq!(
+        temp_entries(&incoming_dir(directory.path())),
+        0,
+        "cancelled transfer must remove .part temp file"
+    );
+
+    send.abort();
     peer.close().await.expect("close the testkit link");
     stop(daemon);
 }

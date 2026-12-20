@@ -14,6 +14,7 @@
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -23,6 +24,7 @@ use crate::traits::Input;
 
 /// The program used for every injection.
 pub const PROGRAM: &str = "xdotool";
+const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Starts one external process. Tests substitute a fake.
 pub trait Runner: Send + Sync {
@@ -57,12 +59,27 @@ pub struct StdRunner;
 
 impl Runner for StdRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<()> {
-        let status = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
+            .spawn()?;
+        let deadline = Instant::now() + INPUT_COMMAND_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} timed out"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         if status.success() {
             Ok(())
         } else {

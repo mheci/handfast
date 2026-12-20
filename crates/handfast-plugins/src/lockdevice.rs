@@ -13,8 +13,8 @@
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput,
 };
 use serde_json::{json, Value};
 
@@ -25,13 +25,18 @@ use crate::roster;
 pub struct LockDevicePlugin {
     /// Whether this desktop is locked as far as Handfast knows.
     locked: bool,
+    /// Whether the remote peer reported itself locked via `kdeconnect.lock`.
+    peer_locked: Option<bool>,
 }
 
 impl LockDevicePlugin {
     /// Create a lock device plugin.
     #[must_use]
     pub const fn new() -> Self {
-        Self { locked: false }
+        Self {
+            locked: false,
+            peer_locked: None,
+        }
     }
 }
 
@@ -69,6 +74,14 @@ impl Plugin for LockDevicePlugin {
         &roster::LOCKDEVICE
     }
 
+    fn has_tick_work(&self) -> bool {
+        false
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
     async fn on_connect(
         &mut self,
         ctx: &mut PluginContext<'_>,
@@ -76,9 +89,7 @@ impl Plugin for LockDevicePlugin {
         if ctx.desktop.lock.is_none() {
             return Ok(warn("lock request without a lock adapter"));
         }
-        let request = Packet::new(types::LOCK_REQUEST, json!({ "requestLocked": true }))
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-        Ok(PluginOutput::new().with_packet(request))
+        Ok(PluginOutput::new().with_packet(state_packet(self.locked)?))
     }
 
     async fn on_packet(
@@ -86,6 +97,16 @@ impl Plugin for LockDevicePlugin {
         ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
+        if packet.ptype == types::LOCK {
+            if let Some(is_locked) = packet.body.get("isLocked").and_then(Value::as_bool) {
+                self.peer_locked = Some(is_locked);
+                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("peer reported lock state: locked={is_locked}"),
+                }));
+            }
+            return Ok(PluginOutput::new());
+        }
         if packet.ptype != types::LOCK_REQUEST {
             return Ok(PluginOutput::new());
         }
@@ -142,6 +163,33 @@ impl Plugin for LockDevicePlugin {
                 level: LogLevel::Info,
                 message: format!("locked the desktop for {}", ctx.device.name),
             }))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::RemoteLock { lock } => {
+                let packet = Packet::new(types::LOCK_REQUEST, json!({ "setLocked": lock }))
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.peer_locked = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.peer_locked = self.peer_locked;
     }
 }
 
@@ -231,7 +279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_asks_for_the_remote_state() {
+    async fn connect_reports_initial_desktop_lock_state() {
         let mock = MockDesktop::new();
         let device = device();
         let desktop = mock.desktop();
@@ -242,8 +290,8 @@ mod tests {
         };
         let output = LockDevicePlugin::new().on_connect(&mut ctx).await.unwrap();
         assert_eq!(output.packets.len(), 1);
-        assert_eq!(output.packets[0].ptype, types::LOCK_REQUEST);
-        assert!(output.packets[0].body.contains_key("requestLocked"));
+        assert_eq!(output.packets[0].ptype, types::LOCK);
+        assert_eq!(output.packets[0].body["isLocked"], json!(false));
     }
 
     #[tokio::test]

@@ -73,13 +73,15 @@ pub use screensaver_inhibit::{ScreensaverInhibitFactory, ScreensaverInhibitPlugi
 pub use sendnotifications::{
     OutgoingNotification, SendNotificationsFactory, SendNotificationsPlugin,
 };
-pub use sftp::{DesktopSftpServer, SftpFactory, SftpPlugin, SftpServer, SftpStart};
+pub use sftp::{
+    DesktopSftpServer, SftpFactory, SftpPlugin, SftpRemoteSession, SftpServer, SftpStart,
+};
 pub use share::{ShareFactory, SharePlugin};
 pub use shareinputdevices::{ShareInputDevicesFactory, ShareInputDevicesPlugin};
 pub use shareinputdevicesremote::{
     ShareInputDevicesRemoteFactory, ShareInputDevicesRemotePlugin, ShareState,
 };
-pub use sms::{Conversation, Message, SmsFactory, SmsPlugin};
+pub use sms::{Conversation, Message, SmsAttachment, SmsFactory, SmsPlugin};
 pub use systemvolume::{SystemVolumeFactory, SystemVolumePlugin};
 pub use telephony::{IncomingCall, TelephonyFactory, TelephonyPlugin};
 pub use virtualmonitor::{RequestedDisplay, VirtualMonitorFactory, VirtualMonitorPlugin};
@@ -188,21 +190,244 @@ mod tests {
     }
 
     #[test]
-    fn mpris_remote_is_advertised_only_with_the_media_adapter() {
+    fn mpris_remote_needs_no_local_media_adapter_while_mpris_control_does() {
         let registry = registry();
 
-        // Without a media adapter the host cannot act on either MPRIS
-        // direction, so neither plugin is enabled or advertised.
+        // `mprisremote` controls the remote phone's player and touches no local
+        // media adapter, whereas `mpriscontrol` controls this desktop's player.
         let mock = MockDesktop::new();
         let mut without_media = mock.desktop();
         without_media.media = None;
         let capabilities = registry.capabilities(&without_media).unwrap();
-        assert!(!capabilities.accepts(types::MPRIS));
-        assert!(!DeviceHost::new(device(), &registry, without_media).is_enabled("mprisremote"));
+        assert!(capabilities.accepts(types::MPRIS));
+        assert!(!capabilities.accepts(types::MPRIS_REQUEST));
+        let host = DeviceHost::new(device(), &registry, without_media);
+        assert!(host.is_enabled("mprisremote"));
+        assert!(!host.is_enabled("mpriscontrol"));
 
         let with_media = mock.desktop();
         let capabilities = registry.capabilities(&with_media).unwrap();
         assert!(capabilities.accepts(types::MPRIS));
-        assert!(DeviceHost::new(device(), &registry, with_media).is_enabled("mprisremote"));
+        assert!(capabilities.accepts(types::MPRIS_REQUEST));
+        let host = DeviceHost::new(device(), &registry, with_media);
+        assert!(host.is_enabled("mprisremote"));
+        assert!(host.is_enabled("mpriscontrol"));
+    }
+
+    #[tokio::test]
+    async fn every_golden_vector_dispatches_cleanly_with_full_mock_desktop() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../handfast-testkit/tests/vectors");
+        let registry = registry();
+        let mock = MockDesktop::with_files().unwrap();
+        let mut host = DeviceHost::new(device(), &registry, mock.desktop());
+
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let packet: handfast_proto::Packet = serde_json::from_slice(&bytes).unwrap();
+            let dispatch = host.dispatch(&packet).await;
+            assert!(
+                dispatch.errors.is_empty(),
+                "vector {:?} failed dispatch: {:?}",
+                path.file_name(),
+                dispatch.errors
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_telemetry_snapshot_and_all_new_outbound_actions_work_end_to_end() {
+        use handfast_proto::Packet;
+        use handfast_runtime::{PluginAction, RemoteClickButton};
+        use serde_json::json;
+
+        let registry = registry();
+        let mock = MockDesktop::with_files().unwrap();
+        let mut host = DeviceHost::new(device(), &registry, mock.desktop());
+        let _ = host.on_connect().await;
+
+        // Feed representative peer packets across all telemetry-bearing plugins.
+        for (ptype, body) in [
+            (
+                types::BATTERY,
+                json!({ "currentCharge": 76, "isCharging": true, "thresholdEvent": 0 }),
+            ),
+            (
+                types::CONNECTIVITY_REPORT,
+                json!({
+                    "signalStrengths": {
+                        "1": { "networkType": "5G", "signalStrength": 4 }
+                    }
+                }),
+            ),
+            (
+                types::MPRIS,
+                json!({
+                    "playerList": ["Spotify"],
+                    "player": "Spotify",
+                    "title": "Rustacean Groove",
+                    "artist": "Ferris",
+                    "album": "Borrow Checker",
+                    "isPlaying": true,
+                    "pos": 12000,
+                    "length": 180000,
+                    "volume": 80,
+                    "canSeek": true
+                }),
+            ),
+            (
+                types::SYSTEMVOLUME,
+                json!({
+                    "sinkList": [{
+                        "name": "media",
+                        "description": "Media volume",
+                        "volume": 65,
+                        "maxVolume": 100,
+                        "muted": false,
+                        "enabled": true
+                    }]
+                }),
+            ),
+            (
+                types::RUNCOMMAND,
+                json!({
+                    "commandList": {
+                        "ring_bell": { "name": "Ring Bell", "command": "echo bell" }
+                    }
+                }),
+            ),
+            (
+                types::NOTIFICATION,
+                json!({
+                    "id": "notif-42",
+                    "appName": "Signal",
+                    "title": "Alice",
+                    "text": "Are you free?",
+                    "isClearable": true,
+                    "requestReplyId": "reply-42",
+                    "actions": ["Mark read", "Archive"]
+                }),
+            ),
+            (
+                types::SMS_MESSAGES,
+                json!({
+                    "messages": [{
+                        "_id": 101,
+                        "thread_id": 7,
+                        "addresses": [{ "address": "+15550199" }],
+                        "body": "Lunch at noon?",
+                        "date": 1700000123000_i64,
+                        "type": 1,
+                        "attachments": [{
+                            "part_id": 3,
+                            "mime_type": "image/jpeg",
+                            "unique_identifier": "photo.jpg"
+                        }]
+                    }]
+                }),
+            ),
+            (
+                types::CONTACTS_RESPONSE_VCARDS,
+                json!({
+                    "uids": ["c1"],
+                    "c1": "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Ada=20Lovelace\r\nTEL;CELL:+15550100\r\nEMAIL:ada@example.org\r\nEND:VCARD\r\n"
+                }),
+            ),
+            (
+                types::SFTP,
+                json!({
+                    "ip": "192.168.1.2",
+                    "port": 1739,
+                    "user": "kdeconnect",
+                    "password": "ephemeral-secret-pw",
+                    "path": "/storage/emulated/0",
+                    "multiPaths": ["/storage/emulated/0"],
+                    "pathNames": ["Internal storage"]
+                }),
+            ),
+            (types::LOCK, json!({ "isLocked": true })),
+            (types::MOUSEPAD_KEYBOARDSTATE, json!({ "state": true })),
+            (types::SHAREINPUTDEVICES, json!({ "share": true })),
+        ] {
+            let pkt = Packet::new(ptype, body).unwrap();
+            let out = host.dispatch(&pkt).await;
+            assert!(out.errors.is_empty(), "dispatch {ptype}: {:?}", out.errors);
+        }
+
+        let snap = host.telemetry();
+        assert_eq!(snap.plugins.len(), 31);
+        assert!(snap.plugins.iter().all(|slot| slot.healthy));
+        assert_eq!(snap.battery.as_ref().and_then(|b| b.charge), Some(76));
+        assert_eq!(
+            snap.connectivity
+                .as_ref()
+                .map(|c| c.subscriptions[0].network_type.as_str()),
+            Some("5G")
+        );
+        assert_eq!(snap.players.len(), 1);
+        assert_eq!(snap.players[0].album.as_deref(), Some("Borrow Checker"));
+        assert_eq!(snap.sinks.len(), 1);
+        assert_eq!(snap.commands.len(), 1);
+        assert_eq!(snap.commands[0].command, "echo bell");
+        assert_eq!(snap.notifications.len(), 1);
+        assert_eq!(snap.notifications[0].actions, vec!["Mark read", "Archive"]);
+        assert_eq!(snap.sms.conversations.len(), 1);
+        assert_eq!(snap.sms.messages.len(), 1);
+        assert_eq!(snap.sms.messages[0].attachments.len(), 1);
+        assert_eq!(snap.contacts.contacts.len(), 1);
+        assert_eq!(snap.contacts.contacts[0].full_name, "Ada Lovelace");
+        assert_eq!(snap.contacts.contacts[0].phones, vec!["+15550100"]);
+        assert_eq!(snap.contacts.contacts[0].emails, vec!["ada@example.org"]);
+        assert!(snap.sftp.running);
+        assert_eq!(snap.sftp.port, Some(1739));
+        // Confirm password is never serialized inside DeviceTelemetry JSON!
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(!snap_json.contains("ephemeral-secret-pw"));
+        // On-demand credentials retrieve the password cleanly.
+        let creds = host.sftp_credentials().expect("sftp credentials present");
+        assert_eq!(creds.password, "ephemeral-secret-pw");
+        assert_eq!(snap.peer_locked, Some(true));
+        assert!(snap.remote_keyboard_ready);
+        assert!(snap.input_share_granted);
+
+        // Verify all new outbound PluginAction variants emit expected wire packets.
+        for action in [
+            PluginAction::RemoteMove { dx: 15, dy: -8 },
+            PluginAction::RemoteClick {
+                button: RemoteClickButton::Single,
+            },
+            PluginAction::RemoteClick {
+                button: RemoteClickButton::Right,
+            },
+            PluginAction::RemoteScroll { dx: 0, dy: -3 },
+            PluginAction::RemoteKeyPress {
+                key: "a".to_string(),
+                special_key: None,
+                shift: false,
+                ctrl: true,
+                alt: false,
+                super_key: false,
+            },
+            PluginAction::RemoteCommandsList,
+            PluginAction::RemoteVolumeRequestSinks,
+            PluginAction::RemoteLock { lock: true },
+            PluginAction::PresenterPointer {
+                dx_milli: 250,
+                dy_milli: -125,
+            },
+            PluginAction::PresenterStop,
+        ] {
+            let res = host.act(&action).await;
+            assert!(
+                res.errors.is_empty(),
+                "action {action:?} failed: {:?}",
+                res.errors
+            );
+            assert_eq!(res.packets.len(), 1, "action {action:?} emitted 1 packet");
+        }
     }
 }
