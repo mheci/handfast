@@ -1,12 +1,18 @@
 using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI.Core;
 
 namespace Handfast.WinUI.Views;
 
@@ -114,22 +120,24 @@ public sealed partial class SharePage : Page
         {
             DropzoneBorder.BorderBrush = SemanticPalette.CardStrokeBrush(ActualTheme);
             DropzoneBorder.BorderThickness = new Thickness(1);
-            DropzoneTitleText.Text = "Drop Files Anywhere on Window";
+            DropzoneTitleText.Text = "Drop Files, Folders, Links, or Text Anywhere";
             if (target is not null)
             {
                 string targetLabel = advanced
                     ? $"{target.DeviceName} ({target.DeviceId})"
                     : target.DeviceName;
-                DropzoneSubtitleText.Text = $"Ready to send encrypted files directly to {targetLabel}";
+                DropzoneSubtitleText.Text = $"Ready to send encrypted files, links, or text directly to {targetLabel} (or press Ctrl+V)";
             }
             else
             {
-                DropzoneSubtitleText.Text = "Connect a paired device to send files immediately";
+                DropzoneSubtitleText.Text = "Connect a paired device to send files, links, or clipboard content immediately";
             }
         }
 
         BrowseFilesButton.IsEnabled = hasTarget && !_pickerOpen;
         BrowseFilesButton.Content = _pickerOpen ? "Choosing Files..." : "Choose Files...";
+        QuickPasteShareButton.IsEnabled = hasTarget;
+        CancelBatchButton.Visibility = _controller.CanCancelShareBatch ? Visibility.Visible : Visibility.Collapsed;
 
         if (TextPayloadBox.FocusState == FocusState.Unfocused
             && !string.Equals(TextPayloadBox.Text, _controller.ShareTextDraft, StringComparison.Ordinal))
@@ -179,7 +187,8 @@ public sealed partial class SharePage : Page
         }
 
         NoTransfersText.Visibility = Visibility.Collapsed;
-        string key = $"adv={advanced}|" + string.Join("|", transfers.Select(t => $"{t.DeviceId}:{t.TransferId}:{t.Bytes}:{t.Total}"));
+        string key = $"adv={advanced}|" + string.Join("|", transfers.Select(
+            t => $"{t.DeviceId}:{t.TransferId}:{t.Bytes}:{t.Total}:{t.Filename}:{t.Direction}"));
         if (!_transfersGate.TryAdvance(ActualTheme, key))
         {
             return;
@@ -188,18 +197,56 @@ public sealed partial class SharePage : Page
         TransfersListPanel.Children.Clear();
         foreach (TransferSummary t in transfers)
         {
+            string transferDevId = t.DeviceId;
+            ulong transferId = t.TransferId;
+            string? transferFile = t.Filename;
+
             var stack = new StackPanel { Spacing = 6 };
-            string peerLabel = FormattingHelpers.ResolvePeerDisplayName(snap, t.DeviceId, includeRawId: advanced);
+            string peerLabel = FormattingHelpers.ResolvePeerDisplayName(snap, transferDevId, includeRawId: advanced);
             bool hasTotal = t.Total is ulong tot && tot > 0;
             double pct = hasTotal ? Math.Clamp((double)t.Bytes / t.Total!.Value * 100.0, 0.0, 100.0) : 0.0;
             string progressText = hasTotal
                 ? $"{FormattingHelpers.FormatByteSize(t.Bytes)} / {FormattingHelpers.FormatByteSize(t.Total!.Value)} ({pct:0}%)"
                 : $"{FormattingHelpers.FormatByteSize(t.Bytes)} transferred";
-            string prefix = advanced ? $"Transfer #{t.TransferId} · {peerLabel}" : peerLabel;
+
+            string verb = (t.Direction ?? string.Empty).ToLowerInvariant() switch
+            {
+                "inbound" => "Receiving",
+                "outbound" => "Sending",
+                _ => "Streaming",
+            };
+            string prep = string.Equals(verb, "Receiving", StringComparison.Ordinal) ? "from" : "to";
+            string titleLine = !string.IsNullOrWhiteSpace(transferFile)
+                ? $"{verb} {transferFile} {prep} {peerLabel}"
+                : $"{verb} {prep} {peerLabel}";
+            if (advanced)
+            {
+                titleLine = $"#{transferId} · {titleLine}";
+            }
+
+            var cancelBtn = new Button
+            {
+                Content = "Cancel",
+                Padding = new Thickness(10, 3, 10, 3),
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            AutomationProperties.SetName(cancelBtn, $"Cancel transfer {transferFile ?? $"#{transferId}"}");
+            ToolTipService.SetToolTip(cancelBtn, "Abort this in-flight transfer cleanly");
+            cancelBtn.Click += (_, _) => _ = _controller.CancelActiveTransferAsync(transferDevId, transferId, transferFile);
+
+            var rightMeta = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            rightMeta.Children.Add(FluentCardBuilder.CaptionText(progressText));
+            rightMeta.Children.Add(cancelBtn);
 
             stack.Children.Add(FluentCardBuilder.HeaderRow(
-                FluentCardBuilder.BodyStrongText(prefix),
-                FluentCardBuilder.CaptionText(progressText)));
+                FluentCardBuilder.BodyStrongText(titleLine),
+                rightMeta));
             stack.Children.Add(new ProgressBar
             {
                 Minimum = 0,
@@ -412,4 +459,129 @@ public sealed partial class SharePage : Page
 
     private void OnClearHistoryClicked(object sender, RoutedEventArgs e) =>
         _controller.ClearTransferHistory();
+
+    private void OnCancelBatchClicked(object sender, RoutedEventArgs e) =>
+        _controller.CancelRemainingShareBatch();
+
+    private void OnPageKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.V
+            || TextPayloadBox.FocusState != FocusState.Unfocused
+            || UrlPayloadBox.FocusState != FocusState.Unfocused)
+        {
+            return;
+        }
+
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+            .HasFlag(CoreVirtualKeyStates.Down);
+        if (ctrl)
+        {
+            e.Handled = true;
+            _ = QuickShareClipboardAsync();
+        }
+    }
+
+    private void OnQuickShareClipboardClicked(object sender, RoutedEventArgs e) =>
+        _ = QuickShareClipboardAsync();
+
+    private async Task QuickShareClipboardAsync()
+    {
+        if (_controller.ConnectedActiveDevice is not { } dev)
+        {
+            _controller.PushWarningToast("No Connected Peer", "Connect and select a paired peer before sharing from clipboard.");
+            return;
+        }
+
+        try
+        {
+            DataPackageView view = Clipboard.GetContent();
+            if (view.Contains(StandardDataFormats.StorageItems))
+            {
+                IReadOnlyList<IStorageItem> items = await view.GetStorageItemsAsync();
+                var paths = new List<string>(items.Count);
+                foreach (IStorageItem item in items)
+                {
+                    if (paths.Count >= 100)
+                    {
+                        break;
+                    }
+                    if (item is IStorageFile f && !string.IsNullOrWhiteSpace(f.Path))
+                    {
+                        paths.Add(f.Path);
+                    }
+                    else if (item is IStorageFolder folder)
+                    {
+                        try
+                        {
+                            IReadOnlyList<IStorageFile> children = await folder.GetFilesAsync();
+                            foreach (IStorageFile child in children)
+                            {
+                                if (paths.Count >= 100)
+                                {
+                                    break;
+                                }
+                                if (!string.IsNullOrWhiteSpace(child.Path))
+                                {
+                                    paths.Add(child.Path);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Skip unreadable folder cleanly.
+                        }
+                    }
+                }
+
+                if (paths.Count > 0)
+                {
+                    await _controller.ShareFilesAsync(dev.DeviceId, paths);
+                    return;
+                }
+            }
+
+            if (view.Contains(StandardDataFormats.WebLink))
+            {
+                Uri uri = await view.GetWebLinkAsync();
+                string url = uri?.ToString() ?? string.Empty;
+                if (AppController.IsAllowedShareUrl(url))
+                {
+                    await _controller.ExecutePluginActionAsync(
+                        dev.DeviceId,
+                        PluginActions.ShareUrl(url),
+                        $"Opened clipboard link on {dev.DeviceName}.");
+                    return;
+                }
+            }
+
+            if (view.Contains(StandardDataFormats.Text))
+            {
+                string clipText = await view.GetTextAsync();
+                DroppedTextKind kind = FormattingHelpers.ClassifyDroppedTextPayload(clipText);
+                if (kind == DroppedTextKind.Url)
+                {
+                    string url = clipText.Trim();
+                    await _controller.ExecutePluginActionAsync(
+                        dev.DeviceId,
+                        PluginActions.ShareUrl(url),
+                        $"Opened clipboard link on {dev.DeviceName}.");
+                    return;
+                }
+                if (kind == DroppedTextKind.PlainText)
+                {
+                    await _controller.ExecutePluginActionAsync(
+                        dev.DeviceId,
+                        PluginActions.ShareText(clipText),
+                        $"Sent clipboard text to {dev.DeviceName}.");
+                    return;
+                }
+            }
+
+            _controller.PushInfoToast("Clipboard Empty", "No shareable files, links, or text found on the clipboard.");
+        }
+        catch (Exception ex)
+        {
+            _controller.PushErrorToast("Clipboard Share Failed", ex.Message);
+        }
+    }
 }

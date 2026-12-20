@@ -4,6 +4,7 @@
 
 pub mod control;
 pub mod dialogs;
+pub mod doctor;
 pub mod ffi;
 #[cfg(all(feature = "gui", not(windows)))]
 pub mod gui;

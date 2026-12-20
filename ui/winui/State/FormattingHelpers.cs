@@ -76,6 +76,13 @@ public enum ToastSeverity
     Error,
 }
 
+public enum DroppedTextKind
+{
+    Empty,
+    Url,
+    PlainText,
+}
+
 public sealed record ToastNotification(
     ulong Id,
     ToastSeverity Severity,
@@ -401,5 +408,156 @@ public static class FormattingHelpers
             LogLevelFilter.ErrorOnly => rank >= 4,
             _ => true,
         };
+    }
+
+    public static string NormalizeLoopStatus(string? loopStatus) =>
+        (loopStatus ?? string.Empty).Trim() switch
+        {
+            var s when s.Equals("Track", StringComparison.OrdinalIgnoreCase) => "Track",
+            var s when s.Equals("Playlist", StringComparison.OrdinalIgnoreCase) => "Playlist",
+            _ => "None",
+        };
+
+    public static string NextLoopStatusCycle(string? current) =>
+        NormalizeLoopStatus(current) switch
+        {
+            "None" => "Playlist",
+            "Playlist" => "Track",
+            _ => "None",
+        };
+
+    public static string LoopStatusLabel(string? loopStatus) =>
+        NormalizeLoopStatus(loopStatus) switch
+        {
+            "Playlist" => "Loop: All",
+            "Track" => "Loop: One",
+            _ => "Loop: Off",
+        };
+
+    /// <summary>
+    /// Extract a normalized trailing digit key (up to 10 trailing digits, minimum 4 digits)
+    /// so E.164 (<c>+1 555-123-4567</c>), trunk-prefixed (<c>05551234567</c>), and local
+    /// numbers match synced vCard contacts deterministically.
+    /// </summary>
+    public static string NormalizePhoneTail(string? rawPhone)
+    {
+        if (string.IsNullOrWhiteSpace(rawPhone))
+        {
+            return string.Empty;
+        }
+
+        Span<char> digits = stackalloc char[32];
+        int count = 0;
+        foreach (char ch in rawPhone)
+        {
+            if (ch is >= '0' and <= '9')
+            {
+                if (count < digits.Length)
+                {
+                    digits[count++] = ch;
+                }
+                else
+                {
+                    digits[..^1].CopyTo(digits);
+                    digits[^1] = ch;
+                }
+            }
+        }
+
+        if (count < 4)
+        {
+            return string.Empty;
+        }
+
+        int tailLen = Math.Min(count, 10);
+        return new string(digits.Slice(count - tailLen, tailLen));
+    }
+
+    public static string ResolveContactDisplayName(
+        string? address,
+        IReadOnlyList<Interop.ContactSummary>? contacts,
+        bool includeAddressWhenResolved = false)
+    {
+        if (string.IsNullOrWhiteSpace(address))
+        {
+            return "Unknown";
+        }
+
+        string trimmed = address.Trim();
+        if (contacts is null || contacts.Count == 0)
+        {
+            return trimmed;
+        }
+
+        string targetTail = NormalizePhoneTail(trimmed);
+        for (int i = 0; i < contacts.Count; i++)
+        {
+            Interop.ContactSummary contact = contacts[i];
+            if (string.IsNullOrWhiteSpace(contact.FullName))
+            {
+                continue;
+            }
+
+            if (targetTail.Length > 0)
+            {
+                for (int p = 0; p < contact.Phones.Count; p++)
+                {
+                    string contactTail = NormalizePhoneTail(contact.Phones[p]);
+                    if (contactTail.Length > 0
+                        && string.Equals(targetTail, contactTail, StringComparison.Ordinal))
+                    {
+                        return includeAddressWhenResolved
+                            ? $"{contact.FullName} ({trimmed})"
+                            : contact.FullName;
+                    }
+                }
+            }
+
+            for (int e = 0; e < contact.Emails.Count; e++)
+            {
+                if (string.Equals(trimmed, contact.Emails[e].Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return includeAddressWhenResolved
+                        ? $"{contact.FullName} ({trimmed})"
+                        : contact.FullName;
+                }
+            }
+        }
+
+        return trimmed;
+    }
+
+    public static string ResolveConversationTitle(
+        IReadOnlyList<string> addresses,
+        long threadId,
+        IReadOnlyList<Interop.ContactSummary>? contacts)
+    {
+        if (addresses.Count == 0)
+        {
+            return $"Conversation #{threadId}";
+        }
+        if (addresses.Count == 1)
+        {
+            return ResolveContactDisplayName(addresses[0], contacts);
+        }
+
+        var parts = new string[addresses.Count];
+        for (int i = 0; i < addresses.Count; i++)
+        {
+            parts[i] = ResolveContactDisplayName(addresses[i], contacts);
+        }
+        return string.Join(", ", parts);
+    }
+
+    public static DroppedTextKind ClassifyDroppedTextPayload(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return DroppedTextKind.Empty;
+        }
+        string trimmed = raw.Trim();
+        return AppController.IsAllowedShareUrl(trimmed)
+            ? DroppedTextKind.Url
+            : DroppedTextKind.PlainText;
     }
 }

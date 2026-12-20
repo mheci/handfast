@@ -536,6 +536,8 @@ impl Plugin for MprisRemotePlugin {
                 can_go_next: player.can_go_next,
                 can_go_previous: player.can_go_previous,
                 can_seek: player.can_seek,
+                loop_status: player.loop_status.clone(),
+                shuffle: player.shuffle,
             })
             .collect();
     }
@@ -583,6 +585,43 @@ impl Plugin for MprisRemotePlugin {
                 Outgoing::Seek {
                     player: player.clone(),
                     offset_ms: *offset_ms,
+                }
+            }
+            PluginAction::MprisSetPosition {
+                player,
+                position_ms,
+            } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if !(0..=MAX_SEEK_MS).contains(position_ms) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::InvalidSeek.to_string(),
+                    ));
+                }
+                Outgoing::SetPosition {
+                    player: player.clone(),
+                    position_ms: *position_ms,
+                }
+            }
+            PluginAction::MprisSetLoopStatus {
+                player,
+                loop_status,
+            } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if !LOOP_STATUSES.contains(&loop_status.as_str()) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::UnsupportedAction.to_string(),
+                    ));
+                }
+                Outgoing::LoopStatus {
+                    player: player.clone(),
+                    status: loop_status.clone(),
+                }
+            }
+            PluginAction::MprisSetShuffle { player, shuffle } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::Shuffle {
+                    player: player.clone(),
+                    shuffle: *shuffle,
                 }
             }
             _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
@@ -899,5 +938,128 @@ mod tests {
             .await;
         }
         assert_eq!(plugin.players().len(), MAX_PLAYERS);
+    }
+
+    #[tokio::test]
+    async fn on_action_and_telemetry_expose_set_position_loop_status_and_shuffle() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = MprisRemotePlugin::new();
+
+        // Verify exact serde wire representations for GUI/FFI interop.
+        let pos_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetPosition": { "player": "Spotify", "position_ms": 95_000 }
+        }))
+        .unwrap();
+        assert_eq!(pos_action.target_plugin(), "mprisremote");
+        let loop_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetLoopStatus": { "player": "Spotify", "loop_status": "Track" }
+        }))
+        .unwrap();
+        assert_eq!(loop_action.target_plugin(), "mprisremote");
+        let shuf_action: PluginAction = serde_json::from_value(json!({
+            "MprisSetShuffle": { "player": "Spotify", "shuffle": true }
+        }))
+        .unwrap();
+        assert_eq!(shuf_action.target_plugin(), "mprisremote");
+
+        let pos_out = plugin.on_action(&mut ctx, &pos_action).await.unwrap();
+        assert_eq!(pos_out.packets[0].ptype, types::MPRIS_REQUEST);
+        assert_eq!(
+            pos_out.packets[0].body,
+            json!({ "player": "Spotify", "SetPosition": 95_000 })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        let loop_out = plugin.on_action(&mut ctx, &loop_action).await.unwrap();
+        assert_eq!(
+            loop_out.packets[0].body,
+            json!({ "player": "Spotify", "loopStatus": "Track" })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        let shuf_out = plugin.on_action(&mut ctx, &shuf_action).await.unwrap();
+        assert_eq!(
+            shuf_out.packets[0].body,
+            json!({ "player": "Spotify", "shuffle": true })
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+
+        // Invalid position and loop_status are rejected cleanly.
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisSetPosition {
+                    player: "Spotify".to_string(),
+                    position_ms: -1,
+                },
+            )
+            .await
+            .is_err());
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisSetLoopStatus {
+                    player: "Spotify".to_string(),
+                    loop_status: "Invalid".to_string(),
+                },
+            )
+            .await
+            .is_err());
+
+        // Inbound player state populates RemotePlayerTelemetry.{loop_status, shuffle}.
+        feed(
+            &mut plugin,
+            &state_packet(json!({
+                "player": "Spotify",
+                "title": "Solar Sailer",
+                "isPlaying": true,
+                "pos": 95_000,
+                "length": 162_000,
+                "loopStatus": "Track",
+                "shuffle": true,
+            })),
+        )
+        .await;
+        let mut tel = DeviceTelemetry::default();
+        plugin.telemetry(&mut tel);
+        assert_eq!(tel.players.len(), 1);
+        assert_eq!(tel.players[0].loop_status.as_deref(), Some("Track"));
+        assert_eq!(tel.players[0].shuffle, Some(true));
+
+        let serialized = serde_json::to_value(&tel.players[0]).unwrap();
+        assert_eq!(serialized["loop_status"], json!("Track"));
+        assert_eq!(serialized["shuffle"], json!(true));
+
+        // Backward-compatible `#[serde(default)]` when older payloads omit loop_status/shuffle.
+        let legacy: RemotePlayerTelemetry = serde_json::from_value(json!({
+            "player": "VLC",
+            "title": null,
+            "artist": null,
+            "album": null,
+            "is_playing": false,
+            "pos_ms": 0,
+            "length_ms": 0,
+            "volume": null,
+            "can_play": true,
+            "can_pause": true,
+            "can_go_next": true,
+            "can_go_previous": true,
+            "can_seek": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.loop_status, None);
+        assert_eq!(legacy.shuffle, None);
     }
 }

@@ -42,6 +42,25 @@ internal static class SmokeViewsRunner
                 UpdateAvailable = true,
                 Summary = "Update available",
             },
+            DoctorResult = new DoctorReport
+            {
+                Healthy = true,
+                Summary = "All daemon checks healthy",
+                StoreStats = new DoctorStoreStats
+                {
+                    DeviceCount = 3,
+                    PairedCount = 1,
+                    PluginOverrideCount = 1,
+                    SettingCount = 2,
+                    FileBytes = 65_536,
+                    HasIdentity = true,
+                },
+                Checks =
+                [
+                    new DoctorCheckItem { Name = "daemon_ipc", Ok = true, Detail = "Local named pipe reachable" },
+                    new DoctorCheckItem { Name = "firewall", Ok = false, Detail = "UDP 1716 rule missing" },
+                ],
+            },
             LogTail = new LogTailSnapshot
             {
                 FileSize = 2048,
@@ -142,6 +161,8 @@ internal static class SmokeViewsRunner
                     CanGoNext = true,
                     CanGoPrevious = true,
                     CanSeek = true,
+                    LoopStatus = "Playlist",
+                    Shuffle = true,
                 },
             ],
             Sinks =
@@ -271,7 +292,15 @@ internal static class SmokeViewsRunner
                     ],
                     Transfers =
                     [
-                        new TransferSummary { DeviceId = peerId, TransferId = 7, Bytes = 524_288, Total = 1_048_576 },
+                        new TransferSummary
+                        {
+                            DeviceId = peerId,
+                            TransferId = 7,
+                            Bytes = 524_288,
+                            Total = 1_048_576,
+                            Filename = "presentation_deck.pdf",
+                            Direction = "outbound",
+                        },
                     ],
                 },
                 Telemetry = [new Pair<string, DeviceTelemetry>(peerId, tel)],
@@ -328,6 +357,7 @@ internal static class SmokeViewsRunner
             VerifyToastWrapping(window);
             VerifyStatusPillDescenderBounds(window);
             VerifyShellAccessibilityMetadata(window);
+            await VerifyRedactedDiagnosticsAsync(controller);
 
             // Exercise AdvancedMode=false & true, Dark / Light / System (Default) themes,
             // and 640x500 / 900x640 / 1280x800 / 1440x900 responsive viewports!
@@ -462,6 +492,21 @@ internal static class SmokeViewsRunner
         catch (Exception ex)
         {
             App.RecordSmokeError($"UpdateLayout({label})", ex);
+        }
+    }
+
+    private static async Task VerifyRedactedDiagnosticsAsync(AppController controller)
+    {
+        string md = await controller.BuildRedactedDiagnosticsAsync();
+        if (!md.Contains("# Handfast Redacted Diagnostics Report", StringComparison.Ordinal)
+            || md.Contains("smoke-ephemeral-secret", StringComparison.Ordinal)
+            || md.Contains("192.168.1.42", StringComparison.Ordinal)
+            || md.Contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", StringComparison.Ordinal)
+            || md.Contains("a1b2c3d4e5f60718293a4b5c6d7e8f90", StringComparison.Ordinal))
+        {
+            App.RecordSmokeError(
+                "VerifyRedactedDiagnosticsAsync",
+                new InvalidOperationException("Redacted diagnostics report leaked raw smoke secret, IP, fingerprint, or device ID."));
         }
     }
 

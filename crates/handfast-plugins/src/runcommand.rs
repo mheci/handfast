@@ -113,9 +113,12 @@ fn command_list(commands: &[ConfiguredCommand]) -> Result<String, PluginError> {
         .map_err(|error| PluginError::InvalidPacket(error.to_string()))
 }
 
-/// One running command, tracked so `stop` can terminate it.
+/// One running command, tracked so `stop` can terminate it and output pipes
+/// always flush before `commandFinished` is emitted.
 struct Running {
     child: tokio::process::Child,
+    exit_code: Option<i32>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Runs allowlisted commands on request.
@@ -318,6 +321,9 @@ impl Plugin for RunCommandPlugin {
     ) -> Result<PluginOutput, PluginError> {
         for (_, mut running) in self.running.drain(..) {
             let _ = running.child.start_kill();
+            for reader in running.readers {
+                reader.abort();
+            }
         }
         self.queued.clear();
         while self.output.try_recv().is_ok() {}
@@ -343,33 +349,46 @@ impl Plugin for RunCommandPlugin {
     }
 
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        // Reap finished children and emit their exit codes.
+        // Poll running children; wait for stdout/stderr reader tasks to finish
+        // pushing their final `commandOutput` batches before emitting `commandFinished`.
         let mut finished = Vec::new();
         let mut index = 0;
         while index < self.running.len() {
-            match self.running[index].1.child.try_wait() {
-                Ok(Some(status)) => {
-                    let (id, _running) = self.running.remove(index);
-                    finished.push((id, status.code().unwrap_or(-1)));
-                }
-                Ok(None) => index += 1,
-                Err(_) => {
-                    let (id, _) = self.running.remove(index);
-                    finished.push((id, -1));
+            if self.running[index].1.exit_code.is_none() {
+                match self.running[index].1.child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.running[index].1.exit_code = Some(status.code().unwrap_or(-1));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.running[index].1.exit_code = Some(-1);
+                    }
                 }
             }
-        }
-        for (id, code) in finished {
-            if let Some(packet) = RunCommandPlugin::finished_packet(id, code) {
-                self.queued.push(packet);
+            let readers_done = self.running[index]
+                .1
+                .readers
+                .iter()
+                .all(tokio::task::JoinHandle::is_finished);
+            if let (Some(code), true) = (self.running[index].1.exit_code, readers_done) {
+                let (id, _) = self.running.remove(index);
+                finished.push((id, code));
+            } else {
+                index += 1;
             }
         }
-        // Drain whatever the child wrote since the last tick, bounded by MAX_QUEUED_OUTPUT.
+        // Drain whatever the child wrote since the last tick BEFORE appending
+        // `commandFinished`, so output lines always precede completion on the wire.
         while self.queued.len() < MAX_QUEUED_OUTPUT {
             let Ok(packet) = self.output.try_recv() else {
                 break;
             };
             self.queued.push(packet);
+        }
+        for (id, code) in finished {
+            if let Some(packet) = RunCommandPlugin::finished_packet(id, code) {
+                self.queued.push(packet);
+            }
         }
         if self.queued.is_empty() {
             return Ok(PluginOutput::new());
@@ -471,14 +490,32 @@ impl Plugin for RunCommandPlugin {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut readers = Vec::with_capacity(2);
         if let Some(stdout) = stdout {
-            tokio::spawn(stream_output(stdout, false, id, self.sink.clone()));
+            readers.push(tokio::spawn(stream_output(
+                stdout,
+                false,
+                id,
+                self.sink.clone(),
+            )));
         }
         if let Some(stderr) = stderr {
-            tokio::spawn(stream_output(stderr, true, id, self.sink.clone()));
+            readers.push(tokio::spawn(stream_output(
+                stderr,
+                true,
+                id,
+                self.sink.clone(),
+            )));
         }
 
-        self.running.push((id, Running { child }));
+        self.running.push((
+            id,
+            Running {
+                child,
+                exit_code: None,
+                readers,
+            },
+        ));
         if let Some(packet) = packet(
             types::RUNCOMMAND_OUTPUT,
             json!({ "commandStarted": true, "command": command.name, "id": id }),

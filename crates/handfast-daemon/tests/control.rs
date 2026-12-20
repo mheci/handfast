@@ -433,6 +433,13 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
                         credentials: Some(creds_for_server.clone()),
                     });
                 }
+                DaemonCommand::CancelTransfer {
+                    transfer_id, reply, ..
+                } => {
+                    let _ = reply.send(ControlResponse::TransferCancelled {
+                        cancelled: transfer_id == 7,
+                    });
+                }
                 DaemonCommand::Shutdown { reply } => {
                     let _ = reply.send(ControlResponse::ShuttingDown);
                     break;
@@ -512,6 +519,12 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
             client.get_sftp_credentials(&dev).expect("sftp credentials"),
             Some(expected_creds_check)
         );
+        assert!(client
+            .cancel_transfer(&dev, 7)
+            .expect("cancel active transfer"));
+        assert!(!client
+            .cancel_transfer(&dev, 999)
+            .expect("cancel unknown transfer"));
         client.shutdown().expect("shutdown");
     })
     .await

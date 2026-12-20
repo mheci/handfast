@@ -402,6 +402,24 @@ fn arch(version: Option<&str>, out: &Path) -> bool {
     }
 }
 
+/// Verify that a WiX `heat.exe`-harvested fragment contains zero `.pdb` debug
+/// symbol references so debug symbols can never slip into the MSI installer.
+fn verify_wxs_has_no_pdbs(wxs_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(wxs_path)
+        .map_err(|error| format!("failed to read {}: {error}", wxs_path.display()))?;
+    for (idx, line) in text.lines().enumerate() {
+        if line.to_ascii_lowercase().contains(".pdb") {
+            return Err(format!(
+                "harvested WiX fragment {}:{} still references debug symbols (.pdb): {}",
+                wxs_path.display(),
+                idx + 1,
+                line.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn msi(out: &Path) -> bool {
     let version = workspace_version()
         .split('-')
@@ -481,6 +499,10 @@ fn msi(out: &Path) -> bool {
     if !run_tool(&heat, &heat_args) {
         return false;
     }
+    if let Err(error) = verify_wxs_has_no_pdbs(&winui_wxs) {
+        eprintln!("{error}");
+        return false;
+    }
 
     let candle_args = [
         "-nologo".to_string(),
@@ -530,7 +552,15 @@ fn msi(out: &Path) -> bool {
         wixobj.display().to_string(),
         winui_wixobj.display().to_string(),
     ];
-    run_tool(&light, &light_args)
+    if !run_tool(&light, &light_args) {
+        return false;
+    }
+    if let Ok(meta) = std::fs::metadata(&package) {
+        let bytes = meta.len();
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        println!("wrote {} ({mib:.2} MiB, {bytes} bytes)", package.display());
+    }
+    true
 }
 
 fn run_tool(tool: &Path, args: &[String]) -> bool {
@@ -1202,6 +1232,52 @@ mod tests {
                 file.is_file(),
                 "runtime asset preserved: {}",
                 file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn verify_wxs_has_no_pdbs_rejects_pdb_entries() {
+        let temp = ScopedTempDir::new("wxs-pdb-check");
+        let clean = temp.path().join("clean.wxs");
+        std::fs::write(
+            &clean,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.exe\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        assert!(verify_wxs_has_no_pdbs(&clean).is_ok());
+
+        let dirty = temp.path().join("dirty.wxs");
+        std::fs::write(
+            &dirty,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.PDB\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        let err = verify_wxs_has_no_pdbs(&dirty).expect_err("must reject .pdb entry");
+        assert!(err.contains(".pdb"));
+    }
+
+    #[test]
+    fn handfast_wxs_enforces_packaging_and_upgrade_invariants() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask sits directly under repo root");
+        let wxs = repo_root.join("packaging/windows/handfast.wxs");
+        let text = std::fs::read_to_string(&wxs).expect("read packaging/windows/handfast.wxs");
+
+        for required in [
+            "CompressionLevel=\"high\"",
+            "InstallScope=\"perUser\"",
+            "ENABLE_AUTOSTART",
+            "CloseHandfastWinUI",
+            "ServiceStop",
+            "ServiceStart",
+            "ARPPRODUCTICON",
+            "AllowSameVersionUpgrades=\"yes\"",
+        ] {
+            assert!(
+                text.contains(required),
+                "packaging/windows/handfast.wxs is missing required invariant `{required}`"
             );
         }
     }

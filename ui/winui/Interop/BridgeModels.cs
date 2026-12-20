@@ -1,6 +1,7 @@
 using Handfast.WinUI.State;
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 
@@ -303,6 +304,7 @@ internal readonly record struct InstallServicePayload
 [JsonSerializable(typeof(BridgeEnvelope<InstallServicePayload>), TypeInfoPropertyName = "InstallServiceEnvelope")]
 [JsonSerializable(typeof(BridgeEnvelope<UpdateCheckInfo>), TypeInfoPropertyName = "UpdateCheckEnvelope")]
 [JsonSerializable(typeof(BridgeEnvelope<UpdateApplyInfo>), TypeInfoPropertyName = "UpdateApplyEnvelope")]
+[JsonSerializable(typeof(BridgeEnvelope<DoctorReport>), TypeInfoPropertyName = "DoctorReportEnvelope")]
 [JsonSerializable(typeof(TraySnapshotDto))]
 [JsonSerializable(typeof(TrayWaitResult))]
 [JsonSerializable(typeof(TrayEventDto))]
@@ -318,6 +320,7 @@ internal readonly record struct InstallServicePayload
 [JsonSerializable(typeof(ServiceStatusInfo))]
 [JsonSerializable(typeof(UpdateCheckInfo))]
 [JsonSerializable(typeof(UpdateApplyInfo))]
+[JsonSerializable(typeof(DoctorReport))]
 [JsonSerializable(typeof(Pair<string, string>))]
 [JsonSerializable(typeof(Pair<string, bool>))]
 [JsonSerializable(typeof(Pair<string, DeviceTelemetry>))]
@@ -499,6 +502,8 @@ public sealed record TransferSummary
     [JsonPropertyName("transfer_id")] public ulong TransferId { get; set; }
     [JsonPropertyName("bytes")] public ulong Bytes { get; set; }
     [JsonPropertyName("total")] public ulong? Total { get; set; }
+    [JsonPropertyName("filename")] public string? Filename { get; set; }
+    [JsonPropertyName("direction")] public string? Direction { get; set; }
 }
 
 public sealed record RunCommandEntry
@@ -618,6 +623,8 @@ public sealed record RemotePlayerTelemetry
     [JsonPropertyName("can_go_next")] public bool CanGoNext { get; set; }
     [JsonPropertyName("can_go_previous")] public bool CanGoPrevious { get; set; }
     [JsonPropertyName("can_seek")] public bool CanSeek { get; set; }
+    [JsonPropertyName("loop_status")] public string? LoopStatus { get; set; }
+    [JsonPropertyName("shuffle")] public bool? Shuffle { get; set; }
 }
 
 public sealed record RemoteSinkTelemetry
@@ -801,6 +808,50 @@ public sealed record UpdateApplyInfo
     [JsonPropertyName("summary")] public string Summary { get; set; } = "";
 }
 
+public sealed record DoctorReport
+{
+    [JsonPropertyName("healthy")] public bool Healthy { get; set; }
+    [JsonPropertyName("version")] public string? Version { get; set; }
+    [JsonPropertyName("platform")] public string? Platform { get; set; }
+    [JsonPropertyName("daemon_running")] public bool? DaemonRunning { get; set; }
+    [JsonPropertyName("daemon_pid")] public uint? DaemonPid { get; set; }
+    [JsonPropertyName("daemon_uptime_secs")] public ulong? DaemonUptimeSecs { get; set; }
+    [JsonPropertyName("autostart_installed")] public bool? AutostartInstalled { get; set; }
+    [JsonPropertyName("firewall_ok")] public bool? FirewallOk { get; set; }
+    [JsonPropertyName("summary")] public string? Summary { get; set; }
+    [JsonPropertyName("checks")] public List<DoctorCheckItem> Checks { get; set; } = [];
+    [JsonPropertyName("store_stats")] public DoctorStoreStats? StoreStats { get; set; }
+}
+
+public sealed record DoctorCheckItem
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("ok")] public bool? Ok { get; set; }
+    [JsonPropertyName("status")] public string? Status { get; set; }
+    [JsonPropertyName("detail")] public string? Detail { get; set; }
+    [JsonPropertyName("message")] public string? Message { get; set; }
+
+    public bool IsHealthy =>
+        Ok ?? (string.IsNullOrEmpty(Status)
+            || string.Equals(Status, "ok", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Status, "pass", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Status, "healthy", StringComparison.OrdinalIgnoreCase));
+
+    public string EffectiveDetail =>
+        !string.IsNullOrWhiteSpace(Detail) ? Detail : (Message ?? string.Empty);
+}
+
+public sealed record DoctorStoreStats
+{
+    [JsonPropertyName("file_bytes")] public ulong FileBytes { get; set; }
+    [JsonPropertyName("device_count")] public ulong DeviceCount { get; set; }
+    [JsonPropertyName("paired_count")] public ulong PairedCount { get; set; }
+    [JsonPropertyName("plugin_override_count")] public ulong PluginOverrideCount { get; set; }
+    [JsonPropertyName("setting_count")] public ulong SettingCount { get; set; }
+    [JsonPropertyName("has_identity")] public bool HasIdentity { get; set; }
+    [JsonPropertyName("compacted")] public bool Compacted { get; set; }
+}
+
 // ---------------------------------------------------------------------------
 // Audited Rust Win32 System Tray models (driven through FFI)
 // ---------------------------------------------------------------------------
@@ -900,7 +951,7 @@ public sealed record TrayEventDto
 }
 
 // ---------------------------------------------------------------------------
-// Strongly-typed PluginAction JSON builders (all 30 variants in handfast-runtime)
+// Zero-DOM Strongly-Typed PluginAction UTF-8 Writers (all 34 variants)
 // ---------------------------------------------------------------------------
 
 public enum RemoteClickButton
@@ -913,170 +964,510 @@ public enum RemoteClickButton
     Release,
 }
 
+public enum PluginActionKind : byte
+{
+    Ping = 0,
+    FindMyPhone,
+    ShareText,
+    ShareUrl,
+    MprisListPlayers,
+    MprisRequestNowPlaying,
+    MprisControl,
+    MprisSetVolume,
+    MprisSeek,
+    MprisSetPosition,
+    MprisSetLoopStatus,
+    MprisSetShuffle,
+    RemoteCommandRun,
+    RemoteCommandsList,
+    RemoteVolumeRequestSinks,
+    RemoteVolumeSet,
+    RemoteVolumeMute,
+    SmsRequestConversations,
+    SmsRequestConversation,
+    SmsSend,
+    SmsRequestAttachment,
+    SftpStartBrowsing,
+    NotificationDismiss,
+    NotificationReply,
+    NotificationAction,
+    NotificationRequestActive,
+    ContactsSync,
+    RemoteMove,
+    RemoteClick,
+    RemoteScroll,
+    RemoteKeyPress,
+    RemoteLock,
+    PresenterPointer,
+    PresenterStop,
+}
+
 /// <summary>
-/// Builds exact <c>serde_json</c> payloads for every <c>handfast_runtime::PluginAction</c> variant.
+/// Zero-heap-allocation value payload for <c>handfast_runtime::PluginAction</c>, writing
+/// directly into a pooled <see cref="Utf8JsonWriter"/> without intermediate <c>JsonNode</c> trees.
+/// </summary>
+public readonly struct PluginActionPayload
+{
+    [ThreadStatic]
+    private static ArrayBufferWriter<byte>? t_fmtBuf;
+
+    [ThreadStatic]
+    private static Utf8JsonWriter? t_fmtWriter;
+
+    public PluginActionKind Kind { get; init; }
+    internal string? Str1 { get; init; }
+    internal string? Str2 { get; init; }
+    internal IReadOnlyList<string>? StrList { get; init; }
+    internal long Long1 { get; init; }
+    internal long? OptLong1 { get; init; }
+    internal long? OptLong2 { get; init; }
+    internal int Int1 { get; init; }
+    internal int Int2 { get; init; }
+    internal int? OptInt1 { get; init; }
+    internal byte Byte1 { get; init; }
+    internal byte Flags { get; init; }
+
+    public void WriteTo(Utf8JsonWriter w)
+    {
+        switch (Kind)
+        {
+            case PluginActionKind.Ping:
+                w.WriteStartObject();
+                w.WriteStartObject("Ping"u8);
+                if (Str1 is not null) w.WriteString("message"u8, Str1);
+                else w.WriteNull("message"u8);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.FindMyPhone:
+                w.WriteStringValue("FindMyPhone"u8);
+                break;
+
+            case PluginActionKind.ShareText:
+                w.WriteStartObject();
+                w.WriteStartObject("ShareText"u8);
+                w.WriteString("text"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.ShareUrl:
+                w.WriteStartObject();
+                w.WriteStartObject("ShareUrl"u8);
+                w.WriteString("url"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisListPlayers:
+                w.WriteStringValue("MprisListPlayers"u8);
+                break;
+
+            case PluginActionKind.MprisRequestNowPlaying:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisRequestNowPlaying"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisControl:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisControl"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteString("action"u8, Str2 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisSetVolume:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisSetVolume"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteNumber("volume"u8, Byte1);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisSeek:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisSeek"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteNumber("offset_ms"u8, Long1);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisSetPosition:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisSetPosition"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteNumber("position_ms"u8, Long1);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisSetLoopStatus:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisSetLoopStatus"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteString("loop_status"u8, Str2 ?? "None");
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.MprisSetShuffle:
+                w.WriteStartObject();
+                w.WriteStartObject("MprisSetShuffle"u8);
+                w.WriteString("player"u8, Str1 ?? string.Empty);
+                w.WriteBoolean("shuffle"u8, (Flags & 1) != 0);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteCommandRun:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteCommandRun"u8);
+                w.WriteString("key"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteCommandsList:
+                w.WriteStringValue("RemoteCommandsList"u8);
+                break;
+
+            case PluginActionKind.RemoteVolumeRequestSinks:
+                w.WriteStringValue("RemoteVolumeRequestSinks"u8);
+                break;
+
+            case PluginActionKind.RemoteVolumeSet:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteVolumeSet"u8);
+                w.WriteString("name"u8, Str1 ?? string.Empty);
+                w.WriteNumber("volume"u8, Byte1);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteVolumeMute:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteVolumeMute"u8);
+                w.WriteString("name"u8, Str1 ?? string.Empty);
+                w.WriteBoolean("muted"u8, (Flags & 1) != 0);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.SmsRequestConversations:
+                w.WriteStringValue("SmsRequestConversations"u8);
+                break;
+
+            case PluginActionKind.SmsRequestConversation:
+                w.WriteStartObject();
+                w.WriteStartObject("SmsRequestConversation"u8);
+                w.WriteNumber("thread_id"u8, Long1);
+                if (OptLong1.HasValue) w.WriteNumber("range_start_timestamp_ms"u8, OptLong1.Value);
+                else w.WriteNull("range_start_timestamp_ms"u8);
+                if (OptLong2.HasValue) w.WriteNumber("number_to_request"u8, OptLong2.Value);
+                else w.WriteNull("number_to_request"u8);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.SmsSend:
+                w.WriteStartObject();
+                w.WriteStartObject("SmsSend"u8);
+                w.WriteStartArray("addresses"u8);
+                if (StrList is not null)
+                {
+                    for (int i = 0; i < StrList.Count; i++)
+                    {
+                        w.WriteStringValue(StrList[i]);
+                    }
+                }
+                w.WriteEndArray();
+                w.WriteString("message_body"u8, Str1 ?? string.Empty);
+                if (OptLong1.HasValue) w.WriteNumber("sub_id"u8, OptLong1.Value);
+                else w.WriteNull("sub_id"u8);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.SmsRequestAttachment:
+                w.WriteStartObject();
+                w.WriteStartObject("SmsRequestAttachment"u8);
+                w.WriteNumber("part_id"u8, Long1);
+                w.WriteString("unique_identifier"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.SftpStartBrowsing:
+                w.WriteStringValue("SftpStartBrowsing"u8);
+                break;
+
+            case PluginActionKind.NotificationDismiss:
+                w.WriteStartObject();
+                w.WriteStartObject("NotificationDismiss"u8);
+                w.WriteString("id"u8, Str1 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.NotificationReply:
+                w.WriteStartObject();
+                w.WriteStartObject("NotificationReply"u8);
+                w.WriteString("request_reply_id"u8, Str1 ?? string.Empty);
+                w.WriteString("message"u8, Str2 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.NotificationAction:
+                w.WriteStartObject();
+                w.WriteStartObject("NotificationAction"u8);
+                w.WriteString("key"u8, Str1 ?? string.Empty);
+                w.WriteString("action"u8, Str2 ?? string.Empty);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.NotificationRequestActive:
+                w.WriteStringValue("NotificationRequestActive"u8);
+                break;
+
+            case PluginActionKind.ContactsSync:
+                w.WriteStringValue("ContactsSync"u8);
+                break;
+
+            case PluginActionKind.RemoteMove:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteMove"u8);
+                w.WriteNumber("dx"u8, Int1);
+                w.WriteNumber("dy"u8, Int2);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteClick:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteClick"u8);
+                w.WriteString("button"u8, ((RemoteClickButton)Byte1) switch
+                {
+                    RemoteClickButton.Double => "Double"u8,
+                    RemoteClickButton.Middle => "Middle"u8,
+                    RemoteClickButton.Right => "Right"u8,
+                    RemoteClickButton.Press => "Press"u8,
+                    RemoteClickButton.Release => "Release"u8,
+                    _ => "Single"u8,
+                });
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteScroll:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteScroll"u8);
+                w.WriteNumber("dx"u8, Int1);
+                w.WriteNumber("dy"u8, Int2);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteKeyPress:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteKeyPress"u8);
+                w.WriteString("key"u8, Str1 ?? string.Empty);
+                if (OptInt1.HasValue) w.WriteNumber("special_key"u8, OptInt1.Value);
+                else w.WriteNull("special_key"u8);
+                w.WriteBoolean("shift"u8, (Flags & 1) != 0);
+                w.WriteBoolean("ctrl"u8, (Flags & 2) != 0);
+                w.WriteBoolean("alt"u8, (Flags & 4) != 0);
+                w.WriteBoolean("super_key"u8, (Flags & 8) != 0);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.RemoteLock:
+                w.WriteStartObject();
+                w.WriteStartObject("RemoteLock"u8);
+                w.WriteBoolean("lock"u8, (Flags & 1) != 0);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.PresenterPointer:
+                w.WriteStartObject();
+                w.WriteStartObject("PresenterPointer"u8);
+                w.WriteNumber("dx_milli"u8, Int1);
+                w.WriteNumber("dy_milli"u8, Int2);
+                w.WriteEndObject();
+                w.WriteEndObject();
+                break;
+
+            case PluginActionKind.PresenterStop:
+                w.WriteStringValue("PresenterStop"u8);
+                break;
+        }
+    }
+
+    public string ToJsonString()
+    {
+        ArrayBufferWriter<byte> buf = t_fmtBuf ??= new ArrayBufferWriter<byte>(256);
+        buf.Clear();
+        Utf8JsonWriter writer = t_fmtWriter ??= new Utf8JsonWriter(buf);
+        writer.Reset(buf);
+        WriteTo(writer);
+        writer.Flush();
+        return Encoding.UTF8.GetString(buf.WrittenSpan);
+    }
+}
+
+/// <summary>
+/// Builds zero-DOM <see cref="PluginActionPayload"/> values for every <c>handfast_runtime::PluginAction</c> variant.
 /// </summary>
 public static class PluginActions
 {
-    public static JsonNode Ping(string? message = null) =>
-        new JsonObject { ["Ping"] = new JsonObject { ["message"] = message } };
+    public static PluginActionPayload Ping(string? message = null) =>
+        new() { Kind = PluginActionKind.Ping, Str1 = message };
 
-    public static JsonNode FindMyPhone() => JsonValue.Create("FindMyPhone")!;
+    public static PluginActionPayload FindMyPhone() =>
+        new() { Kind = PluginActionKind.FindMyPhone };
 
-    public static JsonNode ShareText(string text) =>
-        new JsonObject { ["ShareText"] = new JsonObject { ["text"] = text } };
+    public static PluginActionPayload ShareText(string text) =>
+        new() { Kind = PluginActionKind.ShareText, Str1 = text };
 
-    public static JsonNode ShareUrl(string url) =>
-        new JsonObject { ["ShareUrl"] = new JsonObject { ["url"] = url } };
+    public static PluginActionPayload ShareUrl(string url) =>
+        new() { Kind = PluginActionKind.ShareUrl, Str1 = url };
 
-    public static JsonNode MprisListPlayers() => JsonValue.Create("MprisListPlayers")!;
+    public static PluginActionPayload MprisListPlayers() =>
+        new() { Kind = PluginActionKind.MprisListPlayers };
 
-    public static JsonNode MprisRequestNowPlaying(string player) =>
-        new JsonObject { ["MprisRequestNowPlaying"] = new JsonObject { ["player"] = player } };
+    public static PluginActionPayload MprisRequestNowPlaying(string player) =>
+        new() { Kind = PluginActionKind.MprisRequestNowPlaying, Str1 = player };
 
-    public static JsonNode MprisControl(string player, string action) =>
-        new JsonObject
-        {
-            ["MprisControl"] = new JsonObject { ["player"] = player, ["action"] = action },
-        };
+    public static PluginActionPayload MprisControl(string player, string action) =>
+        new() { Kind = PluginActionKind.MprisControl, Str1 = player, Str2 = action };
 
-    public static JsonNode MprisSetVolume(string player, byte volume) =>
-        new JsonObject
-        {
-            ["MprisSetVolume"] = new JsonObject { ["player"] = player, ["volume"] = volume },
-        };
+    public static PluginActionPayload MprisSetVolume(string player, byte volume) =>
+        new() { Kind = PluginActionKind.MprisSetVolume, Str1 = player, Byte1 = volume };
 
-    public static JsonNode MprisSeek(string player, long offsetMs) =>
-        new JsonObject
-        {
-            ["MprisSeek"] = new JsonObject { ["player"] = player, ["offset_ms"] = offsetMs },
-        };
+    public static PluginActionPayload MprisSeek(string player, long offsetMs) =>
+        new() { Kind = PluginActionKind.MprisSeek, Str1 = player, Long1 = offsetMs };
 
-    public static JsonNode RemoteCommandRun(string key) =>
-        new JsonObject { ["RemoteCommandRun"] = new JsonObject { ["key"] = key } };
+    public static PluginActionPayload MprisSetPosition(string player, long positionMs) =>
+        new() { Kind = PluginActionKind.MprisSetPosition, Str1 = player, Long1 = positionMs };
 
-    public static JsonNode RemoteCommandsList() => JsonValue.Create("RemoteCommandsList")!;
+    public static PluginActionPayload MprisSetLoopStatus(string player, string loopStatus) =>
+        new() { Kind = PluginActionKind.MprisSetLoopStatus, Str1 = player, Str2 = loopStatus };
 
-    public static JsonNode RemoteVolumeRequestSinks() => JsonValue.Create("RemoteVolumeRequestSinks")!;
+    public static PluginActionPayload MprisSetShuffle(string player, bool shuffle) =>
+        new() { Kind = PluginActionKind.MprisSetShuffle, Str1 = player, Flags = shuffle ? (byte)1 : (byte)0 };
 
-    public static JsonNode RemoteVolumeSet(string name, byte volume) =>
-        new JsonObject
-        {
-            ["RemoteVolumeSet"] = new JsonObject { ["name"] = name, ["volume"] = volume },
-        };
+    public static PluginActionPayload RemoteCommandRun(string key) =>
+        new() { Kind = PluginActionKind.RemoteCommandRun, Str1 = key };
 
-    public static JsonNode RemoteVolumeMute(string name, bool muted) =>
-        new JsonObject
-        {
-            ["RemoteVolumeMute"] = new JsonObject { ["name"] = name, ["muted"] = muted },
-        };
+    public static PluginActionPayload RemoteCommandsList() =>
+        new() { Kind = PluginActionKind.RemoteCommandsList };
 
-    public static JsonNode SmsRequestConversations() => JsonValue.Create("SmsRequestConversations")!;
+    public static PluginActionPayload RemoteVolumeRequestSinks() =>
+        new() { Kind = PluginActionKind.RemoteVolumeRequestSinks };
 
-    public static JsonNode SmsRequestConversation(
+    public static PluginActionPayload RemoteVolumeSet(string name, byte volume) =>
+        new() { Kind = PluginActionKind.RemoteVolumeSet, Str1 = name, Byte1 = volume };
+
+    public static PluginActionPayload RemoteVolumeMute(string name, bool muted) =>
+        new() { Kind = PluginActionKind.RemoteVolumeMute, Str1 = name, Flags = muted ? (byte)1 : (byte)0 };
+
+    public static PluginActionPayload SmsRequestConversations() =>
+        new() { Kind = PluginActionKind.SmsRequestConversations };
+
+    public static PluginActionPayload SmsRequestConversation(
         long threadId,
         long? rangeStartTimestampMs = null,
         long? numberToRequest = null) =>
-        new JsonObject
+        new()
         {
-            ["SmsRequestConversation"] = new JsonObject
-            {
-                ["thread_id"] = threadId,
-                ["range_start_timestamp_ms"] = rangeStartTimestampMs,
-                ["number_to_request"] = numberToRequest,
-            },
+            Kind = PluginActionKind.SmsRequestConversation,
+            Long1 = threadId,
+            OptLong1 = rangeStartTimestampMs,
+            OptLong2 = numberToRequest,
         };
 
-    public static JsonNode SmsSend(IEnumerable<string> addresses, string messageBody, long? subId = null)
-    {
-        var arr = new JsonArray();
-        foreach (string addr in addresses)
+    public static PluginActionPayload SmsSend(IReadOnlyList<string> addresses, string messageBody, long? subId = null) =>
+        new()
         {
-            arr.Add(addr);
-        }
-        return new JsonObject
-        {
-            ["SmsSend"] = new JsonObject
-            {
-                ["addresses"] = arr,
-                ["message_body"] = messageBody,
-                ["sub_id"] = subId,
-            },
-        };
-    }
-
-    public static JsonNode SmsRequestAttachment(long partId, string uniqueIdentifier) =>
-        new JsonObject
-        {
-            ["SmsRequestAttachment"] = new JsonObject
-            {
-                ["part_id"] = partId,
-                ["unique_identifier"] = uniqueIdentifier,
-            },
+            Kind = PluginActionKind.SmsSend,
+            StrList = addresses,
+            Str1 = messageBody,
+            OptLong1 = subId,
         };
 
-    public static JsonNode SftpStartBrowsing() => JsonValue.Create("SftpStartBrowsing")!;
-
-    public static JsonNode NotificationDismiss(string id) =>
-        new JsonObject { ["NotificationDismiss"] = new JsonObject { ["id"] = id } };
-
-    public static JsonNode NotificationReply(string requestReplyId, string message) =>
-        new JsonObject
+    public static PluginActionPayload SmsRequestAttachment(long partId, string uniqueIdentifier) =>
+        new()
         {
-            ["NotificationReply"] = new JsonObject
-            {
-                ["request_reply_id"] = requestReplyId,
-                ["message"] = message,
-            },
+            Kind = PluginActionKind.SmsRequestAttachment,
+            Long1 = partId,
+            Str1 = uniqueIdentifier,
         };
 
-    public static JsonNode NotificationAction(string key, string action) =>
-        new JsonObject
-        {
-            ["NotificationAction"] = new JsonObject { ["key"] = key, ["action"] = action },
-        };
+    public static PluginActionPayload SftpStartBrowsing() =>
+        new() { Kind = PluginActionKind.SftpStartBrowsing };
 
-    public static JsonNode NotificationRequestActive() => JsonValue.Create("NotificationRequestActive")!;
+    public static PluginActionPayload NotificationDismiss(string id) =>
+        new() { Kind = PluginActionKind.NotificationDismiss, Str1 = id };
 
-    public static JsonNode ContactsSync() => JsonValue.Create("ContactsSync")!;
+    public static PluginActionPayload NotificationReply(string requestReplyId, string message) =>
+        new() { Kind = PluginActionKind.NotificationReply, Str1 = requestReplyId, Str2 = message };
 
-    public static JsonNode RemoteMove(int dx, int dy) =>
-        new JsonObject { ["RemoteMove"] = new JsonObject { ["dx"] = dx, ["dy"] = dy } };
+    public static PluginActionPayload NotificationAction(string key, string action) =>
+        new() { Kind = PluginActionKind.NotificationAction, Str1 = key, Str2 = action };
 
-    public static JsonNode RemoteClick(RemoteClickButton button) =>
-        new JsonObject { ["RemoteClick"] = new JsonObject { ["button"] = button.ToString() } };
+    public static PluginActionPayload NotificationRequestActive() =>
+        new() { Kind = PluginActionKind.NotificationRequestActive };
 
-    public static JsonNode RemoteScroll(int dx, int dy) =>
-        new JsonObject { ["RemoteScroll"] = new JsonObject { ["dx"] = dx, ["dy"] = dy } };
+    public static PluginActionPayload ContactsSync() =>
+        new() { Kind = PluginActionKind.ContactsSync };
 
-    public static JsonNode RemoteKeyPress(
+    public static PluginActionPayload RemoteMove(int dx, int dy) =>
+        new() { Kind = PluginActionKind.RemoteMove, Int1 = dx, Int2 = dy };
+
+    public static PluginActionPayload RemoteClick(RemoteClickButton button) =>
+        new() { Kind = PluginActionKind.RemoteClick, Byte1 = (byte)button };
+
+    public static PluginActionPayload RemoteScroll(int dx, int dy) =>
+        new() { Kind = PluginActionKind.RemoteScroll, Int1 = dx, Int2 = dy };
+
+    public static PluginActionPayload RemoteKeyPress(
         string key,
         int? specialKey = null,
         bool shift = false,
         bool ctrl = false,
         bool alt = false,
-        bool superKey = false) =>
-        new JsonObject
+        bool superKey = false)
+    {
+        byte flags = 0;
+        if (shift) flags |= 1;
+        if (ctrl) flags |= 2;
+        if (alt) flags |= 4;
+        if (superKey) flags |= 8;
+        return new PluginActionPayload
         {
-            ["RemoteKeyPress"] = new JsonObject
-            {
-                ["key"] = key,
-                ["special_key"] = specialKey,
-                ["shift"] = shift,
-                ["ctrl"] = ctrl,
-                ["alt"] = alt,
-                ["super_key"] = superKey,
-            },
+            Kind = PluginActionKind.RemoteKeyPress,
+            Str1 = key,
+            OptInt1 = specialKey,
+            Flags = flags,
         };
+    }
 
-    public static JsonNode RemoteLock(bool locked) =>
-        new JsonObject { ["RemoteLock"] = new JsonObject { ["lock"] = locked } };
+    public static PluginActionPayload RemoteLock(bool locked) =>
+        new() { Kind = PluginActionKind.RemoteLock, Flags = locked ? (byte)1 : (byte)0 };
 
-    public static JsonNode PresenterPointer(int dxMilli, int dyMilli) =>
-        new JsonObject
-        {
-            ["PresenterPointer"] = new JsonObject { ["dx_milli"] = dxMilli, ["dy_milli"] = dyMilli },
-        };
+    public static PluginActionPayload PresenterPointer(int dxMilli, int dyMilli) =>
+        new() { Kind = PluginActionKind.PresenterPointer, Int1 = dxMilli, Int2 = dyMilli };
 
-    public static JsonNode PresenterStop() => JsonValue.Create("PresenterStop")!;
+    public static PluginActionPayload PresenterStop() =>
+        new() { Kind = PluginActionKind.PresenterStop };
 }

@@ -38,9 +38,44 @@ public partial class App : Application
         }
 
         Controller = new AppController(new HandfastBridgeBackend(LaunchOptions.Current.DataDir));
+
+        if (LaunchOptions.Current.StartMinimized)
+        {
+            // Zero-XAML tray-only logon autostart: defer MainWindow construction, XAML parsing,
+            // NavigationView, and Mica backdrop allocation until first user window activation.
+            Controller.WindowVisibilityRequested += OnDeferredWindowVisibilityRequested;
+            Controller.QuitRequested += OnDeferredQuitRequested;
+            WindowInterop.ScheduleStartupHeapCompaction(trimWorkingSetWhenHidden: true);
+            _ = Controller.InitializeAsync(cliMinimized: true);
+            return;
+        }
+
         var mainWindow = new MainWindow(Controller);
         MainWindowInstance = mainWindow;
         mainWindow.InitializeLifecycle();
+    }
+
+    private void OnDeferredWindowVisibilityRequested(bool visible)
+    {
+        if (!visible || MainWindowInstance is not null)
+        {
+            return;
+        }
+
+        Controller.WindowVisibilityRequested -= OnDeferredWindowVisibilityRequested;
+        Controller.QuitRequested -= OnDeferredQuitRequested;
+
+        var mainWindow = new MainWindow(Controller);
+        MainWindowInstance = mainWindow;
+        mainWindow.AttachFromDeferredTrayStart();
+    }
+
+    private void OnDeferredQuitRequested()
+    {
+        Controller.WindowVisibilityRequested -= OnDeferredWindowVisibilityRequested;
+        Controller.QuitRequested -= OnDeferredQuitRequested;
+        Controller.ShutdownOnWindowClosed();
+        Exit();
     }
 
     internal static void RecordSmokeError(string context, Exception ex)

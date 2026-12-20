@@ -20,6 +20,8 @@ public sealed partial class MediaPage : Page
     private readonly RevisionGate _contactsGate = new();
     private bool _syncingInputs;
     private bool _draggingMprisSlider;
+    private bool _draggingMprisSeekSlider;
+    private string _activeContactsDeviceId = string.Empty;
     private int _draggingSinkSliders;
     private int _sectionCols = 6;
     private bool _compactSinks;
@@ -29,6 +31,27 @@ public sealed partial class MediaPage : Page
     {
         InitializeComponent();
         ActualThemeChanged += (_, _) => Render();
+
+        MprisPositionSlider.AddHandler(
+            UIElement.PointerPressedEvent,
+            new PointerEventHandler(OnMprisSeekPointerPressed),
+            handledEventsToo: true);
+        MprisPositionSlider.AddHandler(
+            UIElement.PointerReleasedEvent,
+            new PointerEventHandler(OnMprisSeekPointerReleased),
+            handledEventsToo: true);
+        MprisPositionSlider.AddHandler(
+            UIElement.PointerCaptureLostEvent,
+            new PointerEventHandler(OnMprisSeekPointerCaptureLost),
+            handledEventsToo: true);
+        MprisPositionSlider.ValueChanged += (_, ve) =>
+        {
+            if (!_syncingInputs && CurrentMprisPlayer() is { LengthMs: > 0 } p)
+            {
+                long previewMs = (long)Math.Clamp(Math.Round(ve.NewValue / 1000.0 * p.LengthMs), 0, p.LengthMs);
+                MprisTimeText.Text = $"{FormattingHelpers.FormatDurationMs(previewMs)} / {FormattingHelpers.FormatDurationMs(p.LengthMs)}";
+            }
+        };
 
         MprisVolumeSlider.AddHandler(
             UIElement.PointerPressedEvent,
@@ -91,8 +114,8 @@ public sealed partial class MediaPage : Page
                 rowSpacing: 6);
         }
 
-        // MPRIS transport & volume reflow below 700px
-        if (width < 700)
+        // MPRIS transport & volume reflow below 820px (accommodates Shuffle & Loop buttons)
+        if (width < 820)
         {
             Grid.SetRow(MprisTransportPanel, 0);
             Grid.SetColumn(MprisTransportPanel, 0);
@@ -288,9 +311,15 @@ public sealed partial class MediaPage : Page
         if (active.LengthMs > 0)
         {
             MprisTimelinePanel.Visibility = Visibility.Visible;
-            double pct = Math.Clamp((double)active.PosMs / active.LengthMs * 100.0, 0.0, 100.0);
-            MprisProgressBar.Value = pct;
-            MprisTimeText.Text = $"{FormattingHelpers.FormatDurationMs(active.PosMs)} / {FormattingHelpers.FormatDurationMs(active.LengthMs)}";
+            MprisPositionSlider.IsEnabled = active.CanSeek;
+            if (!_draggingMprisSeekSlider)
+            {
+                double permille = Math.Clamp((double)active.PosMs / active.LengthMs * 1000.0, 0.0, 1000.0);
+                _syncingInputs = true;
+                MprisPositionSlider.Value = permille;
+                _syncingInputs = false;
+                MprisTimeText.Text = $"{FormattingHelpers.FormatDurationMs(active.PosMs)} / {FormattingHelpers.FormatDurationMs(active.LengthMs)}";
+            }
         }
         else
         {
@@ -302,6 +331,8 @@ public sealed partial class MediaPage : Page
         MprisPlayPauseBtn.Content = active.IsPlaying ? "Pause" : "Play";
         MprisFwdBtn.IsEnabled = active.CanSeek;
         MprisNextBtn.IsEnabled = active.CanGoNext;
+        MprisShuffleBtn.IsChecked = active.Shuffle == true;
+        MprisLoopBtn.Content = FormattingHelpers.LoopStatusLabel(active.LoopStatus);
 
         if (!_draggingMprisSlider)
         {
@@ -582,12 +613,16 @@ public sealed partial class MediaPage : Page
                 ? "No contacts synced yet. Click 'Sync Contacts' to pull contacts from your device."
                 : "No contacts match your search.";
             NoContactsText.Visibility = Visibility.Visible;
-            ContactsListPanel.Children.Clear();
+            ContactsListView.Visibility = Visibility.Collapsed;
+            ContactsListView.ItemsSource = null;
             _contactsGate.Reset();
             return;
         }
 
         NoContactsText.Visibility = Visibility.Collapsed;
+        ContactsListView.Visibility = Visibility.Visible;
+        _activeContactsDeviceId = deviceId;
+
         string key = $"{deviceId}||" + string.Join("|", filtered.Select(
             c => $"{c.Uid}:{c.FullName}:{string.Join(",", c.Phones)}:{string.Join(",", c.Emails)}"));
 
@@ -596,45 +631,65 @@ public sealed partial class MediaPage : Page
             return;
         }
 
-        ContactsListPanel.Children.Clear();
-        foreach (ContactSummary contact in filtered)
+        ContactsListView.ItemsSource = filtered;
+    }
+
+    private void OnContactContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue)
         {
-            var stack = new StackPanel { Spacing = 6 };
-            stack.Children.Add(FluentCardBuilder.BodyStrongText(contact.FullName));
-
-            foreach (string phone in contact.Phones)
-            {
-                string capturedPhone = phone;
-                TextBlock phoneText = FluentCardBuilder.MonoText(capturedPhone, wrap: true);
-                phoneText.VerticalAlignment = VerticalAlignment.Center;
-
-                var copyBtn = new Button { Content = "Copy", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
-                copyBtn.Click += (_, _) => _controller.CopyToClipboard(capturedPhone, $"Copied {capturedPhone}.");
-
-                var smsBtn = new Button { Content = "Send SMS", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
-                smsBtn.Click += (_, _) => _controller.JumpToComposeSms(deviceId, capturedPhone);
-
-                var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                btnRow.Children.Add(copyBtn);
-                btnRow.Children.Add(smsBtn);
-
-                stack.Children.Add(FluentCardBuilder.HeaderRow(phoneText, btnRow, columnSpacing: 8));
-            }
-
-            foreach (string email in contact.Emails)
-            {
-                string capturedEmail = email;
-                TextBlock emailText = FluentCardBuilder.CaptionText(capturedEmail);
-                emailText.VerticalAlignment = VerticalAlignment.Center;
-
-                var copyEmBtn = new Button { Content = "Copy Email", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
-                copyEmBtn.Click += (_, _) => _controller.CopyToClipboard(capturedEmail, $"Copied {capturedEmail}.");
-
-                stack.Children.Add(FluentCardBuilder.HeaderRow(emailText, copyEmBtn, columnSpacing: 8));
-            }
-
-            ContactsListPanel.Children.Add(FluentCardBuilder.SubtleCard(stack, new Thickness(14, 10, 14, 10)));
+            args.ItemContainer.Content = null;
+            return;
         }
+
+        if (args.Item is not ContactSummary contact)
+        {
+            return;
+        }
+
+        args.ItemContainer.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        args.ItemContainer.Padding = new Thickness(0, 4, 0, 4);
+
+        string deviceId = _activeContactsDeviceId;
+        var stack = new StackPanel { Spacing = 6 };
+        stack.Children.Add(FluentCardBuilder.BodyStrongText(contact.FullName));
+
+        foreach (string phone in contact.Phones)
+        {
+            string capturedPhone = phone;
+            TextBlock phoneText = FluentCardBuilder.MonoText(capturedPhone, wrap: true);
+            phoneText.VerticalAlignment = VerticalAlignment.Center;
+
+            var copyBtn = new Button { Content = "Copy", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+            AutomationProperties.SetName(copyBtn, $"Copy phone number {capturedPhone} for {contact.FullName}");
+            copyBtn.Click += (_, _) => _controller.CopyToClipboard(capturedPhone, $"Copied {capturedPhone}.");
+
+            var smsBtn = new Button { Content = "Send SMS", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+            AutomationProperties.SetName(smsBtn, $"Compose SMS to {contact.FullName}");
+            smsBtn.Click += (_, _) => _controller.JumpToComposeSms(deviceId, capturedPhone);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            btnRow.Children.Add(copyBtn);
+            btnRow.Children.Add(smsBtn);
+
+            stack.Children.Add(FluentCardBuilder.HeaderRow(phoneText, btnRow, columnSpacing: 8));
+        }
+
+        foreach (string email in contact.Emails)
+        {
+            string capturedEmail = email;
+            TextBlock emailText = FluentCardBuilder.CaptionText(capturedEmail);
+            emailText.VerticalAlignment = VerticalAlignment.Center;
+
+            var copyEmBtn = new Button { Content = "Copy Email", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+            AutomationProperties.SetName(copyEmBtn, $"Copy email {capturedEmail} for {contact.FullName}");
+            copyEmBtn.Click += (_, _) => _controller.CopyToClipboard(capturedEmail, $"Copied {capturedEmail}.");
+
+            stack.Children.Add(FluentCardBuilder.HeaderRow(emailText, copyEmBtn, columnSpacing: 8));
+        }
+
+        args.ItemContainer.Content = FluentCardBuilder.SubtleCard(stack, new Thickness(14, 10, 14, 10));
+        args.Handled = true;
     }
 
     private RemotePlayerTelemetry? CurrentMprisPlayer()
@@ -725,6 +780,51 @@ public sealed partial class MediaPage : Page
             _ = _controller.ExecutePluginActionAsync(
                 dev.DeviceId,
                 PluginActions.MprisSeek(p.Player, 10_000));
+        }
+    }
+
+    private void OnMprisShuffleClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            bool desired = MprisShuffleBtn.IsChecked == true;
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSetShuffle(p.Player, desired));
+        }
+    }
+
+    private void OnMprisLoopClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            string next = FormattingHelpers.NextLoopStatusCycle(p.LoopStatus);
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSetLoopStatus(p.Player, next));
+        }
+    }
+
+    private void OnMprisSeekPointerPressed(object sender, PointerRoutedEventArgs e) =>
+        _draggingMprisSeekSlider = true;
+
+    private void OnMprisSeekPointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        _draggingMprisSeekSlider = false;
+
+    private void OnMprisSeekPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingMprisSeekSlider = false;
+        if (_controller.ConnectedActiveDevice is { } dev
+            && CurrentMprisPlayer() is { LengthMs: > 0, CanSeek: true } p)
+        {
+            long targetMs = (long)Math.Clamp(
+                Math.Round(MprisPositionSlider.Value / 1000.0 * p.LengthMs),
+                0,
+                p.LengthMs);
+            MprisTimeText.Text = $"{FormattingHelpers.FormatDurationMs(targetMs)} / {FormattingHelpers.FormatDurationMs(p.LengthMs)}";
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSetPosition(p.Player, targetMs));
         }
     }
 

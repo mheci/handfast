@@ -143,7 +143,16 @@ pub async fn run(
     identity::secure_state_dir(&data_dir)?;
     let state_path = data_dir.join("state.db");
     identity::ensure_owned_state_path(&state_path)?;
-    let store = Arc::new(Store::open(&state_path)?);
+    let (store, compacted) =
+        Store::open_with_auto_compact(&state_path, handfast_store::AUTO_COMPACT_THRESHOLD_BYTES)?;
+    if compacted {
+        tracing::info!(
+            path = %state_path.display(),
+            threshold_bytes = handfast_store::AUTO_COMPACT_THRESHOLD_BYTES,
+            "compacted oversized state database on startup"
+        );
+    }
+    let store = Arc::new(store);
     identity::secure_state_file(&state_path)?;
     identity::ensure_owned_state_path(&state_path)?;
     let device_id = identity::load_or_create_device_id(&store)?;
@@ -1297,6 +1306,41 @@ impl Daemon {
                     tracing::info!(%device_id, "pairing rejected");
                 }
             }
+            DaemonEvent::TransferStarted {
+                device_id,
+                transfer_id,
+                filename,
+                direction,
+                total,
+            } => {
+                let entry = self
+                    .transfers
+                    .entry((device_id.clone(), transfer_id))
+                    .or_insert_with(|| TransferSummary {
+                        device_id,
+                        transfer_id,
+                        bytes: 0,
+                        total,
+                        filename: None,
+                        direction: None,
+                    });
+                if filename.is_some() {
+                    entry.filename = filename;
+                }
+                entry.direction = Some(direction.to_string());
+                if entry.total.is_none() {
+                    entry.total = total;
+                }
+                self.gui_cache.bump();
+            }
+            DaemonEvent::TransferFinished {
+                device_id,
+                transfer_id,
+            } => {
+                if self.transfers.remove(&(device_id, transfer_id)).is_some() {
+                    self.gui_cache.bump();
+                }
+            }
         }
     }
 
@@ -1352,15 +1396,21 @@ impl Daemon {
                     bytes,
                     total,
                 } => {
-                    self.transfers.insert(
-                        (device_id.clone(), *transfer_id),
-                        TransferSummary {
+                    let entry = self
+                        .transfers
+                        .entry((device_id.clone(), *transfer_id))
+                        .or_insert_with(|| TransferSummary {
                             device_id: device_id.clone(),
                             transfer_id: *transfer_id,
                             bytes: *bytes,
                             total: *total,
-                        },
-                    );
+                            filename: None,
+                            direction: None,
+                        });
+                    entry.bytes = *bytes;
+                    if total.is_some() {
+                        entry.total = *total;
+                    }
                     changed = true;
                 }
                 PluginEvent::ShareCompleted { transfer_id, .. }
@@ -1569,6 +1619,26 @@ impl Daemon {
                 tokio::spawn(async move {
                     let credentials = handle.sftp_credentials().await;
                     let _ = reply.send(ControlResponse::SftpCredentials { credentials });
+                });
+            }
+            DaemonCommand::CancelTransfer {
+                device_id,
+                transfer_id,
+                reply,
+            } => {
+                let Some(session) = self.peers.session(&device_id) else {
+                    let _ = reply.send(ControlResponse::Err {
+                        message: format!("device {device_id} is not connected"),
+                    });
+                    return;
+                };
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let response = match handle.cancel_transfer(transfer_id).await {
+                        Ok(cancelled) => ControlResponse::TransferCancelled { cancelled },
+                        Err(message) => ControlResponse::Err { message },
+                    };
+                    let _ = reply.send(response);
                 });
             }
         }
@@ -3139,6 +3209,8 @@ mod tests {
                 transfer_id: 1,
                 bytes: 1024,
                 total: Some(4096),
+                filename: Some("test.bin".to_string()),
+                direction: Some("inbound".to_string()),
             },
         );
 

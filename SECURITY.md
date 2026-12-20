@@ -29,6 +29,14 @@ remote URLs, and remote update redirects as untrusted.
     (`MAX_FFI_REQUEST_BYTES`), catches panics at the C-ABI boundary, and
     volatile-zeroizes every response buffer in `handfast_ffi_free` (scrubbing
     on-demand SFTP credentials from heap memory before release).
+  - Local diagnostic exports (`handfast doctor [--json]`, `BridgeOp::RunDoctor`,
+    and the WinUI redacted diagnostics report) strictly omit private keys,
+    ephemeral SFTP passwords, full certificate fingerprints, and peer IP
+    addresses, while verifying state directory and `state.db` ownership and
+    reparse-point safety.
+  - Runtime log rotation (`RotatingLogWriter`) caps `handfast.log` +
+    `handfast.log.1` at `5 MiB` each so unattended daemons cannot exhaust disk
+    space.
 - **Filesystem, Filename & URL Isolation**:
   - State directories, `state.db`, incoming roots, and `.handfast-tmp` receive
     `0700`/`0600` permissions on Unix and protected single-user DACLs on

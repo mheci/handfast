@@ -120,6 +120,7 @@ Pass `--data-dir <path>` on any subcommand to override it.
 handfast daemon                                     # run the daemon
 handfast gui [--minimized|--tray]                   # open the desktop studio (or start in tray; requires --features gui)
 handfast status [--json]                            # inspect daemon, devices, pending pairings & transfers
+handfast doctor [--json] [--compact-store]          # run local health checks (daemon, store, ACLs, firewall, autostart)
 handfast identity                                   # print this device's identity packet
 handfast pair --accept <id> | --reject <id>         # answer an incoming pairing request
 handfast pair --request <id> | --unpair <id>        # initiate pairing (prints 8-char SAS key) or unpair
@@ -186,15 +187,16 @@ cadence, and touchpad sensitivity):
 2. **Devices & Pairing**: Incoming pairing approval with 8-character SAS
    verification key, paired device directory (ping/ring/two-step unpair), and
    nearby unpaired discovery.
-3. **Share & Transfers**: Window-wide drag-and-drop multi-file dropzone, native
-   off-thread OS file picker, clipboard/text push, URL launcher, and live
-   transfer progress.
+3. **Share & Transfers**: Window-wide drag-and-drop multi-file, folder, URL, and
+   text dropzone, native off-thread OS file picker, clipboard/text push, URL
+   launcher, and live transfer progress with per-transfer cancellation.
 4. **Notifications & SMS**: Mirrored phone notifications (dismiss, actions,
-   inline reply) and SMS thread browsing, attachment download, and composer.
-5. **Media, Volume, Commands, SFTP & Contacts**: MPRIS playback deck, remote
-   volume sinks, remote command triggers, on-demand SFTP browser/credentials
-   (ephemeral passwords fetched only when requested), and searchable vCard
-   contacts.
+   inline reply) and virtualized SMS thread browsing with contact name
+   resolution, attachment download, and composer.
+5. **Media, Volume, Commands, SFTP & Contacts**: MPRIS playback deck (with seek,
+   loop status, and shuffle controls), remote volume sinks, remote command
+   triggers, on-demand SFTP browser/credentials (ephemeral passwords fetched
+   only when requested), and searchable vCard contacts.
 6. **Remote Input & Presentation**: Sub-pixel virtual touchpad (move/click/
    scroll), laser presenter mode, remote keyboard with modifiers & special keys,
    and remote device lock.
@@ -203,14 +205,16 @@ cadence, and touchpad sensitivity):
    wire packet capability inspector.
 8. **Settings, Service, Firewall, Updates & Logs**: Visual `plugins.toml` and
    device/incoming-folder editor, `gui.toml` preferences, autostart & firewall
-   diagnostics, verified GitHub updater, and bounded live `handfast.log` tailer.
+   diagnostics, one-click redacted diagnostics report (`handfast doctor`),
+   verified GitHub updater, and bounded live `handfast.log` tailer.
 
 On Windows, `handfast gui` runs with a native `Shell_NotifyIconW` system tray
 icon (dynamic Connected / Idle / Attention / Stopped badges, right-click menu,
 Explorer restart recovery), close-to-tray, single-instance window activation,
-and `handfast gui --minimized` (`--tray`). On Linux, single-instance activation
-and off-thread `zenity`/`kdialog` pickers are supported while native system tray
-integration degrades gracefully without extra C tray dependencies.
+and zero-XAML cold start under `handfast gui --minimized` (`--tray`) until the
+first window open. On Linux, single-instance activation and off-thread
+`zenity`/`kdialog` pickers are supported while native system tray integration
+degrades gracefully without extra C tray dependencies.
 
 ## Setup & Troubleshooting
 

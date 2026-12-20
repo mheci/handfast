@@ -72,6 +72,20 @@ public sealed partial class MainWindow : Window
         _ = _controller.InitializeAsync(LaunchOptions.Current.StartMinimized);
     }
 
+    public void AttachFromDeferredTrayStart()
+    {
+        ApplyElementTheme(FormattingHelpers.ThemeToElementTheme(_controller.Prefs.Theme));
+        RootGrid.Visibility = Visibility.Visible;
+        EnsureBackdropConfigured();
+        SelectNavItem(_controller.ActiveWorkspace);
+        SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace));
+        SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace));
+        EnsureWorkspacePageLoaded(_controller.ActiveWorkspace);
+        RefreshShellChrome();
+        RebuildToastStack();
+        WindowInterop.ShowAndActivate(this);
+    }
+
     private void EnsureBackdropConfigured()
     {
         if (SystemBackdrop is not null)
@@ -600,12 +614,53 @@ public sealed partial class MainWindow : Window
         _controller.RequestQuit();
 
     // -----------------------------------------------------------------------
-    // Window-Wide File Drag & Drop
+    // Window-Wide File, Folder, URL & Text Drag & Drop
     // -----------------------------------------------------------------------
+
+    private const int MaxExpandedDropFiles = 100;
+
+    private static async Task<List<IStorageFile>> ExpandDroppedStorageFilesAsync(IReadOnlyList<IStorageItem> items)
+    {
+        var files = new List<IStorageFile>(items.Count);
+        foreach (IStorageItem item in items)
+        {
+            if (files.Count >= MaxExpandedDropFiles)
+            {
+                break;
+            }
+            if (item is IStorageFile file)
+            {
+                files.Add(file);
+            }
+            else if (item is IStorageFolder folder)
+            {
+                try
+                {
+                    IReadOnlyList<IStorageFile> children = await folder.GetFilesAsync();
+                    foreach (IStorageFile child in children)
+                    {
+                        if (files.Count >= MaxExpandedDropFiles)
+                        {
+                            break;
+                        }
+                        files.Add(child);
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable folder cleanly.
+                }
+            }
+        }
+        return files;
+    }
 
     private async void OnRootDragOver(object sender, DragEventArgs e)
     {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        bool hasStorage = e.DataView.Contains(StandardDataFormats.StorageItems);
+        bool hasWebLink = !hasStorage && e.DataView.Contains(StandardDataFormats.WebLink);
+        bool hasText = !hasStorage && !hasWebLink && e.DataView.Contains(StandardDataFormats.Text);
+        if (!hasStorage && !hasWebLink && !hasText)
         {
             return;
         }
@@ -613,30 +668,48 @@ public sealed partial class MainWindow : Window
         DragOperationDeferral deferral = e.GetDeferral();
         try
         {
-            IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
-            List<string> files = items
-                .OfType<IStorageFile>()
-                .Select(f => f.Name)
-                .ToList();
-
-            if (files.Count == 0)
+            PairedDevice? target = _controller.ConnectedActiveDevice;
+            if (hasStorage)
             {
-                e.AcceptedOperation = DataPackageOperation.None;
+                IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+                List<IStorageFile> storageFiles = await ExpandDroppedStorageFilesAsync(items);
+                List<string> fileNames = storageFiles.Select(f => f.Name).ToList();
+                if (fileNames.Count == 0)
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    return;
+                }
+
+                e.AcceptedOperation = DataPackageOperation.Copy;
+                e.DragUIOverride.Caption = target is not null
+                    ? $"Send {fileNames.Count} file(s) to {target.DeviceName}"
+                    : "Connect a paired peer to stream files";
+
+                _controller.SetHoveredDropFiles(fileNames);
+                if (_controller.ActiveWorkspace != NavWorkspace.Share)
+                {
+                    GlobalDropBannerText.Text = target is not null
+                        ? $"Drop {fileNames.Count} file(s) anywhere to stream immediately to {target.DeviceName}."
+                        : $"Drop {fileNames.Count} file(s) — connect and select a paired peer first.";
+                    GlobalDropBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    GlobalDropBanner.Visibility = Visibility.Collapsed;
+                }
                 return;
             }
 
             e.AcceptedOperation = DataPackageOperation.Copy;
-            PairedDevice? target = _controller.ConnectedActiveDevice;
+            string payloadNoun = hasWebLink ? "link" : "text";
             e.DragUIOverride.Caption = target is not null
-                ? $"Send {files.Count} file(s) to {target.DeviceName}"
-                : "Connect a paired peer to stream files";
-
-            _controller.SetHoveredDropFiles(files);
+                ? $"Share {payloadNoun} with {target.DeviceName}"
+                : $"Connect a paired peer to share {payloadNoun}";
             if (_controller.ActiveWorkspace != NavWorkspace.Share)
             {
                 GlobalDropBannerText.Text = target is not null
-                    ? $"Drop {files.Count} file(s) anywhere to stream immediately to {target.DeviceName}."
-                    : $"Drop {files.Count} file(s) — connect and select a paired peer first.";
+                    ? $"Drop {payloadNoun} anywhere to send immediately to {target.DeviceName}."
+                    : $"Drop {payloadNoun} — connect and select a paired peer first.";
                 GlobalDropBanner.Visibility = Visibility.Visible;
             }
             else
@@ -665,36 +738,99 @@ public sealed partial class MainWindow : Window
         GlobalDropBanner.Visibility = Visibility.Collapsed;
         _controller.SetHoveredDropFiles(null);
 
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
-        {
-            return;
-        }
-
         try
         {
-            IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
-            List<string> paths = items
-                .OfType<IStorageFile>()
-                .Select(f => f.Path)
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .ToList();
-
-            if (paths.Count == 0)
-            {
-                return;
-            }
-
             PairedDevice? target = _controller.ConnectedActiveDevice;
-            if (target is null)
+
+            if (e.DataView.Contains(StandardDataFormats.StorageItems))
             {
-                _controller.PushWarningToast(
-                    "No Connected Peer",
-                    "Connect and select a paired peer before dropping files onto the window.");
+                IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+                List<IStorageFile> storageFiles = await ExpandDroppedStorageFilesAsync(items);
+                List<string> paths = storageFiles
+                    .Select(f => f.Path)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .ToList();
+
+                if (paths.Count == 0)
+                {
+                    return;
+                }
+
+                if (target is null)
+                {
+                    _controller.PushWarningToast(
+                        "No Connected Peer",
+                        "Connect and select a paired peer before dropping files onto the window.");
+                    return;
+                }
+
+                _controller.NavigateTo(NavWorkspace.Share);
+                await _controller.ShareFilesAsync(target.DeviceId, paths);
                 return;
             }
 
-            _controller.NavigateTo(NavWorkspace.Share);
-            await _controller.ShareFilesAsync(target.DeviceId, paths);
+            if (e.DataView.Contains(StandardDataFormats.WebLink))
+            {
+                Uri uri = await e.DataView.GetWebLinkAsync();
+                string url = uri?.ToString() ?? string.Empty;
+                if (!AppController.IsAllowedShareUrl(url))
+                {
+                    _controller.PushWarningToast("Unsupported Link", "Only https://, http://, and mailto: links can be opened on peers.");
+                    return;
+                }
+
+                _controller.ShareUrlDraft = url;
+                _controller.NavigateTo(NavWorkspace.Share);
+                if (target is null)
+                {
+                    _controller.PushWarningToast("Link Staged", "Connect a paired peer to open the dropped link.");
+                    return;
+                }
+                await _controller.ExecutePluginActionAsync(
+                    target.DeviceId,
+                    PluginActions.ShareUrl(url),
+                    $"Opened link on {target.DeviceName}.");
+                return;
+            }
+
+            if (e.DataView.Contains(StandardDataFormats.Text))
+            {
+                string droppedText = await e.DataView.GetTextAsync();
+                DroppedTextKind kind = FormattingHelpers.ClassifyDroppedTextPayload(droppedText);
+                if (kind == DroppedTextKind.Empty)
+                {
+                    return;
+                }
+
+                _controller.NavigateTo(NavWorkspace.Share);
+                if (kind == DroppedTextKind.Url)
+                {
+                    string trimmedUrl = droppedText.Trim();
+                    _controller.ShareUrlDraft = trimmedUrl;
+                    if (target is null)
+                    {
+                        _controller.PushWarningToast("Link Staged", "Connect a paired peer to open the dropped link.");
+                        return;
+                    }
+                    await _controller.ExecutePluginActionAsync(
+                        target.DeviceId,
+                        PluginActions.ShareUrl(trimmedUrl),
+                        $"Opened link on {target.DeviceName}.");
+                }
+                else
+                {
+                    _controller.ShareTextDraft = droppedText;
+                    if (target is null)
+                    {
+                        _controller.PushWarningToast("Text Staged", "Connect a paired peer to send the dropped text.");
+                        return;
+                    }
+                    await _controller.ExecutePluginActionAsync(
+                        target.DeviceId,
+                        PluginActions.ShareText(droppedText),
+                        $"Sent text snippet to {target.DeviceName}.");
+                }
+            }
         }
         catch (Exception ex)
         {

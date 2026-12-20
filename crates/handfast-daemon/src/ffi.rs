@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::{ControlClient, ControlError, ControlPool, GuiSnapshot, SaveConfigRequest};
 use crate::default_data_dir;
+use crate::doctor::{run_doctor, DoctorReport};
 use crate::icon::{self, ICO_SIZES};
 use crate::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
 use crate::prefs::GuiPrefs;
@@ -226,6 +227,19 @@ pub enum BridgeOp {
         /// Local file path.
         path: PathBuf,
     },
+    /// Cancel an active or queued inbound or outbound file transfer.
+    CancelTransfer {
+        /// Target connected paired device ID.
+        device_id: String,
+        /// Transfer identifier reported in `TransferSummary.transfer_id`.
+        transfer_id: u64,
+    },
+    /// Run local environment and daemon diagnostics (zero secrets or PII).
+    RunDoctor {
+        /// Compact `state.db` in place when the daemon is stopped (`false` default).
+        #[serde(default)]
+        compact_store: bool,
+    },
     /// Set or clear (`None`) a global default plugin inclusion override.
     SetGlobalPluginEnabled {
         /// Canonical plugin name.
@@ -394,6 +408,11 @@ struct UpdatedResp {
 #[derive(Debug, Serialize)]
 struct RestartRequiredResp {
     restart_required: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CancelledResp {
+    cancelled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -916,6 +935,25 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("cannot initialize share client: {e}"))?;
             let bytes = client.share_file(&id, path).map_err(|e| e.to_string())?;
             serialize_ok(&BytesU64Resp { bytes })
+        }
+
+        BridgeOp::CancelTransfer {
+            device_id,
+            transfer_id,
+        } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            let cancelled = pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .cancel_transfer(&id, transfer_id)
+                .map_err(|e| e.to_string())?;
+            serialize_ok(&CancelledResp { cancelled })
+        }
+
+        BridgeOp::RunDoctor { compact_store } => {
+            let report: DoctorReport = run_doctor(data_dir, compact_store);
+            serialize_ok(&report)
         }
 
         BridgeOp::SetGlobalPluginEnabled { plugin, enabled } => {
@@ -1730,5 +1768,33 @@ mod tests {
         for handle in handles {
             handle.join().expect("ffi worker thread joins");
         }
+    }
+
+    #[test]
+    fn c_abi_run_doctor_and_cancel_transfer_wire_contracts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+
+        let doc = call_c_abi(&json!({
+            "op": "run_doctor",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(doc["ok"], true);
+        assert_eq!(doc["data"]["healthy"], true);
+        assert_eq!(doc["data"]["daemon_running"], false);
+        assert!(doc["data"]["checks"].is_array());
+        assert!(doc["data"]["capabilities"].is_object());
+
+        // Cancel transfer when daemon is stopped surfaces structured error without panicking.
+        let cancel_stopped = call_c_abi(&json!({
+            "op": "cancel_transfer",
+            "data_dir": data_dir,
+            "device_id": "0123456789abcdef0123456789abcdef",
+            "transfer_id": 42,
+        }));
+        assert_eq!(cancel_stopped["ok"], false);
+        assert!(cancel_stopped["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()));
     }
 }

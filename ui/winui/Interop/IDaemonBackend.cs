@@ -1,5 +1,3 @@
-using System.Text.Json.Nodes;
-
 namespace Handfast.WinUI.Interop;
 
 /// <summary>
@@ -26,9 +24,10 @@ public interface IDaemonBackend
     Task PairingDecisionAsync(string deviceId, bool accept, string fingerprint, CancellationToken ct = default);
     Task UnpairAsync(string deviceId, CancellationToken ct = default);
 
-    Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default);
+    Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default);
     void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy);
     Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default);
+    Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default);
 
     Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default);
     Task SetDevicePluginEnabledAsync(string deviceId, string plugin, bool? enabled, CancellationToken ct = default);
@@ -45,6 +44,7 @@ public interface IDaemonBackend
 
     Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default);
     Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default);
+    Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default);
 }
 
 /// <summary>
@@ -199,7 +199,7 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
     public Task UnpairAsync(string deviceId, CancellationToken ct = default) =>
         HandfastBridge.UnpairAsync(deviceId, DataDir, ct);
 
-    public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) =>
+    public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) =>
         HandfastBridge.PluginActionAsync(deviceId, action, DataDir, ct);
 
     public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) =>
@@ -207,6 +207,9 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
 
     public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) =>
         HandfastBridge.ShareFileAsync(deviceId, path, DataDir, ct);
+
+    public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) =>
+        HandfastBridge.CancelTransferAsync(deviceId, transferId, DataDir, ct);
 
     public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) =>
         HandfastBridge.SetGlobalPluginEnabledAsync(plugin, enabled, DataDir, ct);
@@ -243,6 +246,9 @@ public sealed class HandfastBridgeBackend : IDaemonBackend
 
     public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) =>
         HandfastBridge.ApplyUpdateAsync(DataDir, ct);
+
+    public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) =>
+        HandfastBridge.RunDoctorAsync(DataDir, ct);
 }
 
 /// <summary>
@@ -284,9 +290,12 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
     public ServiceStatusInfo ServiceStatus { get; set; } = new();
     public UpdateCheckInfo UpdateCheck { get; set; } = new();
     public UpdateApplyInfo UpdateApply { get; set; } = new();
+    public DoctorReport DoctorResult { get; set; } = new() { Healthy = true };
+    public Exception? DoctorException { get; set; }
     public string NextPairVerificationKey { get; set; } = "A1B2C3D4";
     public ulong NextShareBytes { get; set; } = 4096;
     public Exception? ShareFileException { get; set; }
+    public Func<string, string, CancellationToken, Task<ulong>>? ShareFileHook { get; set; }
     public bool SaveConfigRequiresRestart { get; set; }
     public Exception? SaveConfigException { get; set; }
     public Dictionary<string, SftpCredentials> SftpSecretsByDevice { get; } = new(StringComparer.Ordinal);
@@ -302,6 +311,7 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
     public List<string> UnpairedDevices { get; } = [];
     public List<(string DeviceId, string ActionJson)> DispatchedActions { get; } = [];
     public List<(string DeviceId, string Path)> SharedFiles { get; } = [];
+    public List<(string DeviceId, ulong TransferId)> CancelledTransfers { get; } = [];
     public List<(string Plugin, bool? Enabled)> GlobalPluginUpdates { get; } = [];
     public List<(string DeviceId, string Plugin, bool? Enabled)> DevicePluginUpdates { get; } = [];
     public List<SaveConfigRequest> SavedConfigs { get; } = [];
@@ -484,7 +494,7 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
         return Task.CompletedTask;
     }
 
-    public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default)
+    public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default)
     {
         string json = action.ToJsonString();
         lock (DispatchedActions)
@@ -510,12 +520,27 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
 
     public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<ulong>(ct);
+        }
+        if (ShareFileHook is not null)
+        {
+            SharedFiles.Add((deviceId, path));
+            return ShareFileHook(deviceId, path, ct);
+        }
         SharedFiles.Add((deviceId, path));
         if (ShareFileException is not null)
         {
             return Task.FromException<ulong>(ShareFileException);
         }
         return Task.FromResult(NextShareBytes);
+    }
+
+    public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default)
+    {
+        CancelledTransfers.Add((deviceId, transferId));
+        return Task.CompletedTask;
     }
 
     public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default)
@@ -578,4 +603,9 @@ public sealed class InMemoryDaemonBackend : IDaemonBackend
 
     public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) =>
         Task.FromResult(UpdateApply);
+
+    public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) =>
+        DoctorException is not null
+            ? Task.FromException<DoctorReport>(DoctorException)
+            : Task.FromResult(DoctorResult);
 }

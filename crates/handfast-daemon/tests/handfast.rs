@@ -15,6 +15,7 @@ fn handfast(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_handfast"))
         .args(args)
         .env_remove("XDG_RUNTIME_DIR")
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
         .output()
         .expect("run handfast")
 }
@@ -310,6 +311,188 @@ fn daemon_creates_a_missing_log_directory() {
     assert!(
         written.contains("TCP listener bound"),
         "the log file's parent is created: {written}"
+    );
+
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+}
+
+#[test]
+fn doctor_cli_json_checks_live_daemon_and_offline_compact_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("state");
+    let stderr_log = directory.path().join("daemon.log");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_handfast"))
+        .args([
+            "daemon",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--incoming-dir",
+            directory.path().join("incoming").to_str().unwrap(),
+            "--tcp-port",
+            &free_tcp_port().to_string(),
+            "--discovery-port",
+            &free_udp_port().to_string(),
+        ])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn handfast daemon");
+
+    wait_for_log(&stderr_log, "TCP listener bound", &mut daemon);
+    let data_dir_str = data_dir.to_str().unwrap();
+
+    // Poll until the control server finishes binding and doctor observes the live daemon.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (live_raw, live_json) = loop {
+        let output = handfast(&["doctor", "--data-dir", data_dir_str, "--json"]);
+        assert!(
+            output.status.success(),
+            "live doctor failed: stderr={}",
+            stderr(&output)
+        );
+        let raw = stdout(&output);
+        let parsed: Value = serde_json::from_str(&raw).expect("valid doctor json");
+        if parsed["daemon_running"] == serde_json::json!(true) {
+            break (raw, parsed);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live doctor never observed daemon_running=true: {raw}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    };
+
+    assert_eq!(live_json["healthy"], serde_json::json!(true));
+    assert_eq!(live_json["daemon_pid"], serde_json::json!(daemon.id()));
+    assert!(
+        live_json["store_stats"]["file_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0),
+        "live doctor reports state.db size: {live_json}"
+    );
+    let check_names: Vec<&str> = live_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for expected in [
+        "state_dir",
+        "daemon",
+        "store",
+        "autostart",
+        "firewall",
+        "desktop",
+    ] {
+        assert!(
+            check_names.contains(&expected),
+            "missing check `{expected}` in {check_names:?}"
+        );
+    }
+    assert!(
+        live_json["capabilities"].is_object(),
+        "capabilities object present"
+    );
+    // Strict zero-secret / zero-PII guard: never leak private key material or raw fingerprints.
+    assert!(!live_raw.contains("key_der"));
+    assert!(!live_raw.contains("BEGIN PRIVATE KEY"));
+    assert!(!live_raw.contains("password"));
+
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+
+    // Offline doctor with `--compact-store` opens state.db cleanly and reports full stats.
+    let offline = handfast(&[
+        "doctor",
+        "--data-dir",
+        data_dir_str,
+        "--json",
+        "--compact-store",
+    ]);
+    assert!(
+        offline.status.success(),
+        "offline doctor --compact-store failed: stderr={}",
+        stderr(&offline)
+    );
+    let offline_raw = stdout(&offline);
+    let offline_json: Value = serde_json::from_str(&offline_raw).expect("valid offline json");
+    assert_eq!(offline_json["healthy"], serde_json::json!(true));
+    assert_eq!(offline_json["daemon_running"], serde_json::json!(false));
+    assert_eq!(
+        offline_json["store_stats"]["has_identity"],
+        serde_json::json!(true)
+    );
+    assert!(
+        offline_json["store_stats"]["file_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0),
+        "offline doctor reports state.db size: {offline_json}"
+    );
+    assert!(!offline_raw.contains("key_der"));
+    assert!(!offline_raw.contains("BEGIN PRIVATE KEY"));
+}
+
+#[test]
+fn daemon_rotates_log_file_at_runtime_when_crossing_five_mib() {
+    let directory = tempfile::tempdir().unwrap();
+    let stderr_log = directory.path().join("daemon.log");
+    let log_file = directory.path().join("handfast.log");
+    // Seed strictly BELOW the 5 MiB startup threshold so startup keeps the file
+    // open, and the daemon's own first runtime log lines cross 5 MiB and trigger
+    // live in-place rotation (`handfast.log` -> `handfast.log.1`) while running.
+    let seed_len = LOG_ROTATE_BYTES - 16;
+    std::fs::write(&log_file, vec![b'x'; seed_len]).expect("seed near-cap log");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_handfast"))
+        .args([
+            "daemon",
+            "--data-dir",
+            directory.path().join("state").to_str().unwrap(),
+            "--incoming-dir",
+            directory.path().join("incoming").to_str().unwrap(),
+            "--tcp-port",
+            &free_tcp_port().to_string(),
+            "--discovery-port",
+            &free_udp_port().to_string(),
+            "--log-file",
+            log_file.to_str().unwrap(),
+        ])
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("HANDFAST_HEADLESS_DESKTOP", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn handfast daemon");
+
+    wait_for_log(&stderr_log, "TCP listener bound", &mut daemon);
+
+    let mut rotated = log_file.as_os_str().to_os_string();
+    rotated.push(".1");
+    let rotated_path = Path::new(&rotated);
+    assert!(
+        rotated_path.exists(),
+        "crossing 5 MiB at runtime must rotate handfast.log -> handfast.log.1 while open"
+    );
+    let rotated_len = std::fs::metadata(rotated_path)
+        .expect("rotated log metadata")
+        .len();
+    assert!(
+        rotated_len >= seed_len as u64,
+        "rotated log should retain pre-rollover bytes ({rotated_len} < {seed_len})"
+    );
+    let active = std::fs::read_to_string(&log_file).expect("read active handfast.log");
+    assert!(
+        active.contains("TCP listener bound"),
+        "fresh active log should contain post-rotation daemon output: {active}"
+    );
+    assert!(
+        active.len() < 64 * 1024,
+        "active log size must reset after runtime rotation (got {} bytes)",
+        active.len()
     );
 
     daemon.kill().unwrap();

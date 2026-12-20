@@ -8,7 +8,7 @@
 
 #![deny(missing_docs)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
@@ -180,6 +180,28 @@ pub struct GuiStateSnapshot {
     pub configured_incoming_dir: Option<String>,
 }
 
+/// Compact diagnostic summary of the embedded database, read in one `redb`
+/// read transaction without exposing private keys or peer secrets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreStats {
+    /// Database file size in bytes on disk (`0` if metadata cannot be read).
+    pub file_bytes: u64,
+    /// Total device rows stored (paired and discovered).
+    pub device_count: usize,
+    /// Devices with a cryptographic certificate pin.
+    pub paired_count: usize,
+    /// Total plugin override rows (global and per-device).
+    pub plugin_override_count: usize,
+    /// Total key-value setting rows.
+    pub setting_count: usize,
+    /// Whether a daemon identity record is present.
+    pub has_identity: bool,
+}
+
+/// Default file-size threshold (`2 MiB`) above which startup opens compact the
+/// embedded database in place to reclaim freelist pages.
+pub const AUTO_COMPACT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Embedded `redb` page cache budget (`512 KiB` instead of `redb`'s `1 GiB`
 /// default) to keep resident memory minimal for small device/plugin tables.
 const STORE_CACHE_BYTES: usize = 512 * 1024;
@@ -187,6 +209,7 @@ const STORE_CACHE_BYTES: usize = 512 * 1024;
 /// Embedded state.
 pub struct Store {
     database: Database,
+    path: PathBuf,
 }
 
 impl Store {
@@ -196,12 +219,101 @@ impl Store {
     ///
     /// Fails when the database cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
         let database = Database::builder()
             .set_cache_size(STORE_CACHE_BYTES)
-            .create(path)?;
-        let store = Self { database };
+            .create(&path)?;
+        let store = Self { database, path };
         store.initialize()?;
         Ok(store)
+    }
+
+    /// Open or create a database file and compact it in place when its current
+    /// on-disk size exceeds `compact_threshold_bytes`.
+    ///
+    /// Returns `(store, compacted)` where `compacted` is `true` when the file
+    /// exceeded the threshold and `redb` reclaimed unused pages.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be opened, initialized, or compacted.
+    pub fn open_with_auto_compact(
+        path: impl AsRef<Path>,
+        compact_threshold_bytes: u64,
+    ) -> Result<(Self, bool)> {
+        let mut store = Self::open(path)?;
+        let file_bytes = std::fs::metadata(&store.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if file_bytes > compact_threshold_bytes {
+            let compacted = store.compact()?;
+            return Ok((store, compacted));
+        }
+        Ok((store, false))
+    }
+
+    /// Return the path to the backing `redb` database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read compact database statistics in one `redb` read transaction.
+    ///
+    /// No private keys, certificate bytes, or peer secrets are included.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read transaction or table scan fails.
+    pub fn stats(&self) -> Result<StoreStats> {
+        let read = self.database.begin_read()?;
+        let mut device_count = 0usize;
+        let mut paired_count = 0usize;
+        {
+            let table = read.open_table(DEVICES)?;
+            for entry in table.iter()? {
+                let (_, value) = entry?;
+                let device: DeviceRecord = serde_json::from_slice(value.value())?;
+                device_count += 1;
+                if device.certificate_fingerprint.is_some() {
+                    paired_count += 1;
+                }
+            }
+        }
+        let plugin_override_count = {
+            let table = read.open_table(PLUGIN_STATE)?;
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                let _ = entry?;
+                count += 1;
+            }
+            count
+        };
+        let setting_count = {
+            let table = read.open_table(SETTINGS)?;
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                let _ = entry?;
+                count += 1;
+            }
+            count
+        };
+        let has_identity = {
+            let table = read.open_table(IDENTITY)?;
+            let present = table.get(&1u8)?.is_some();
+            present
+        };
+        let file_bytes = std::fs::metadata(&self.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Ok(StoreStats {
+            file_bytes,
+            device_count,
+            paired_count,
+            plugin_override_count,
+            setting_count,
+            has_identity,
+        })
     }
 
     /// Reclaim unused database pages in place when no other transaction holds
@@ -1538,6 +1650,74 @@ mod tests {
         writer.join().unwrap();
         for reader in readers {
             reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stats_reports_counts_and_file_size_in_one_txn() {
+        let (_directory, store) = test_store();
+        let initial = store.stats().unwrap();
+        assert!(initial.file_bytes > 0);
+        assert_eq!(initial.device_count, 0);
+        assert_eq!(initial.paired_count, 0);
+        assert_eq!(initial.plugin_override_count, 0);
+        assert_eq!(initial.setting_count, 0);
+        assert!(!initial.has_identity);
+
+        store.upsert_device(&device("paired-1", "Phone")).unwrap();
+        store.set_trusted("paired-1", Some([0x11; 32])).unwrap();
+        store
+            .upsert_device(&device("unpaired-1", "Tablet"))
+            .unwrap();
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store.set_plugin_enabled("paired-1", "ping", true).unwrap();
+        store.set_setting("device_name", "Workstation").unwrap();
+        store.set_identity(&identity_record()).unwrap();
+
+        let stats = store.stats().unwrap();
+        assert!(stats.file_bytes > 0);
+        assert_eq!(stats.device_count, 2);
+        assert_eq!(stats.paired_count, 1);
+        assert_eq!(stats.plugin_override_count, 2);
+        assert_eq!(stats.setting_count, 1);
+        assert!(stats.has_identity);
+    }
+
+    #[test]
+    fn open_with_auto_compact_respects_threshold_and_preserves_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_device(&device("keep-me", "Phone")).unwrap();
+            store.set_trusted("keep-me", Some([0x22; 32])).unwrap();
+            for idx in 0..40 {
+                let key = format!("temp-{idx:03}");
+                store.set_setting(&key, "padding-bytes-0123456789").unwrap();
+            }
+            for idx in 0..40 {
+                let key = format!("temp-{idx:03}");
+                store.set_setting(&key, None).unwrap();
+            }
+        }
+
+        // High threshold skips compaction cleanly.
+        {
+            let (store, compacted) =
+                Store::open_with_auto_compact(&path, u64::MAX).expect("open high threshold");
+            assert!(!compacted);
+            assert_eq!(store.stats().unwrap().paired_count, 1);
+        }
+
+        // Low threshold invokes compaction without losing persisted records.
+        {
+            let (store, _compacted) =
+                Store::open_with_auto_compact(&path, 1).expect("open low threshold");
+            let stats = store.stats().unwrap();
+            assert_eq!(stats.device_count, 1);
+            assert_eq!(stats.paired_count, 1);
+            assert_eq!(stats.setting_count, 0);
+            assert_eq!(store.device("keep-me").unwrap().unwrap().name, "Phone");
         }
     }
 }

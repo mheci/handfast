@@ -197,20 +197,25 @@ struct IoBufferPool {
 }
 
 impl IoBufferPool {
-    fn checkout(&self, len: usize) -> Vec<u8> {
-        if let Ok(mut guard) = self.slabs.lock() {
+    fn checkout(&self, len: usize) -> PooledBuffer<'_> {
+        let buf = if let Ok(mut guard) = self.slabs.lock() {
             if let Some(mut buf) = guard.pop() {
                 if buf.len() != len {
                     buf.resize(len, 0);
                 }
-                return buf;
+                Some(buf)
+            } else {
+                None
             }
+        } else {
+            None
         }
-        vec![0u8; len]
+        .unwrap_or_else(|| vec![0u8; len]);
+        PooledBuffer { pool: self, buf }
     }
 
     fn recycle(&self, buf: Vec<u8>) {
-        if buf.capacity() > STREAM_FAST_BUFFER * 2 {
+        if buf.is_empty() || buf.capacity() > STREAM_FAST_BUFFER * 2 {
             return;
         }
         if let Ok(mut guard) = self.slabs.lock() {
@@ -218,6 +223,33 @@ impl IoBufferPool {
                 guard.push(buf);
             }
         }
+    }
+}
+
+/// RAII checkout guard that returns its 256 KiB I/O slab to [`IoBufferPool`]
+/// even when a transfer future is cancelled (dropped mid-`.await`).
+struct PooledBuffer<'a> {
+    pool: &'a IoBufferPool,
+    buf: Vec<u8>,
+}
+
+impl std::ops::Deref for PooledBuffer<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for PooledBuffer<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuffer<'_> {
+    fn drop(&mut self) {
+        self.pool.recycle(std::mem::take(&mut self.buf));
     }
 }
 
@@ -677,25 +709,19 @@ async fn write_source(
     let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
     let mut written = 0u64;
-    let loop_result: Result<(), PayloadError> = async {
-        loop {
-            let read = poll_once_or_timeout(limits.io_timeout, reader.read(&mut buffer))
-                .await
-                .map_err(|()| PayloadError::Timeout("payload source read"))??;
-            if read == 0 {
-                break;
-            }
-            poll_once_or_timeout(limits.io_timeout, stream.write_all(&buffer[..read]))
-                .await
-                .map_err(|()| PayloadError::Timeout("payload write"))??;
-            written += read as u64;
-            progress.update(written);
+    loop {
+        let read = poll_once_or_timeout(limits.io_timeout, reader.read(&mut buffer))
+            .await
+            .map_err(|()| PayloadError::Timeout("payload source read"))??;
+        if read == 0 {
+            break;
         }
-        Ok(())
+        poll_once_or_timeout(limits.io_timeout, stream.write_all(&buffer[..read]))
+            .await
+            .map_err(|()| PayloadError::Timeout("payload write"))??;
+        written += read as u64;
+        progress.update(written);
     }
-    .await;
-    buffers.recycle(buffer);
-    loop_result?;
     progress.finish(written).await;
     poll_once_or_timeout(limits.io_timeout, stream.shutdown())
         .await
@@ -722,26 +748,20 @@ async fn read_payload(
     let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
     let mut total = 0u64;
-    let loop_result: Result<(), PayloadError> = async {
-        loop {
-            let read = poll_once_or_timeout(limits.io_timeout, stream.read(&mut buffer))
-                .await
-                .map_err(|()| PayloadError::Timeout("payload read"))??;
-            if read == 0 {
-                break;
-            }
-            total += read as u64;
-            if total > cap {
-                return Err(PayloadError::TooLarge(cap));
-            }
-            sink.write_all(&buffer[..read]).await?;
-            progress.update(total);
+    loop {
+        let read = poll_once_or_timeout(limits.io_timeout, stream.read(&mut buffer))
+            .await
+            .map_err(|()| PayloadError::Timeout("payload read"))??;
+        if read == 0 {
+            break;
         }
-        Ok(())
+        total += read as u64;
+        if total > cap {
+            return Err(PayloadError::TooLarge(cap));
+        }
+        sink.write_all(&buffer[..read]).await?;
+        progress.update(total);
     }
-    .await;
-    buffers.recycle(buffer);
-    loop_result?;
     progress.finish(total).await;
     sink.flush().await?;
     match offer.size {
@@ -806,5 +826,17 @@ mod tests {
             Some(1024),
             "the exact final byte count arrives after the drain"
         );
+    }
+
+    #[test]
+    fn pooled_buffer_recycles_slab_on_drop() {
+        let pool = IoBufferPool::default();
+        let ptr_before = {
+            let mut guard = pool.checkout(STREAM_FAST_BUFFER);
+            guard[0] = 0xAA;
+            guard.as_ptr()
+        };
+        let reused = pool.checkout(STREAM_FAST_BUFFER);
+        assert_eq!(reused.as_ptr(), ptr_before);
     }
 }

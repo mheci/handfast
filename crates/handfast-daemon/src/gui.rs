@@ -1295,6 +1295,8 @@ mod tests {
                 transfer_id: 7,
                 bytes: 1024,
                 total: Some(4096),
+                filename: Some("photo.jpg".to_string()),
+                direction: Some("inbound".to_string()),
             }],
             truncated: false,
         }
@@ -1336,6 +1338,8 @@ mod tests {
                 can_go_next: true,
                 can_go_previous: true,
                 can_seek: true,
+                loop_status: None,
+                shuffle: None,
             }],
             sinks: vec![RemoteSinkTelemetry {
                 name: "speaker".to_string(),

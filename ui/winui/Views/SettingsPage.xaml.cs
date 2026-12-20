@@ -16,6 +16,8 @@ namespace Handfast.WinUI.Views;
 
 public sealed partial class SettingsPage : Page
 {
+    private sealed record LogLineItem(string RawLine, Brush Foreground);
+
     private readonly AppController _controller = App.Controller;
     private readonly RevisionGate _runCmdGate = new();
     private readonly RevisionGate _appsGate = new();
@@ -85,8 +87,8 @@ public sealed partial class SettingsPage : Page
 
         LayoutPreferenceSliders();
 
-        // Logs header & filter bar reflow below 740px
-        if (width < 740)
+        // Logs header & filter bar reflow below 820px
+        if (width < 820)
         {
             Grid.SetRow(LogsTitlePanel, 0);
             Grid.SetColumn(LogsTitlePanel, 0);
@@ -591,16 +593,20 @@ public sealed partial class SettingsPage : Page
         }
 
         _visibleLogRawLines.Clear();
-        LogEntriesPanel.Children.Clear();
 
         if (filtered.Count == 0)
         {
-            LogEntriesPanel.Children.Add(FluentCardBuilder.CaptionText(
-                logSnap.Entries.Count == 0
-                    ? "No log entries recorded in handfast.log yet."
-                    : "No log lines match the active level or search filter."));
+            EmptyLogNoticeText.Text = logSnap.Entries.Count == 0
+                ? "No log entries recorded in handfast.log yet."
+                : "No log lines match the active level or search filter.";
+            EmptyLogNoticeText.Visibility = Visibility.Visible;
+            LogEntriesListView.Visibility = Visibility.Collapsed;
+            LogEntriesListView.ItemsSource = null;
             return;
         }
+
+        EmptyLogNoticeText.Visibility = Visibility.Collapsed;
+        LogEntriesListView.Visibility = Visibility.Visible;
 
         Brush errBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Danger, ActualTheme).Foreground);
         Brush warnBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Warning, ActualTheme).Foreground);
@@ -608,6 +614,7 @@ public sealed partial class SettingsPage : Page
         Brush mutedBrush = SemanticPalette.Brush(SemanticPalette.Resolve(StatusTone.Neutral, ActualTheme).Foreground);
         Brush primaryBrush = SemanticPalette.PrimaryTextBrush(ActualTheme);
 
+        var items = new List<LogLineItem>(filtered.Count);
         foreach (LogEntry entry in filtered)
         {
             string rawLine = !string.IsNullOrWhiteSpace(entry.Raw)
@@ -624,18 +631,54 @@ public sealed partial class SettingsPage : Page
                 _ => infoBrush,
             };
 
-            TextBlock lineText = FluentCardBuilder.MonoText(rawLine, wrap: false);
-            lineText.Foreground = fg;
-            LogEntriesPanel.Children.Add(lineText);
+            items.Add(new LogLineItem(rawLine, fg));
         }
 
-        if (_controller.LogAutoScroll)
+        LogEntriesListView.ItemsSource = items;
+
+        if (_controller.LogAutoScroll && items.Count > 0)
         {
+            LogLineItem tail = items[^1];
             DispatcherQueue.TryEnqueue(() =>
             {
-                LogScrollViewer.ChangeView(null, LogScrollViewer.ScrollableHeight, null, disableAnimation: true);
+                LogEntriesListView.ScrollIntoView(tail);
             });
         }
+    }
+
+    private void OnLogContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue)
+        {
+            if (args.ItemContainer.Content is TextBlock recycled)
+            {
+                recycled.Text = string.Empty;
+            }
+            return;
+        }
+
+        if (args.Item is not LogLineItem line)
+        {
+            return;
+        }
+
+        args.ItemContainer.MinHeight = 20;
+        args.ItemContainer.Padding = new Thickness(2, 1, 2, 1);
+        args.ItemContainer.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+
+        if (args.ItemContainer.Content is TextBlock existing)
+        {
+            existing.Text = line.RawLine;
+            existing.Foreground = line.Foreground;
+        }
+        else
+        {
+            TextBlock lineText = FluentCardBuilder.MonoText(line.RawLine, wrap: false);
+            lineText.Foreground = line.Foreground;
+            args.ItemContainer.Content = lineText;
+        }
+
+        args.Handled = true;
     }
 
     // -----------------------------------------------------------------------
@@ -926,6 +969,9 @@ public sealed partial class SettingsPage : Page
     private void OnRefreshLogsClicked(object sender, RoutedEventArgs e) =>
         _ = _controller.RefreshLogsAsync();
 
+    private void OnCopyRedactedDiagnosticsClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.CopyRedactedDiagnosticsAsync();
+
     private void OnCopyVisibleLogsClicked(object sender, RoutedEventArgs e)
     {
         if (_visibleLogRawLines.Count == 0)
@@ -976,9 +1022,10 @@ public sealed partial class SettingsPage : Page
     private void OnLogAutoScrollClicked(object sender, RoutedEventArgs e)
     {
         _controller.LogAutoScroll = LogAutoScrollCheck.IsChecked == true;
-        if (_controller.LogAutoScroll)
+        if (_controller.LogAutoScroll
+            && LogEntriesListView.ItemsSource is IReadOnlyList<LogLineItem> { Count: > 0 } items)
         {
-            LogScrollViewer.ChangeView(null, LogScrollViewer.ScrollableHeight, null, disableAnimation: true);
+            LogEntriesListView.ScrollIntoView(items[^1]);
         }
     }
 }

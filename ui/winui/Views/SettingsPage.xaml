@@ -340,9 +340,15 @@
 
                     <StackPanel x:Name="ServiceButtonsPanel" Spacing="8">
                         <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button Content="Enable Logon Autostart" Style="{StaticResource AccentButtonStyle}" Click="OnInstallServiceClicked" />
-                            <Button Content="Disable Logon Autostart" Click="OnUninstallServiceClicked" />
+                            <Button Content="Enable Logon Autostart" AutomationProperties.Name="Enable Windows logon autostart" Style="{StaticResource AccentButtonStyle}" Click="OnInstallServiceClicked" />
+                            <Button Content="Disable Logon Autostart" AutomationProperties.Name="Disable Windows logon autostart" Click="OnUninstallServiceClicked" />
                         </StackPanel>
+                        <Button
+                            x:Name="CopyDiagnosticsBtn"
+                            Content="Copy Redacted Diagnostics"
+                            AutomationProperties.Name="Copy privacy-redacted diagnostics report to clipboard"
+                            ToolTipService.ToolTip="Generate and copy a Markdown diagnostics report with all device IDs, fingerprints, IPs, secrets, and paths scrubbed"
+                            Click="OnCopyRedactedDiagnosticsClicked" />
                         <Button
                             x:Name="CopyFirewallBtn"
                             Content="Copy Administrator Firewall Commands"
@@ -410,10 +416,11 @@
                             <TextBlock Text="Diagnostics &amp; Live Logs (handfast.log)" Style="{StaticResource CardTitleTextStyle}" />
                             <TextBlock x:Name="LogMetaSubtitle" Text="Bounded 64 KiB / 400-line log tail" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
-                        <StackPanel x:Name="LogsActionButtonsPanel" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <Button Content="Reload Log" Click="OnRefreshLogsClicked" />
-                            <Button Content="Copy Visible" Click="OnCopyVisibleLogsClicked" />
-                            <Button Content="Open Data Folder" Click="OnOpenDataFolderClicked" />
+                        <StackPanel x:Name="LogsActionButtonsPanel" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button Content="Reload" Padding="10,4" AutomationProperties.Name="Reload daemon log tail" Click="OnRefreshLogsClicked" />
+                            <Button Content="Copy Logs" Padding="10,4" AutomationProperties.Name="Copy visible log lines" Click="OnCopyVisibleLogsClicked" />
+                            <Button Content="Copy Diagnostics" Padding="10,4" AutomationProperties.Name="Copy privacy-redacted diagnostics report" Click="OnCopyRedactedDiagnosticsClicked" />
+                            <Button Content="Data Folder" Padding="10,4" AutomationProperties.Name="Open Handfast data folder" Click="OnOpenDataFolderClicked" />
                         </StackPanel>
                     </Grid>
 
@@ -453,13 +460,22 @@
                     </Grid>
 
                     <Border Style="{StaticResource CodeBoxBorderStyle}" Padding="10,8">
-                        <ScrollViewer
-                            x:Name="LogScrollViewer"
-                            Height="260"
-                            VerticalScrollBarVisibility="Auto"
-                            HorizontalScrollBarVisibility="Auto">
-                            <StackPanel x:Name="LogEntriesPanel" Spacing="3" />
-                        </ScrollViewer>
+                        <Grid>
+                            <TextBlock
+                                x:Name="EmptyLogNoticeText"
+                                Text="No log entries recorded in handfast.log yet."
+                                Style="{StaticResource CaptionSecondaryTextStyle}"
+                                Visibility="Collapsed" />
+                            <ListView
+                                x:Name="LogEntriesListView"
+                                AutomationProperties.Name="Live daemon log entries"
+                                Height="260"
+                                SelectionMode="None"
+                                IsItemClickEnabled="False"
+                                ScrollViewer.HorizontalScrollMode="Enabled"
+                                ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                ContainerContentChanging="OnLogContainerContentChanging" />
+                        </Grid>
                     </Border>
                 </StackPanel>
             </Border>

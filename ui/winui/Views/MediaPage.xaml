@@ -73,11 +73,14 @@
                             </Grid>
 
                             <StackPanel x:Name="MprisTimelinePanel" Spacing="4">
-                                <ProgressBar
-                                    x:Name="MprisProgressBar"
-                                    AutomationProperties.Name="Media track playback progress"
+                                <Slider
+                                    x:Name="MprisPositionSlider"
+                                    AutomationProperties.Name="Media track playback position"
+                                    ToolTipService.ToolTip="Drag to seek playback position"
                                     Minimum="0"
-                                    Maximum="100" />
+                                    Maximum="1000"
+                                    StepFrequency="1"
+                                    IsThumbToolTipEnabled="False" />
                                 <TextBlock x:Name="MprisTimeText" Style="{StaticResource MonoTextStyle}" HorizontalAlignment="Right" FontSize="11.5" />
                             </StackPanel>
 
@@ -98,6 +101,8 @@
                                     <Button x:Name="MprisStopBtn" Content="Stop" AutomationProperties.Name="Stop playback" ToolTipService.ToolTip="Stop playback" Click="OnMprisStopClicked" />
                                     <Button x:Name="MprisFwdBtn" Content="+10s" AutomationProperties.Name="Forward 10 seconds" ToolTipService.ToolTip="Seek forward 10 seconds" Click="OnMprisFwdClicked" />
                                     <Button x:Name="MprisNextBtn" Content="Next" AutomationProperties.Name="Next track" ToolTipService.ToolTip="Next track" Click="OnMprisNextClicked" />
+                                    <ToggleButton x:Name="MprisShuffleBtn" Content="Shuffle" AutomationProperties.Name="Toggle shuffle playback" ToolTipService.ToolTip="Toggle shuffle mode" Click="OnMprisShuffleClicked" />
+                                    <Button x:Name="MprisLoopBtn" Content="Loop: Off" AutomationProperties.Name="Cycle repeat loop mode" ToolTipService.ToolTip="Cycle loop mode (Off, All, One)" Click="OnMprisLoopClicked" />
                                 </StackPanel>
 
                                 <StackPanel x:Name="MprisVolumePanel" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
@@ -252,13 +257,13 @@
                             Text="No contacts synced yet. Click 'Sync Contacts' to pull contacts from your device."
                             Style="{StaticResource CaptionSecondaryTextStyle}" />
 
-                        <ScrollViewer
+                        <ListView
+                            x:Name="ContactsListView"
+                            AutomationProperties.Name="Synchronized contacts list"
                             MaxHeight="340"
-                            HorizontalScrollMode="Disabled"
-                            HorizontalScrollBarVisibility="Disabled"
-                            VerticalScrollBarVisibility="Auto">
-                            <StackPanel x:Name="ContactsListPanel" Spacing="8" />
-                        </ScrollViewer>
+                            SelectionMode="None"
+                            IsItemClickEnabled="False"
+                            ContainerContentChanging="OnContactContainerContentChanging" />
                     </StackPanel>
                 </Border>
             </StackPanel>

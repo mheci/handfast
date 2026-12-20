@@ -3,7 +3,6 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 
 namespace Handfast.WinUI.Interop;
@@ -359,7 +358,7 @@ public static class HandfastBridge
 
     public static Task PluginActionAsync(
         string deviceId,
-        JsonNode action,
+        PluginActionPayload action,
         string? dataDir = null,
         CancellationToken ct = default) =>
         RunAsync(() =>
@@ -374,6 +373,26 @@ public static class HandfastBridge
                     w.WriteString("device_id"u8, s.DeviceId);
                     w.WritePropertyName("action"u8);
                     s.Action.WriteTo(w);
+                    w.WriteEndObject();
+                });
+        }, ct);
+
+    public static Task CancelTransferAsync(
+        string deviceId,
+        ulong transferId,
+        string? dataDir = null,
+        CancellationToken ct = default) =>
+        RunAsync(() =>
+        {
+            CallBridgeAck(
+                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, TransferId: transferId),
+                static (w, s) =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("op"u8, "cancel_transfer"u8);
+                    w.WriteString("data_dir"u8, s.Dir);
+                    w.WriteString("device_id"u8, s.DeviceId);
+                    w.WriteNumber("transfer_id"u8, s.TransferId);
                     w.WriteEndObject();
                 });
         }, ct);
@@ -611,6 +630,20 @@ public static class HandfastBridge
                 BridgeJsonContext.Default.UpdateApplyEnvelope),
             ct);
 
+    public static Task<DoctorReport> RunDoctorAsync(string? dataDir = null, CancellationToken ct = default) =>
+        RunAsync(() =>
+            CallBridge(
+                EffectiveDataDir(dataDir),
+                static (w, dir) =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("op"u8, "run_doctor"u8);
+                    w.WriteString("data_dir"u8, dir);
+                    w.WriteEndObject();
+                },
+                BridgeJsonContext.Default.DoctorReportEnvelope),
+            ct);
+
     public static Task WriteBrandIcoAsync(string path, string? dataDir = null, CancellationToken ct = default) =>
         RunAsync(() =>
         {
@@ -638,6 +671,10 @@ public static class HandfastBridge
     public static GuiSnapshotResult ParseGuiSnapshotEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
         UnwrapEnvelope(
             JsonSerializer.Deserialize(utf8Envelope, BridgeJsonContext.Default.GuiSnapshotEnvelope));
+
+    public static DoctorReport ParseDoctorReportEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
+        UnwrapEnvelope(
+            JsonSerializer.Deserialize(utf8Envelope, BridgeJsonContext.Default.DoctorReportEnvelope));
 
     /// <summary>
     /// Zero-heap-allocation <see cref="Utf8JsonReader"/> fast path for conditional snapshot polls:
@@ -900,6 +937,27 @@ public static class HandfastBridge
         try
         {
             WriteGuiSnapshotIfChangedRequestJson(writer, dataDir, sinceRevision);
+            writer.Flush();
+            return buffer.WrittenCount;
+        }
+        finally
+        {
+            ReturnThreadWriter(buffer, scrub: false);
+        }
+    }
+
+    public static int FormatPluginActionRequestUtf8(string dataDir, string deviceId, PluginActionPayload action)
+    {
+        (ArrayBufferWriter<byte> buffer, Utf8JsonWriter writer) = RentThreadWriter();
+        try
+        {
+            writer.WriteStartObject();
+            writer.WriteString("op"u8, "plugin_action"u8);
+            writer.WriteString("data_dir"u8, dataDir);
+            writer.WriteString("device_id"u8, deviceId);
+            writer.WritePropertyName("action"u8);
+            action.WriteTo(writer);
+            writer.WriteEndObject();
             writer.Flush();
             return buffer.WrittenCount;
         }

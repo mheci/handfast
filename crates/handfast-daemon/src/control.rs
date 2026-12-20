@@ -139,6 +139,13 @@ pub enum ControlRequest {
         /// Connected paired device ID.
         device_id: DeviceId,
     },
+    /// Cancel an active or queued inbound or outbound file transfer.
+    CancelTransfer {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Transfer identifier reported in [`TransferSummary::transfer_id`].
+        transfer_id: u64,
+    },
 }
 
 /// One response on the local control channel.
@@ -199,6 +206,11 @@ pub enum ControlResponse {
     SftpCredentials {
         /// Ephemeral SFTP session credentials (or `None` when not mounted).
         credentials: Option<SftpCredentials>,
+    },
+    /// Result of [`ControlRequest::CancelTransfer`].
+    TransferCancelled {
+        /// `true` when an active or queued transfer matched `transfer_id` and was cancelled.
+        cancelled: bool,
     },
     /// The request failed. The message is safe to print.
     Err {
@@ -299,6 +311,12 @@ pub struct TransferSummary {
     pub bytes: u64,
     /// Declared total, or `None` when the peer sent no size.
     pub total: Option<u64>,
+    /// Sanitized file basename being transferred, when known.
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Transfer direction (`"inbound"` or `"outbound"`), when known.
+    #[serde(default)]
+    pub direction: Option<String>,
 }
 
 /// One allowlisted RunCommand entry stored in `plugins.toml`.
@@ -468,6 +486,15 @@ pub enum DaemonCommand {
     GetSftpCredentials {
         /// Connected paired device ID.
         device_id: DeviceId,
+        /// Reply sender.
+        reply: oneshot::Sender<ControlResponse>,
+    },
+    /// Cancel an active or queued transfer on a connected device session.
+    CancelTransfer {
+        /// Connected paired device ID.
+        device_id: DeviceId,
+        /// Transfer identifier to cancel.
+        transfer_id: u64,
         /// Reply sender.
         reply: oneshot::Sender<ControlResponse>,
     },
@@ -1098,6 +1125,32 @@ impl ControlClient {
             )),
         }
     }
+
+    /// Cancel an active or queued inbound or outbound file transfer.
+    ///
+    /// Returns `Ok(true)` when a matching transfer was found and cancelled,
+    /// or `Ok(false)` if the transfer had already completed or was unknown.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no daemon answers or the device is not connected.
+    pub fn cancel_transfer(
+        &self,
+        device_id: &DeviceId,
+        transfer_id: u64,
+    ) -> Result<bool, ControlError> {
+        let request = ControlRequest::CancelTransfer {
+            device_id: device_id.clone(),
+            transfer_id,
+        };
+        match self.request(&request)? {
+            ControlResponse::TransferCancelled { cancelled } => Ok(cancelled),
+            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
+            _ => Err(ControlError::Remote(
+                "unexpected control response".to_string(),
+            )),
+        }
+    }
 }
 
 /// Per-`data_dir` warm pool of reusable [`ControlClient`] instances.
@@ -1335,7 +1388,8 @@ where
         | ControlRequest::SetGlobalPluginEnabled { .. }
         | ControlRequest::SetDevicePluginEnabled { .. }
         | ControlRequest::SaveConfig { .. }
-        | ControlRequest::GetSftpCredentials { .. } => Some(CONTROL_IO_TIMEOUT),
+        | ControlRequest::GetSftpCredentials { .. }
+        | ControlRequest::CancelTransfer { .. } => Some(CONTROL_IO_TIMEOUT),
     };
     read_frame_into(stream, reply_limit, read_buf).await?;
     Ok(serde_json::from_slice(read_buf)?)
@@ -1476,6 +1530,14 @@ async fn dispatch(
         ControlRequest::GetSftpCredentials { device_id } => {
             DaemonCommand::GetSftpCredentials { device_id, reply }
         }
+        ControlRequest::CancelTransfer {
+            device_id,
+            transfer_id,
+        } => DaemonCommand::CancelTransfer {
+            device_id,
+            transfer_id,
+            reply,
+        },
     };
     if commands.send(command).await.is_err() {
         return ControlResponse::Err {
@@ -1870,6 +1932,8 @@ mod tests {
                 transfer_id: 7,
                 bytes: 1024,
                 total: Some(4096),
+                filename: Some("photo.jpg".to_string()),
+                direction: Some("inbound".to_string()),
             }],
             truncated: false,
         }

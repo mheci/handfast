@@ -1,7 +1,7 @@
 //! Find this device plugin.
 
 use async_trait::async_trait;
-use handfast_desktop::Notification;
+use handfast_desktop::{Notification, Urgency};
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
@@ -88,8 +88,10 @@ impl Plugin for FindThisDevicePlugin {
                 message: "find this device request without a notifications adapter".to_string(),
             }));
         };
+        let mut notification = Notification::new("Handfast", TITLE, message);
+        notification.urgency = Urgency::Critical;
         notifier
-            .notify(&Notification::new("Handfast", TITLE, message))
+            .notify(&notification)
             .await
             .map_err(|error| PluginError::Backend(error.to_string()))?;
 
@@ -149,14 +151,13 @@ mod tests {
         let packet = Packet::empty(types::FINDMYPHONE_REQUEST).unwrap();
         let output = run(&mock.desktop(), &packet).await;
 
-        assert_eq!(
-            mock.notifications(),
-            vec![Notification::new(
-                "Handfast",
-                "Find this device",
-                "Test is asking you to find this device"
-            )]
+        let mut expected = Notification::new(
+            "Handfast",
+            "Find this device",
+            "Test is asking you to find this device",
         );
+        expected.urgency = Urgency::Critical;
+        assert_eq!(mock.notifications(), vec![expected]);
         assert_eq!(
             output.events,
             vec![PluginEvent::Log {

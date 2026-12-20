@@ -216,6 +216,27 @@ pub enum PluginAction {
         /// Signed seek offset in milliseconds.
         offset_ms: i64,
     },
+    /// Set absolute playback position (`0..=86_400_000` ms) on a remote player (`SetPosition`).
+    MprisSetPosition {
+        /// Remote player name.
+        player: String,
+        /// Target playback position in milliseconds.
+        position_ms: i64,
+    },
+    /// Set MPRIS loop status (`"None"`, `"Track"`, or `"Playlist"`) on a remote player (`loopStatus`).
+    MprisSetLoopStatus {
+        /// Remote player name.
+        player: String,
+        /// Target loop status (`"None"`, `"Track"`, or `"Playlist"`).
+        loop_status: String,
+    },
+    /// Set shuffle mode on a remote player (`shuffle`).
+    MprisSetShuffle {
+        /// Remote player name.
+        player: String,
+        /// Target shuffle flag.
+        shuffle: bool,
+    },
     /// Execute an advertised remote command by key (`kdeconnect.runcommand.request`).
     RemoteCommandRun {
         /// Command key advertised by the peer.
@@ -356,7 +377,10 @@ impl PluginAction {
             | Self::MprisRequestNowPlaying { .. }
             | Self::MprisControl { .. }
             | Self::MprisSetVolume { .. }
-            | Self::MprisSeek { .. } => "mprisremote",
+            | Self::MprisSeek { .. }
+            | Self::MprisSetPosition { .. }
+            | Self::MprisSetLoopStatus { .. }
+            | Self::MprisSetShuffle { .. } => "mprisremote",
             Self::RemoteCommandRun { .. } | Self::RemoteCommandsList => "remotecommands",
             Self::RemoteVolumeSet { .. }
             | Self::RemoteVolumeMute { .. }

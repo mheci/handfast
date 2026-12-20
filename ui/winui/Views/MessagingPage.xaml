@@ -128,11 +128,13 @@
                             <TextBox
                                 x:Name="SmsBodyBox"
                                 AutomationProperties.Name="SMS message body"
+                                ToolTipService.ToolTip="Write a message (Ctrl+Enter to send)"
                                 AcceptsReturn="True"
                                 TextWrapping="Wrap"
                                 MinHeight="72"
                                 MaxHeight="140"
-                                PlaceholderText="Write a message..."
+                                PlaceholderText="Write a message... (Ctrl+Enter to send)"
+                                PreviewKeyDown="OnSmsBodyPreviewKeyDown"
                                 TextChanged="OnSmsComposeChanged" />
 
                             <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
@@ -180,13 +182,13 @@
                                     Text="No cached conversations. Click 'Sync SMS Threads' above to pull threads from your phone."
                                     Style="{StaticResource CaptionSecondaryTextStyle}" />
 
-                                <ScrollViewer
+                                <ListView
+                                    x:Name="ThreadsListView"
+                                    AutomationProperties.Name="SMS conversations list"
                                     MaxHeight="420"
-                                    HorizontalScrollMode="Disabled"
-                                    HorizontalScrollBarVisibility="Disabled"
-                                    VerticalScrollBarVisibility="Auto">
-                                    <StackPanel x:Name="ThreadsListPanel" Spacing="6" />
-                                </ScrollViewer>
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="False"
+                                    ContainerContentChanging="OnThreadContainerContentChanging" />
                             </StackPanel>
                         </Border>
 

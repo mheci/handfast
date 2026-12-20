@@ -6,7 +6,7 @@
 //! daemon event loop owns the session map; the manager never sees a
 //! `DeviceHost`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use handfast_runtime::{
     Registry, SftpCredentials, Transfer,
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -107,6 +107,26 @@ pub enum DaemonEvent {
         device_id: DeviceId,
         /// Prompt generation, so a stale outcome cannot clear a newer prompt.
         token: u64,
+    },
+    /// Metadata for an active inbound or outbound transfer (for GUI progress and cancellation).
+    TransferStarted {
+        /// Device that owns the transfer.
+        device_id: DeviceId,
+        /// Transfer identifier assigned by the session.
+        transfer_id: u64,
+        /// Sanitized basename of the file being transferred, when known.
+        filename: Option<String>,
+        /// Direction (`"inbound"` or `"outbound"`).
+        direction: &'static str,
+        /// Declared total byte length, when known.
+        total: Option<u64>,
+    },
+    /// An active transfer completed, failed, or was cancelled.
+    TransferFinished {
+        /// Device that owns the transfer.
+        device_id: DeviceId,
+        /// Transfer identifier assigned by the session.
+        transfer_id: u64,
     },
 }
 
@@ -552,6 +572,30 @@ impl SessionHandle {
             .map_err(|_| SessionError::Closed.to_string())?
     }
 
+    /// Cancel an active or queued inbound or outbound transfer by `transfer_id`.
+    ///
+    /// Returns `Ok(true)` when a matching transfer was cancelled, `Ok(false)` when
+    /// no matching transfer was active or queued.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session queue is full or the session has closed.
+    pub async fn cancel_transfer(&self, transfer_id: u64) -> Result<bool, String> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(
+            self.delivery_timeout,
+            self.tx
+                .send(SessionInput::CancelTransfer { transfer_id, reply }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
+            Err(_) => return Err(SessionError::Full.to_string()),
+        }
+        reply_rx.await.map_err(|_| SessionError::Closed.to_string())
+    }
+
     /// Stop the session. `on_disconnect` runs before the task exits.
     pub fn stop(&self, reason: String) {
         self.stop_tx.send_replace(Some(reason));
@@ -593,6 +637,8 @@ pub enum TransferError {
     Session(SessionError),
     /// The session has no files adapter.
     Unavailable(&'static str),
+    /// The user cancelled the transfer before completion.
+    Cancelled,
 }
 
 impl std::fmt::Display for TransferError {
@@ -604,6 +650,7 @@ impl std::fmt::Display for TransferError {
             Self::Net(error) => write!(formatter, "link: {error}"),
             Self::Session(error) => write!(formatter, "session: {error}"),
             Self::Unavailable(reason) => formatter.write_str(reason),
+            Self::Cancelled => formatter.write_str("transfer cancelled by user"),
         }
     }
 }
@@ -616,7 +663,7 @@ impl std::error::Error for TransferError {
             Self::Proto(error) => Some(error),
             Self::Net(error) => Some(error),
             Self::Session(error) => Some(error),
-            Self::Unavailable(_) => None,
+            Self::Unavailable(_) | Self::Cancelled => None,
         }
     }
 }
@@ -690,6 +737,13 @@ pub enum SessionInput {
         /// Outcome reply.
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Cancel an active or queued transfer on this session.
+    CancelTransfer {
+        /// Transfer identifier to cancel.
+        transfer_id: u64,
+        /// Reply sender returning whether a matching transfer was cancelled.
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// Payload and file adapters for the inbound transfer runner.
@@ -731,9 +785,12 @@ impl Slot {
 }
 
 /// The one active receive for a peer.
-struct ActiveReceive;
+struct ActiveReceive {
+    id: u64,
+    cancel: Option<oneshot::Sender<()>>,
+}
 
-/// Inbound share transfer state for one peer.
+/// Inbound and outbound share transfer state for one peer.
 ///
 /// Slots are ordered by transfer id. Every non-empty slot dials raw TCP at
 /// enqueue; the TLS handshake and the temp file wait for the front slot.
@@ -746,7 +803,9 @@ struct TransferRunner {
     slots: VecDeque<Slot>,
     receives: JoinSet<()>,
     connects: JoinSet<ConnectResult>,
-    sends: JoinSet<()>,
+    connect_aborts: HashMap<u64, AbortHandle>,
+    sends: JoinSet<u64>,
+    send_cancels: HashMap<u64, oneshot::Sender<()>>,
     next_id: u64,
     max_queued_receives: usize,
     #[cfg(test)]
@@ -773,7 +832,9 @@ impl TransferRunner {
             slots: VecDeque::new(),
             receives: JoinSet::new(),
             connects: JoinSet::new(),
+            connect_aborts: HashMap::new(),
             sends: JoinSet::new(),
+            send_cancels: HashMap::new(),
             next_id: 1,
             max_queued_receives,
             #[cfg(test)]
@@ -823,10 +884,11 @@ impl TransferRunner {
                 self.slots.push_back(Slot::Connecting { id, intent });
                 let peer = self.peer.clone();
                 let payloads = Arc::clone(&self.payloads);
-                self.connects.spawn(async move {
+                let abort = self.connects.spawn(async move {
                     let result = payloads.connect(peer, offer).await;
                     (id, result)
                 });
+                self.connect_aborts.insert(id, abort);
             }
             None => self.slots.push_back(Slot::Queued { id, intent }),
         }
@@ -858,23 +920,31 @@ impl TransferRunner {
     }
 
     fn spawn_receive(&mut self, id: u64, intent: Transfer, pending: Option<PendingPayload>) {
-        self.active = Some(ActiveReceive);
-        let files = Arc::clone(&self.files);
-        let payloads = Arc::clone(&self.payloads);
-        let events = self.events.clone();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.active = Some(ActiveReceive {
+            id,
+            cancel: Some(cancel_tx),
+        });
+        let env = TransferTaskEnv {
+            files: Arc::clone(&self.files),
+            payloads: Arc::clone(&self.payloads),
+            events: self.events.clone(),
+        };
         let device_id = self.peer.device_id.clone();
         self.receives.spawn(async move {
-            receive_transfer(id, intent, pending, files, payloads, events, device_id).await;
+            receive_transfer(id, intent, pending, env, device_id, cancel_rx).await;
         });
     }
 
     fn receive_finished(&mut self, joined: Option<Result<(), JoinError>>) {
         if let Some(Err(error)) = joined {
-            tracing::warn!(
-                device_id = %self.peer.device_id,
-                %error,
-                "receive task ended abnormally"
-            );
+            if !error.is_cancelled() {
+                tracing::warn!(
+                    device_id = %self.peer.device_id,
+                    %error,
+                    "receive task ended abnormally"
+                );
+            }
         }
         self.active = None;
     }
@@ -883,6 +953,7 @@ impl TransferRunner {
         let Some(Ok((id, result))) = joined else {
             return;
         };
+        self.connect_aborts.remove(&id);
         let Some(index) = self.slots.iter().position(|slot| slot.id() == id) else {
             return;
         };
@@ -923,26 +994,76 @@ impl TransferRunner {
         link: &LinkHandle,
         reply: oneshot::Sender<Result<TransferOutcome, TransferError>>,
     ) {
-        let files = Arc::clone(&self.files);
-        let payloads = Arc::clone(&self.payloads);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.send_cancels.insert(id, cancel_tx);
+
+        let env = TransferTaskEnv {
+            files: Arc::clone(&self.files),
+            payloads: Arc::clone(&self.payloads),
+            events: self.events.clone(),
+        };
         let peer = self.peer.clone();
         let link = LinkHandle::clone(link);
         self.sends.spawn(async move {
-            let result = outbound_share(files, payloads, peer, path, link).await;
+            let result = outbound_share(id, env, peer, path, link, cancel_rx).await;
             if reply.send(result).is_err() {
                 tracing::debug!("outbound share reply dropped");
             }
+            id
         });
     }
 
-    fn send_finished(&mut self, joined: Option<Result<(), JoinError>>) {
-        if let Some(Err(error)) = joined {
-            tracing::warn!(
-                device_id = %self.peer.device_id,
-                %error,
-                "share task ended abnormally"
-            );
+    fn send_finished(&mut self, joined: Option<Result<u64, JoinError>>) {
+        match joined {
+            Some(Ok(id)) => {
+                self.send_cancels.remove(&id);
+            }
+            Some(Err(error)) if !error.is_cancelled() => {
+                tracing::warn!(
+                    device_id = %self.peer.device_id,
+                    %error,
+                    "share task ended abnormally"
+                );
+            }
+            Some(Err(_)) | None => {}
         }
+    }
+
+    /// Cancel an active or queued inbound or outbound transfer by ID.
+    async fn cancel_transfer(&mut self, transfer_id: u64) -> bool {
+        if let Some(active) = self.active.as_mut() {
+            if active.id == transfer_id {
+                if let Some(cancel_tx) = active.cancel.take() {
+                    let _ = cancel_tx.send(());
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Some(index) = self.slots.iter().position(|slot| slot.id() == transfer_id) {
+            let _ = self.slots.remove(index);
+            if let Some(abort) = self.connect_aborts.remove(&transfer_id) {
+                abort.abort();
+            }
+            emit(
+                &self.events,
+                &self.peer.device_id,
+                PluginEvent::ShareFailed {
+                    transfer_id,
+                    reason: "cancelled by user".to_string(),
+                },
+            )
+            .await;
+            emit_transfer_finished(&self.events, &self.peer.device_id, transfer_id);
+            return true;
+        }
+        if let Some(cancel_tx) = self.send_cancels.remove(&transfer_id) {
+            let _ = cancel_tx.send(());
+            return true;
+        }
+        false
     }
 
     /// Stop every transfer, close held sockets and remove temp files.
@@ -958,6 +1079,8 @@ impl TransferRunner {
         while self.connects.join_next().await.is_some() {}
         self.sends.abort_all();
         while self.sends.join_next().await.is_some() {}
+        self.connect_aborts.clear();
+        self.send_cancels.clear();
         self.slots.clear();
         self.active = None;
     }
@@ -971,7 +1094,7 @@ enum SessionStep {
     Stop(String),
     Receive(Option<Result<(), JoinError>>),
     Connect(Option<ConnectJoin>),
-    Send(Option<Result<(), JoinError>>),
+    Send(Option<Result<u64, JoinError>>),
 }
 
 async fn next_stop(stop: &mut watch::Receiver<Option<String>>) -> String {
@@ -1257,6 +1380,13 @@ async fn handle_input(
                 None => Ok(()),
             });
         }
+        SessionInput::CancelTransfer { transfer_id, reply } => {
+            let cancelled = match runner.as_mut() {
+                Some(runner) => runner.cancel_transfer(transfer_id).await,
+                None => false,
+            };
+            let _ = reply.send(cancelled);
+        }
     }
 }
 
@@ -1306,14 +1436,60 @@ fn emit_progress(events: &mpsc::Sender<DaemonEvent>, device_id: &DeviceId, event
     }
 }
 
-/// Run one outbound share to completion and return its outcome.
-async fn outbound_share(
+fn emit_transfer_started(
+    events: &mpsc::Sender<DaemonEvent>,
+    device_id: &DeviceId,
+    transfer_id: u64,
+    filename: Option<String>,
+    direction: &'static str,
+    total: Option<u64>,
+) {
+    let message = DaemonEvent::TransferStarted {
+        device_id: device_id.clone(),
+        transfer_id,
+        filename,
+        direction,
+        total,
+    };
+    if events.try_send(message).is_err() {
+        tracing::debug!(%device_id, transfer_id, "dropping transfer metadata event for a full queue");
+    }
+}
+
+fn emit_transfer_finished(
+    events: &mpsc::Sender<DaemonEvent>,
+    device_id: &DeviceId,
+    transfer_id: u64,
+) {
+    let message = DaemonEvent::TransferFinished {
+        device_id: device_id.clone(),
+        transfer_id,
+    };
+    if events.try_send(message).is_err() {
+        tracing::debug!(%device_id, transfer_id, "dropping transfer finished event for a full queue");
+    }
+}
+
+struct TransferTaskEnv {
     files: Arc<dyn Files>,
     payloads: Arc<PayloadService>,
+    events: mpsc::Sender<DaemonEvent>,
+}
+
+/// Run one outbound share to completion and return its outcome.
+async fn outbound_share(
+    id: u64,
+    env: TransferTaskEnv,
     peer: PayloadPeer,
     path: PathBuf,
     link: LinkHandle,
+    mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TransferOutcome, TransferError> {
+    let TransferTaskEnv {
+        files,
+        payloads,
+        events,
+    } = env;
     let outgoing = files.open_outgoing(&path).await?;
     let OutgoingFile {
         filename,
@@ -1322,6 +1498,7 @@ async fn outbound_share(
         modified_ms,
         reader,
     } = outgoing;
+    let display_name = filename.clone();
     let file = ShareFile {
         filename: Some(filename),
         size: PayloadSize::Known(size),
@@ -1357,7 +1534,57 @@ async fn outbound_share(
         drop(prepared);
         return Err(TransferError::Net(error));
     }
-    let outcome = prepared.start(None).await?;
+
+    emit_transfer_started(
+        &events,
+        &peer.device_id,
+        id,
+        Some(display_name),
+        "outbound",
+        Some(size),
+    );
+    let (progress_tx, mut progress_rx) = mpsc::channel(PROGRESS_QUEUE);
+    let send = prepared.start(Some(progress_tx));
+    tokio::pin!(send);
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+    let mut progress_open = true;
+    let mut cancel_open = true;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            res = &mut cancel_rx, if cancel_open => match res {
+                Ok(()) => {
+                    emit_transfer_finished(&events, &peer.device_id, id);
+                    return Err(TransferError::Cancelled);
+                }
+                Err(_) => cancel_open = false,
+            },
+            result = &mut send => break result,
+            update = progress_rx.recv(), if progress_open => match update {
+                Some(bytes) => {
+                    if last_emit.elapsed() >= PROGRESS_INTERVAL
+                        || bytes.saturating_sub(last_bytes) >= PROGRESS_BYTES
+                    {
+                        emit_progress(
+                            &events,
+                            &peer.device_id,
+                            PluginEvent::ShareProgress {
+                                transfer_id: id,
+                                bytes,
+                                total: Some(size),
+                            },
+                        );
+                        last_emit = Instant::now();
+                        last_bytes = bytes;
+                    }
+                }
+                None => progress_open = false,
+            },
+        }
+    };
+    emit_transfer_finished(&events, &peer.device_id, id);
+    let outcome = outcome?;
     tracing::debug!(
         device_id = %peer.device_id,
         bytes = outcome.bytes,
@@ -1370,16 +1597,21 @@ async fn receive_transfer(
     id: u64,
     intent: Transfer,
     pending: Option<PendingPayload>,
-    files: Arc<dyn Files>,
-    payloads: Arc<PayloadService>,
-    events: mpsc::Sender<DaemonEvent>,
+    env: TransferTaskEnv,
     device_id: DeviceId,
+    mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    let TransferTaskEnv {
+        files,
+        payloads,
+        events,
+    } = env;
     let Transfer::ReceiveFile {
         filename,
         size,
         offer,
     } = intent;
+    let display_name = filename.clone();
     let declared = match size {
         PayloadSize::Known(bytes) => Some(bytes),
         PayloadSize::Unknown => None,
@@ -1440,18 +1672,29 @@ async fn receive_transfer(
         PayloadSize::Known(bytes) => Some(bytes),
         PayloadSize::Unknown => None,
     });
+    emit_transfer_started(&events, &device_id, id, display_name, "inbound", total);
 
     let (progress_tx, mut progress_rx) = mpsc::channel(PROGRESS_QUEUE);
     let mut last_bytes = 0u64;
+    let mut cancelled_by_user = false;
     let result = {
         let writer = incoming.writer();
         let receive = payloads.receive_pending(pending, writer, Some(progress_tx));
         tokio::pin!(receive);
         let mut last_emit = Instant::now();
         let mut progress_open = true;
+        let mut cancel_open = true;
         loop {
             tokio::select! {
-                result = &mut receive => break result,
+                biased;
+                res = &mut cancel_rx, if cancel_open => match res {
+                    Ok(()) => {
+                        cancelled_by_user = true;
+                        break None;
+                    }
+                    Err(_) => cancel_open = false,
+                },
+                result = &mut receive => break Some(result),
                 update = progress_rx.recv(), if progress_open => match update {
                     Some(bytes) => {
                         if last_emit.elapsed() >= PROGRESS_INTERVAL
@@ -1474,6 +1717,27 @@ async fn receive_transfer(
                 },
             }
         }
+    };
+
+    if cancelled_by_user {
+        incoming.abort().await;
+        emit(
+            &events,
+            &device_id,
+            PluginEvent::ShareFailed {
+                transfer_id: id,
+                reason: "cancelled by user".to_string(),
+            },
+        )
+        .await;
+        emit_transfer_finished(&events, &device_id, id);
+        return;
+    }
+
+    let Some(result) = result else {
+        incoming.abort().await;
+        emit_transfer_finished(&events, &device_id, id);
+        return;
     };
 
     // A transfer may finish before the select loop drains its progress queue.
@@ -1532,6 +1796,7 @@ async fn receive_transfer(
             .await;
         }
     }
+    emit_transfer_finished(&events, &device_id, id);
 }
 
 #[cfg(test)]
@@ -3068,6 +3333,86 @@ mod tests {
             Some("instant-push-sync")
         );
 
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_transfer_aborts_active_receive_and_cleans_part_file() {
+        let _ports = ports().await;
+        let desktop = MockDesktop::with_files().expect("build the mock desktop");
+        let sender = payload_sender(PayloadSenderConfig {
+            stall_before_write: Some(Duration::from_secs(15)),
+            ..sender_config()
+        });
+        let port = sender.port();
+        let certificate = sender.cert_der().to_vec();
+        let (session, mut events, _link) = start_session(&desktop, payloads(), &certificate);
+        let handle = session.handle();
+
+        // Unknown transfer ID returns false cleanly.
+        assert!(!handle
+            .cancel_transfer(9999)
+            .await
+            .expect("cancel unknown returns ok(false)"));
+
+        let send_task =
+            tokio::spawn(async move { sender.accept_and_send(&vec![b'z'; 1024]).await });
+        handle
+            .deliver_share(file_packet("cancelled.bin", 1024, port))
+            .await
+            .expect("queue inbound transfer");
+
+        // Wait for TransferStarted metadata event so the receive task is active with an open temp file.
+        let started_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(DaemonEvent::TransferStarted {
+                        transfer_id,
+                        filename,
+                        direction,
+                        total,
+                        ..
+                    }) => {
+                        assert_eq!(filename.as_deref(), Some("cancelled.bin"));
+                        assert_eq!(direction, "inbound");
+                        assert_eq!(total, Some(1024));
+                        break transfer_id;
+                    }
+                    Some(_) => {}
+                    None => panic!("daemon event channel closed before TransferStarted"),
+                }
+            }
+        })
+        .await
+        .expect("TransferStarted arrives");
+
+        assert!(
+            handle
+                .cancel_transfer(started_id)
+                .await
+                .expect("cancel active transfer succeeds"),
+            "cancelling active transfer returns true"
+        );
+
+        let failed = wait_for_event(&mut events, |event| {
+            matches!(event, PluginEvent::ShareFailed { transfer_id, .. } if *transfer_id == started_id)
+        })
+        .await;
+        assert!(
+            matches!(failed, PluginEvent::ShareFailed { ref reason, .. } if reason.contains("cancelled")),
+            "expected user cancellation failure, got {failed:?}"
+        );
+        assert!(
+            !desktop
+                .incoming_dir()
+                .expect("incoming dir")
+                .join("cancelled.bin")
+                .exists(),
+            "cancelled file must not be committed"
+        );
+        assert_eq!(temp_files(&desktop), 0, ".part temp file must be removed");
+
+        send_task.abort();
         stop_session(session).await;
     }
 }

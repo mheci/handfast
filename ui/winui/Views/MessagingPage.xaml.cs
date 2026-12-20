@@ -1,11 +1,15 @@
 using Handfast.WinUI.Controls;
 using Handfast.WinUI.Interop;
 using Handfast.WinUI.State;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Handfast.WinUI.Views;
 
@@ -17,6 +21,8 @@ public sealed partial class MessagingPage : Page
     private readonly RevisionGate _timelineGate = new();
     private bool _syncingInputs;
     private bool _stackedSmsSplit;
+    private string _activeThreadsDeviceId = string.Empty;
+    private IReadOnlyList<ContactSummary> _activeContacts = [];
 
     public MessagingPage()
     {
@@ -210,6 +216,7 @@ public sealed partial class MessagingPage : Page
         List<NotificationTelemetry> notifs = tel?.Notifications ?? [];
         List<SmsConversationSummary> convs = tel?.Sms.Conversations ?? [];
         List<SmsMessageItem> messages = tel?.Sms.Messages ?? [];
+        List<ContactSummary> contacts = tel?.Contacts.Contacts ?? [];
 
         bool isNotifsTab = _controller.ActiveMessagingTab == MessagingTab.Notifications;
         NotificationsTabButton.Content = $"Notifications ({notifs.Count})";
@@ -219,8 +226,8 @@ public sealed partial class MessagingPage : Page
         HeaderSyncButton.Content = isNotifsTab ? "Sync Notifications" : "Sync SMS Threads";
 
         SmsComposeSubtitleText.Text = advanced
-            ? "Dispatches protocol v2 kdeconnect.sms.request through your connected phone"
-            : "Send an SMS or group MMS through your connected phone";
+            ? "Dispatches protocol v2 kdeconnect.sms.request through your connected phone (Ctrl+Enter to send)"
+            : "Send an SMS or group MMS through your connected phone (Ctrl+Enter to send)";
 
         NotificationsTabContainer.Visibility = isNotifsTab ? Visibility.Visible : Visibility.Collapsed;
         SmsTabContainer.Visibility = !isNotifsTab ? Visibility.Visible : Visibility.Collapsed;
@@ -232,8 +239,8 @@ public sealed partial class MessagingPage : Page
         else
         {
             UpdateSmsComposerButtons();
-            RenderSmsThreads(device.DeviceId, convs);
-            RenderSmsTimeline(device.DeviceId, convs, messages, advanced);
+            RenderSmsThreads(device.DeviceId, convs, contacts);
+            RenderSmsTimeline(device.DeviceId, convs, messages, contacts, advanced);
         }
     }
 
@@ -308,6 +315,7 @@ public sealed partial class MessagingPage : Page
                     Padding = new Thickness(10, 4, 10, 4),
                     VerticalAlignment = VerticalAlignment.Top,
                 };
+                AutomationProperties.SetName(dismissBtn, $"Dismiss notification from {notif.AppName}");
                 dismissBtn.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
                     deviceId,
                     PluginActions.NotificationDismiss(notifId),
@@ -350,9 +358,10 @@ public sealed partial class MessagingPage : Page
 
                 var replyBox = new TextBox
                 {
-                    PlaceholderText = "Write an inline reply...",
+                    PlaceholderText = "Write an inline reply... (Enter to send)",
                     Text = existingDraft ?? string.Empty,
                 };
+                AutomationProperties.SetName(replyBox, $"Inline reply to {notif.AppName} notification");
                 Button sendReplyBtn = FluentCardBuilder.AccentButton("Reply");
                 sendReplyBtn.IsEnabled = !string.IsNullOrWhiteSpace(replyBox.Text);
 
@@ -417,109 +426,148 @@ public sealed partial class MessagingPage : Page
         SendSmsButton.IsEnabled = ready;
     }
 
-    private void RenderSmsThreads(string deviceId, List<SmsConversationSummary> convs)
+    private void RenderSmsThreads(
+        string deviceId,
+        List<SmsConversationSummary> convs,
+        List<ContactSummary> contacts)
     {
+        _activeThreadsDeviceId = deviceId;
+        _activeContacts = contacts;
+
         string needle = _controller.SmsSearch.Trim();
         List<SmsConversationSummary> filtered = convs
-            .Where(c => string.IsNullOrEmpty(needle)
-                || c.Addresses.Any(a => a.Contains(needle, StringComparison.OrdinalIgnoreCase))
-                || (c.Snippet is not null && c.Snippet.Contains(needle, StringComparison.OrdinalIgnoreCase)))
+            .Where(c =>
+            {
+                if (string.IsNullOrEmpty(needle))
+                {
+                    return true;
+                }
+                if (c.Addresses.Any(a => a.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                    || (c.Snippet is not null && c.Snippet.Contains(needle, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+                string resolved = FormattingHelpers.ResolveConversationTitle(c.Addresses, c.ThreadId, contacts);
+                return resolved.Contains(needle, StringComparison.OrdinalIgnoreCase);
+            })
             .ToList();
 
         if (filtered.Count == 0)
         {
             NoThreadsText.Visibility = Visibility.Visible;
-            ThreadsListPanel.Children.Clear();
+            ThreadsListView.Visibility = Visibility.Collapsed;
+            ThreadsListView.ItemsSource = null;
             _threadsGate.Reset();
             return;
         }
 
         NoThreadsText.Visibility = Visibility.Collapsed;
-        string key = $"{deviceId}#sel={_controller.SelectedSmsThreadId}||"
-            + string.Join("|", filtered.Select(c => $"{c.ThreadId}:{string.Join(",", c.Addresses)}:{c.Snippet}:{c.Unread}:{c.TimestampMs}"));
+        ThreadsListView.Visibility = Visibility.Visible;
+
+        string key = $"{deviceId}#sel={_controller.SelectedSmsThreadId}#c={contacts.Count}||"
+            + string.Join("|", filtered.Select(c =>
+                $"{c.ThreadId}:{FormattingHelpers.ResolveConversationTitle(c.Addresses, c.ThreadId, contacts)}:{c.Snippet}:{c.Unread}:{c.TimestampMs}"));
 
         if (!_threadsGate.TryAdvance(ActualTheme, key))
         {
             return;
         }
 
-        ThreadsListPanel.Children.Clear();
+        ThreadsListView.ItemsSource = filtered;
+    }
+
+    private void OnThreadContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.InRecycleQueue)
+        {
+            args.ItemContainer.Content = null;
+            return;
+        }
+
+        if (args.Item is not SmsConversationSummary conv)
+        {
+            return;
+        }
+
+        args.ItemContainer.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        args.ItemContainer.Padding = new Thickness(0, 3, 0, 3);
+
+        string deviceId = _activeThreadsDeviceId;
+        IReadOnlyList<ContactSummary> contacts = _activeContacts;
+        long threadId = conv.ThreadId;
+        bool selected = _controller.SelectedSmsThreadId == threadId;
+        string title = FormattingHelpers.ResolveConversationTitle(conv.Addresses, threadId, contacts);
         var accent = SemanticPalette.Resolve(StatusTone.Accent, ActualTheme);
 
-        foreach (SmsConversationSummary conv in filtered)
+        var rowBtn = new Button
         {
-            long threadId = conv.ThreadId;
-            bool selected = _controller.SelectedSmsThreadId == threadId;
-            string title = conv.Addresses.Count > 0
-                ? string.Join(", ", conv.Addresses)
-                : $"Conversation #{threadId}";
-
-            var rowBtn = new Button
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(12, 10, 12, 10),
-            };
-            if (selected)
-            {
-                rowBtn.Background = SemanticPalette.Brush(accent.Background);
-                rowBtn.BorderBrush = SemanticPalette.Brush(accent.Border);
-            }
-
-            var titleText = new TextBlock
-            {
-                Text = title,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            };
-
-            FrameworkElement? trailing = null;
-            if (conv.Unread is long unread and > 0)
-            {
-                trailing = new StatusPill { Text = $"{unread} new", Tone = StatusTone.Accent, ShowDot = true };
-            }
-            else if (conv.TimestampMs.HasValue)
-            {
-                trailing = FluentCardBuilder.CaptionText(FormattingHelpers.FormatTimestampMs(conv.TimestampMs));
-            }
-
-            var rowStack = new StackPanel { Spacing = 4 };
-            rowStack.Children.Add(FluentCardBuilder.HeaderRow(titleText, trailing, columnSpacing: 8));
-
-            if (!string.IsNullOrWhiteSpace(conv.Snippet))
-            {
-                TextBlock snippet = FluentCardBuilder.CaptionText(conv.Snippet);
-                snippet.MaxLines = 2;
-                snippet.TextTrimming = TextTrimming.CharacterEllipsis;
-                rowStack.Children.Add(snippet);
-            }
-
-            rowBtn.Content = rowStack;
-            rowBtn.Click += (_, _) =>
-            {
-                _controller.SelectedSmsThreadId = threadId;
-                if (conv.Addresses.Count > 0)
-                {
-                    string joined = string.Join(", ", conv.Addresses);
-                    _controller.SmsComposeAddresses = joined;
-                    _syncingInputs = true;
-                    SmsRecipientsBox.Text = joined;
-                    _syncingInputs = false;
-                }
-                _controller.NotifyViewMutated();
-                _ = _controller.ExecutePluginActionAsync(
-                    deviceId,
-                    PluginActions.SmsRequestConversation(threadId, null, 50));
-            };
-
-            ThreadsListPanel.Children.Add(rowBtn);
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(12, 10, 12, 10),
+        };
+        AutomationProperties.SetName(rowBtn, $"Open SMS conversation with {title}");
+        if (selected)
+        {
+            rowBtn.Background = SemanticPalette.Brush(accent.Background);
+            rowBtn.BorderBrush = SemanticPalette.Brush(accent.Border);
         }
+
+        var titleText = new TextBlock
+        {
+            Text = title,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+
+        FrameworkElement? trailing = null;
+        if (conv.Unread is long unread and > 0)
+        {
+            trailing = new StatusPill { Text = $"{unread} new", Tone = StatusTone.Accent, ShowDot = true };
+        }
+        else if (conv.TimestampMs.HasValue)
+        {
+            trailing = FluentCardBuilder.CaptionText(FormattingHelpers.FormatTimestampMs(conv.TimestampMs));
+        }
+
+        var rowStack = new StackPanel { Spacing = 4 };
+        rowStack.Children.Add(FluentCardBuilder.HeaderRow(titleText, trailing, columnSpacing: 8));
+
+        if (!string.IsNullOrWhiteSpace(conv.Snippet))
+        {
+            TextBlock snippet = FluentCardBuilder.CaptionText(conv.Snippet);
+            snippet.MaxLines = 2;
+            snippet.TextTrimming = TextTrimming.CharacterEllipsis;
+            rowStack.Children.Add(snippet);
+        }
+
+        rowBtn.Content = rowStack;
+        rowBtn.Click += (_, _) =>
+        {
+            _controller.SelectedSmsThreadId = threadId;
+            if (conv.Addresses.Count > 0)
+            {
+                string joined = string.Join(", ", conv.Addresses);
+                _controller.SmsComposeAddresses = joined;
+                _syncingInputs = true;
+                SmsRecipientsBox.Text = joined;
+                _syncingInputs = false;
+            }
+            _threadsGate.Reset();
+            _controller.NotifyViewMutated();
+            _ = _controller.ExecutePluginActionAsync(
+                deviceId,
+                PluginActions.SmsRequestConversation(threadId, null, 50));
+        };
+
+        args.ItemContainer.Content = rowBtn;
+        args.Handled = true;
     }
 
     private void RenderSmsTimeline(
         string deviceId,
         List<SmsConversationSummary> convs,
         List<SmsMessageItem> allMessages,
+        List<ContactSummary> contacts,
         bool advanced)
     {
         if (_controller.SelectedSmsThreadId is not long threadId)
@@ -534,22 +582,26 @@ public sealed partial class MessagingPage : Page
 
         LoadThreadMessagesButton.Visibility = Visibility.Visible;
         SmsConversationSummary? conv = convs.FirstOrDefault(c => c.ThreadId == threadId);
-        TimelineHeaderText.Text = conv is { Addresses.Count: > 0 }
-            ? string.Join(", ", conv.Addresses)
-            : $"Conversation #{threadId}";
+        IReadOnlyList<string> convAddrs = conv?.Addresses ?? [];
+        string resolvedHeader = FormattingHelpers.ResolveConversationTitle(convAddrs, threadId, contacts);
+        TimelineHeaderText.Text = resolvedHeader;
 
         List<SmsMessageItem> threadMsgs = allMessages
             .Where(m => m.ThreadId == threadId)
             .OrderBy(m => m.DateMs ?? 0)
             .ToList();
 
+        string rawJoined = convAddrs.Count > 0 ? string.Join(", ", convAddrs) : string.Empty;
+        string addrNote = (!string.IsNullOrEmpty(rawJoined) && !string.Equals(rawJoined, resolvedHeader, StringComparison.Ordinal))
+            ? $"{rawJoined} · "
+            : string.Empty;
         string threadTag = advanced ? $" (thread #{threadId})" : string.Empty;
         TimelineSubText.Text = threadMsgs.Count > 0
-            ? $"{threadMsgs.Count} message(s){threadTag}"
-            : $"No messages cached{threadTag}. Click 'Load Latest 50' to query phone.";
+            ? $"{addrNote}{threadMsgs.Count} message(s){threadTag}"
+            : $"{addrNote}No messages cached{threadTag}. Click 'Load Latest 50' to query phone.";
 
-        string key = $"{deviceId}#{threadId}#adv={advanced}||" + string.Join("|", threadMsgs.Select(
-            m => $"{m.Id}:{m.Sent}:{m.DateMs}:{m.Body}:{m.Attachments.Count}"));
+        string key = $"{deviceId}#{threadId}#adv={advanced}#c={contacts.Count}||" + string.Join("|", threadMsgs.Select(
+            m => $"{m.Id}:{m.Sent}:{m.DateMs}:{m.Address}:{m.Body}:{m.Attachments.Count}"));
 
         if (!_timelineGate.TryAdvance(ActualTheme, key))
         {
@@ -577,7 +629,11 @@ public sealed partial class MessagingPage : Page
             };
 
             var bStack = new StackPanel { Spacing = 6 };
-            string who = msg.Sent ? "You" : (msg.Address ?? "Received");
+            string who = msg.Sent
+                ? "You"
+                : (!string.IsNullOrWhiteSpace(msg.Address)
+                    ? FormattingHelpers.ResolveContactDisplayName(msg.Address, contacts)
+                    : "Received");
             string when = FormattingHelpers.FormatTimestampMs(msg.DateMs);
             bStack.Children.Add(FluentCardBuilder.CaptionText(
                 string.IsNullOrEmpty(when) ? who : $"{who} · {when}"));
@@ -683,7 +739,25 @@ public sealed partial class MessagingPage : Page
         UpdateSmsComposerButtons();
     }
 
-    private void OnSendSmsClicked(object sender, RoutedEventArgs e)
+    private void OnSmsBodyPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter)
+        {
+            return;
+        }
+
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+            .HasFlag(CoreVirtualKeyStates.Down);
+        if (ctrl)
+        {
+            e.Handled = true;
+            SendSmsNow();
+        }
+    }
+
+    private void OnSendSmsClicked(object sender, RoutedEventArgs e) => SendSmsNow();
+
+    private void SendSmsNow()
     {
         if (_controller.ConnectedActiveDevice is not { } dev)
         {

@@ -1,7 +1,6 @@
 using Handfast.WinUI.Interop;
 using Microsoft.UI.Xaml;
 using System.IO;
-using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Windows.ApplicationModel.DataTransfer;
 
@@ -53,6 +52,7 @@ public sealed class AppController
     private ulong _nextToastId;
     private ulong _nextTransferHistoryId;
     private TraySnapshotDto? _lastTraySnapshot;
+    private CancellationTokenSource? _shareBatchCts;
 
     public AppController(IDaemonBackend? backend = null, IUiDispatcher? dispatcher = null)
     {
@@ -130,6 +130,8 @@ public sealed class AppController
     public string ShareTextDraft { get; set; } = string.Empty;
     public string ShareUrlDraft { get; set; } = string.Empty;
     public int ActiveOutboundShares { get; private set; }
+    public bool CanCancelShareBatch =>
+        ActiveOutboundShares > 0 && _shareBatchCts is { IsCancellationRequested: false };
     private readonly List<TransferHistoryEntry> _transferHistory = [];
     public IReadOnlyList<TransferHistoryEntry> TransferHistory => _transferHistory;
     private readonly List<string> _hoveredDropFiles = [];
@@ -561,6 +563,7 @@ public sealed class AppController
         _pollTimer.Stop();
         _toastTimer.Stop();
         _realtimeChannel.Writer.TryComplete();
+        _shareBatchCts?.Cancel();
         _shutdownCts.Cancel();
         ClearCachedSftpSecret(notify: false);
         _backend.TrayShutdown();
@@ -1366,7 +1369,7 @@ public sealed class AppController
 
     public async Task ExecutePluginActionAsync(
         string deviceId,
-        JsonNode action,
+        PluginActionPayload action,
         string? successToast = null,
         bool refreshAfter = true)
     {
@@ -1454,6 +1457,32 @@ public sealed class AppController
         }
     }
 
+    public void CancelRemainingShareBatch()
+    {
+        CancellationTokenSource? cts = _shareBatchCts;
+        if (cts is not null && !cts.IsCancellationRequested)
+        {
+            cts.Cancel();
+            PushInfoToast("Batch Cancelled", "Stopping remaining queued file transfers.");
+            RaiseStateChanged();
+        }
+    }
+
+    public async Task CancelActiveTransferAsync(string deviceId, ulong transferId, string? fileName = null)
+    {
+        try
+        {
+            await _backend.CancelTransferAsync(deviceId, transferId);
+            string label = string.IsNullOrWhiteSpace(fileName) ? $"transfer #{transferId}" : fileName;
+            PushInfoToast("Transfer Cancelled", $"Cancelled {label}.");
+            await RefreshSnapshotAsync();
+        }
+        catch (Exception ex)
+        {
+            PushErrorToast("Cancel Transfer Failed", ex.Message);
+        }
+    }
+
     public async Task ShareFilesAsync(string deviceId, IReadOnlyList<string> filePaths)
     {
         if (filePaths.Count == 0)
@@ -1461,34 +1490,64 @@ public sealed class AppController
             return;
         }
 
+        using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _shareBatchCts, batchCts);
+        CancellationToken batchCt = batchCts.Token;
+
         PushInfoToast("Streaming Files", $"Sending {filePaths.Count} file(s) to peer over TLS 1.3...");
         ActiveOutboundShares += filePaths.Count;
         RaiseStateChanged();
 
-        foreach (string path in filePaths)
+        int processed = 0;
+        try
         {
-            string fileName = Path.GetFileName(path);
-            if (string.IsNullOrEmpty(fileName))
+            for (int i = 0; i < filePaths.Count; i++)
             {
-                fileName = path;
-            }
+                if (batchCt.IsCancellationRequested)
+                {
+                    break;
+                }
 
-            try
-            {
-                ulong bytes = await _backend.ShareFileAsync(deviceId, path);
-                RecordTransferHistory(deviceId, fileName, bytes, null);
-                PushSuccessToast("Transfer Complete", $"Sent {fileName} ({FormattingHelpers.FormatByteSize(bytes)}).");
+                string path = filePaths[i];
+                string fileName = Path.GetFileName(path);
+                if (string.IsNullOrEmpty(fileName))
+                {
+                    fileName = path;
+                }
+
+                processed++;
+                try
+                {
+                    ulong bytes = await _backend.ShareFileAsync(deviceId, path, batchCt);
+                    RecordTransferHistory(deviceId, fileName, bytes, null);
+                    PushSuccessToast("Transfer Complete", $"Sent {fileName} ({FormattingHelpers.FormatByteSize(bytes)}).");
+                }
+                catch (OperationCanceledException)
+                {
+                    RecordTransferHistory(deviceId, fileName, null, "Cancelled by user");
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    RecordTransferHistory(deviceId, fileName, null, ex.Message);
+                    PushErrorToast($"Failed: {fileName}", ex.Message);
+                }
+                finally
+                {
+                    ActiveOutboundShares = Math.Max(0, ActiveOutboundShares - 1);
+                    RaiseStateChanged();
+                }
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            int skipped = filePaths.Count - processed;
+            if (skipped > 0)
             {
-                RecordTransferHistory(deviceId, fileName, null, ex.Message);
-                PushErrorToast($"Failed: {fileName}", ex.Message);
+                ActiveOutboundShares = Math.Max(0, ActiveOutboundShares - skipped);
             }
-            finally
-            {
-                ActiveOutboundShares = Math.Max(0, ActiveOutboundShares - 1);
-                RaiseStateChanged();
-            }
+            Interlocked.CompareExchange(ref _shareBatchCts, prevCts, batchCts);
+            RaiseStateChanged();
         }
 
         await RefreshSnapshotAsync();
@@ -1852,6 +1911,39 @@ public sealed class AppController
         finally
         {
             _logRefreshInFlight = false;
+        }
+    }
+
+    public async Task<string> BuildRedactedDiagnosticsAsync()
+    {
+        if (!_hasLoadedLogs)
+        {
+            await RefreshLogsAsync();
+        }
+
+        DoctorReport? doctor = null;
+        try
+        {
+            doctor = await _backend.RunDoctorAsync(_shutdownCts.Token);
+        }
+        catch
+        {
+            // Older daemon or offline daemon may not support run_doctor yet; report degrades gracefully.
+        }
+
+        return DiagnosticsReportBuilder.BuildRedactedMarkdown(this, doctor);
+    }
+
+    public async Task CopyRedactedDiagnosticsAsync()
+    {
+        try
+        {
+            string markdown = await BuildRedactedDiagnosticsAsync();
+            CopyToClipboard(markdown, "Copied privacy-redacted diagnostics report to clipboard.");
+        }
+        catch (Exception ex)
+        {
+            PushErrorToast("Diagnostics Failed", ex.Message);
         }
     }
 

@@ -76,6 +76,8 @@ fn sample_status() -> DaemonStatus {
             transfer_id: 7,
             bytes: 1024,
             total: Some(4096),
+            filename: Some("report.pdf".to_string()),
+            direction: Some("inbound".to_string()),
         }],
         truncated: false,
     }

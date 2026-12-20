@@ -2302,3 +2302,83 @@ async fn running_daemon_advertises_share() {
     peer.close().await.expect("close the testkit link");
     stop(daemon);
 }
+
+#[tokio::test]
+async fn control_cancel_transfer_aborts_live_receive_and_cleans_part_file() {
+    let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("daemon.log");
+    let (daemon, mut peer, config, _) =
+        spawn_and_pair(directory.path(), &log, free_udp_port()).await;
+    let data_dir = directory.path().to_path_buf();
+
+    let port = free_payload_port();
+    let (listener, acceptor) = payload_server(&config, port);
+    let bytes: Vec<u8> = (0..2 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let total = bytes.len() as u64;
+    let (half, half_rx) = oneshot::channel();
+    let (_release, release_rx) = oneshot::channel();
+    let send = tokio::spawn(serve_half_payload(
+        listener, acceptor, bytes, half, release_rx,
+    ));
+
+    peer.send(&share_file_wire("abort-me.bin", total, port))
+        .await
+        .expect("send share request");
+    tokio::time::timeout(Duration::from_secs(10), half_rx)
+        .await
+        .expect("payload reaches halfway point")
+        .expect("sender signals halfway");
+
+    let transfer = wait_for_transfer(&data_dir).await;
+    assert_eq!(transfer.device_id.as_str(), TEST_PEER_ID);
+    assert_eq!(transfer.filename.as_deref(), Some("abort-me.bin"));
+    assert_eq!(transfer.direction.as_deref(), Some("inbound"));
+    assert_eq!(transfer.total, Some(total));
+
+    let cancel_resp = send_request(
+        &data_dir,
+        &ControlRequest::CancelTransfer {
+            device_id: transfer.device_id.clone(),
+            transfer_id: transfer.transfer_id,
+        },
+    )
+    .await
+    .expect("cancel_transfer IPC succeeds");
+    assert_eq!(
+        cancel_resp,
+        ControlResponse::TransferCancelled { cancelled: true }
+    );
+
+    let unknown_resp = send_request(
+        &data_dir,
+        &ControlRequest::CancelTransfer {
+            device_id: transfer.device_id.clone(),
+            transfer_id: 99_999,
+        },
+    )
+    .await
+    .expect("cancel unknown transfer IPC succeeds");
+    assert_eq!(
+        unknown_resp,
+        ControlResponse::TransferCancelled { cancelled: false }
+    );
+
+    wait_for_no_transfers(&data_dir).await;
+    assert!(
+        !incoming_dir(directory.path()).join("abort-me.bin").exists(),
+        "cancelled transfer must not commit destination file"
+    );
+    assert_eq!(
+        temp_entries(&incoming_dir(directory.path())),
+        0,
+        "cancelled transfer must remove .part temp file"
+    );
+
+    send.abort();
+    peer.close().await.expect("close the testkit link");
+    stop(daemon);
+}

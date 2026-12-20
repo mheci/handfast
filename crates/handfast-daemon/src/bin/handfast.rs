@@ -1,10 +1,12 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use handfast_daemon::control::{ControlClient, ControlError, DaemonStatus, PairingSummary};
+use handfast_daemon::doctor::run_doctor;
 use handfast_daemon::service::{Service, SystemCommands};
 use handfast_daemon::update::{Authenticode, GitHub, Updater};
 use handfast_daemon::{
@@ -47,6 +49,8 @@ enum Command {
     Remote(RemoteArgs),
     /// Print the running daemon's status.
     Status(StatusArgs),
+    /// Run local environment and daemon health diagnostics.
+    Doctor(DoctorArgs),
     /// Install and control the per-user autostart service.
     Service(ServiceArgs),
     /// Check for and install a newer release.
@@ -209,6 +213,16 @@ struct StatusArgs {
 }
 
 #[derive(Debug, Parser)]
+struct DoctorArgs {
+    /// Print the diagnostic report as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Compact `state.db` in place when the daemon is not running.
+    #[arg(long)]
+    compact_store: bool,
+}
+
+#[derive(Debug, Parser)]
 struct IdentityArgs {
     /// TCP port advertised in the packet, in the KDE Connect range 1716-1764.
     #[arg(long, default_value_t = DEFAULT_TCP_PORT, value_parser = parse_tcp_port)]
@@ -352,6 +366,10 @@ fn main() -> ExitCode {
         Command::Status(args) => {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_status(args, data_dir)
+        }
+        Command::Doctor(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_doctor_cli(args, data_dir)
         }
         Command::Service(args) => {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
@@ -702,6 +720,23 @@ fn fail(error: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn run_doctor_cli(args: DoctorArgs, data_dir: PathBuf) -> ExitCode {
+    let report = run_doctor(&data_dir, args.compact_store);
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(error) => return fail(error),
+        }
+    } else {
+        print!("{report}");
+    }
+    if report.healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let stderr_layer = tracing_subscriber::fmt::layer()
@@ -715,9 +750,9 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     };
 
-    let file = open_log(path)?;
+    let writer = RotatingLogWriter::open(path, LOG_ROTATE_BYTES)?;
     let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(Mutex::new(file))
+        .with_writer(writer)
         .with_target(false)
         .with_ansi(false);
     tracing_subscriber::registry()
@@ -728,31 +763,130 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    rotate_log(path);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+struct RotatingLogState {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes_written: u64,
+    max_bytes: u64,
 }
 
-fn rotate_log(path: &Path) {
+impl RotatingLogState {
+    fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+
+    fn rotate_in_place(&mut self) -> std::io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.flush();
+            // Drop the handle before renaming so Windows allows replacing the file.
+            drop(file);
+        }
+        let rotated = rotated_log_path(&self.path);
+        let _ = std::fs::remove_file(&rotated);
+        if let Err(error) = std::fs::rename(&self.path, &rotated) {
+            eprintln!(
+                "handfast: cannot rotate {} to {}: {error}",
+                self.path.display(),
+                rotated.display()
+            );
+        }
+        let fresh = Self::open_append(&self.path)?;
+        self.bytes_written = fresh.metadata().map(|m| m.len()).unwrap_or(0);
+        self.file = Some(fresh);
+        Ok(())
+    }
+}
+
+/// Thread-safe log writer that rotates `handfast.log` to `handfast.log.1` both
+/// on startup and at runtime whenever a write crosses `max_bytes`.
+struct RotatingLogWriter {
+    state: Mutex<RotatingLogState>,
+}
+
+impl RotatingLogWriter {
+    fn open(path: &Path, max_bytes: u64) -> std::io::Result<Self> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        rotate_log_if_over(path, max_bytes);
+        let file = RotatingLogState::open_append(path)?;
+        let bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            state: Mutex::new(RotatingLogState {
+                path: path.to_path_buf(),
+                file: Some(file),
+                bytes_written,
+                max_bytes: max_bytes.max(1),
+            }),
+        })
+    }
+}
+
+struct RotatingLogGuard<'a> {
+    guard: MutexGuard<'a, RotatingLogState>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        RotatingLogGuard { guard }
+    }
+}
+
+impl Write for RotatingLogGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.guard.bytes_written > 0
+            && self.guard.bytes_written.saturating_add(buf.len() as u64) > self.guard.max_bytes
+        {
+            self.guard.rotate_in_place()?;
+        }
+        if self.guard.file.is_none() {
+            let fresh = RotatingLogState::open_append(&self.guard.path)?;
+            self.guard.bytes_written = fresh.metadata().map(|m| m.len()).unwrap_or(0);
+            self.guard.file = Some(fresh);
+        }
+        let Some(file) = self.guard.file.as_mut() else {
+            return Err(std::io::Error::other("log file unavailable"));
+        };
+        let written = file.write(buf)?;
+        self.guard.bytes_written = self.guard.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.guard.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
+fn rotate_log_if_over(path: &Path, max_bytes: u64) {
     let oversized = path
         .metadata()
-        .map(|metadata| metadata.len() > LOG_ROTATE_BYTES)
+        .map(|metadata| metadata.len() > max_bytes)
         .unwrap_or(false);
     if !oversized {
         return;
     }
-    let mut rotated = path.as_os_str().to_os_string();
-    rotated.push(".1");
-    let rotated = PathBuf::from(rotated);
+    let rotated = rotated_log_path(path);
     let _ = std::fs::remove_file(&rotated);
     if let Err(error) = std::fs::rename(path, &rotated) {
         eprintln!(
@@ -894,5 +1028,69 @@ mod tests {
             tray.command,
             Some(Command::Gui(GuiArgs { minimized: true }))
         ));
+    }
+
+    #[test]
+    fn doctor_cli_flags_parse() {
+        let plain = parse(&["doctor"]).expect("doctor");
+        assert!(matches!(
+            plain.command,
+            Some(Command::Doctor(DoctorArgs {
+                json: false,
+                compact_store: false
+            }))
+        ));
+
+        let full = parse(&["doctor", "--json", "--compact-store"]).expect("doctor full");
+        assert!(matches!(
+            full.command,
+            Some(Command::Doctor(DoctorArgs {
+                json: true,
+                compact_store: true
+            }))
+        ));
+    }
+
+    #[test]
+    fn rotating_log_writer_rotates_in_place_at_runtime() {
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("handfast.log");
+        let rotated_path = dir.path().join("handfast.log.1");
+
+        let writer = RotatingLogWriter::open(&log_path, 128).expect("open rotating writer");
+        let line_a = format!("{}\n", "a".repeat(79)); // 80 bytes
+        let line_b = format!("{}\n", "b".repeat(79)); // 80 bytes -> triggers rotation (80+80 > 128)
+        let line_c = format!("{}\n", "c".repeat(39)); // 40 bytes -> stays in active log (80+40 = 120 <= 128)
+
+        writer
+            .make_writer()
+            .write_all(line_a.as_bytes())
+            .expect("write line_a");
+        assert!(
+            !rotated_path.exists(),
+            "first write under cap must not rotate"
+        );
+
+        writer
+            .make_writer()
+            .write_all(line_b.as_bytes())
+            .expect("write line_b");
+        assert!(
+            rotated_path.exists(),
+            "crossing max_bytes at runtime must rotate to handfast.log.1"
+        );
+        writer
+            .make_writer()
+            .write_all(line_c.as_bytes())
+            .expect("write line_c");
+        writer.make_writer().flush().expect("flush");
+
+        let old = std::fs::read_to_string(&rotated_path).expect("read rotated log");
+        let current = std::fs::read_to_string(&log_path).expect("read active log");
+        assert_eq!(old, line_a);
+        assert_eq!(current, format!("{line_b}{line_c}"));
+        assert!(current.len() <= 128);
     }
 }

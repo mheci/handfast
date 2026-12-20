@@ -112,16 +112,23 @@ One `handfast daemon` process runs on a lean single-threaded Tokio runtime
 - `pairing::{pin_peer, unpin_peer}` as the sole writer of peer certificate pins
   across durable `Store` and live `LinkManagerHandle` state (with automatic
   two-phase rollback if the link manager rejects a pin);
-- the `redb` state store (bounded `512 KiB` page cache, single-transaction GUI
-  and override snapshots, optional compaction) and host-detected `Desktop`
-  adapters (`Desktop::detect(DesktopOptions)`, live `Desktop::reconfigure_opt_in`,
-  and Windows `DesktopChangeWatch` pushing `WM_CLIPBOARDUPDATE` /
+- the `redb` state store (bounded `512 KiB` page cache, single-transaction GUI,
+  override, and diagnostic `Store::stats()` snapshots, plus automatic startup
+  compaction when `state.db` exceeds `2 MiB` and manual compaction via
+  `handfast doctor --compact-store`) and host-detected `Desktop` adapters
+  (`Desktop::detect(DesktopOptions)`, live `Desktop::reconfigure_opt_in`, and
+  Windows `DesktopChangeWatch` pushing `WM_CLIPBOARDUPDATE` /
   `WM_POWERBROADCAST` notifications so sessions wake in `<1 ms` on OS changes
   instead of polling); integration tests pass `HANDFAST_HEADLESS_DESKTOP=1` so
   test daemons never touch the host browser, clipboard, or notifications;
+- runtime-bounded log rotation (`RotatingLogWriter` rotating `handfast.log` to
+  `handfast.log.1` in place at `5 MiB`, releasing the file handle before rename
+  on Windows) and zero-secret diagnostics (`handfast doctor [--json]
+  [--compact-store]` / `BridgeOp::RunDoctor`);
 - the same-user local control server (persistent keep-alive connections with
-  reusable framing buffers and revision-gated `GuiSnapshotIfChanged`) for CLI
-  commands and `handfast gui`.
+  reusable framing buffers, revision-gated `GuiSnapshotIfChanged`, and
+  end-to-end `CancelTransfer` over active/queued inbound and outbound transfers)
+  for CLI commands and `handfast gui`.
 
 ### Link & Pairing Layer
 
@@ -152,6 +159,10 @@ One `handfast daemon` process runs on a lean single-threaded Tokio runtime
 - `handfast daemon` creates `LocalFiles` (incoming root + `.handfast-tmp`,
   sweeping `.part` files older than 24 h on startup) before building its final
   identity capabilities.
+- `TransferRunner` tracks inbound and outbound transfer metadata (`filename`,
+  `direction`, `bytes`, `total`) for `TransferSummary` and supports cooperative
+  cancellation (`ControlRequest::CancelTransfer` / `BridgeOp::CancelTransfer`),
+  aborting active socket I/O and removing incomplete `.part` files cleanly.
 - `handfast identity` and `handfast daemon --print-identity` stay on the default
   desktop and create no incoming directory or control endpoint.
 - One `TlsIdentity` serves both control links and payload transfers.
@@ -206,7 +217,7 @@ tests.
 | --- | --- | --- | --- |
 | `Battery` | `battery` | `/sys/class/power_supply` | Native Win32 `GetSystemPowerStatus` |
 | `Clipboard` | `clipboard`, `share` (text) | `wl-clipboard` (Wayland) / `xclip` (X11) | Native Win32 `CF_UNICODETEXT` |
-| `Notifier` | `notifications`, `sendnotifications`, `findthisdevice`, `telephony` | `notify-send` + `gdbus` | Native WinRT `ToastNotificationManager` |
+| `Notifier` | `notifications`, `sendnotifications`, `findthisdevice`, `telephony` | `notify-send` + `gdbus` | Native WinRT `ToastNotificationManager` (lazily-spawned `30 s` idle-exiting worker + `scenario="alarm"` for critical alerts) |
 | `Shell` | `share` (URL) | `xdg-open` | Native Win32 `ShellExecuteW` (`http`/`https` only) |
 | `Screensaver` | `screensaver-inhibit` | `systemd-inhibit` | Native Win32 `SetThreadExecutionState` (dedicated OS thread) |
 | `Lock` | `lockdevice` | `loginctl` | Native Win32 `LockWorkStation` |
@@ -241,17 +252,19 @@ tests.
   current-user SDDL DACL (`PIPE_REJECT_REMOTE_CLIENTS` /
   `first_pipe_instance(true)`).
 - **Protocol**: 4-byte big-endian length + JSON (max 4 MiB) over persistent
-  keep-alive streams with reusable framing buffers, carrying `Share`, `Status`,
-  `GuiSnapshot`, `GuiSnapshotIfChanged { since_revision }` (returning a compact
-  `GuiSnapshotUnchanged` reply with zero store reads or session telemetry RPCs
-  when nothing changed), `SetGlobalPluginEnabled`, `SetDevicePluginEnabled`,
-  `SaveConfig`, `GetSftpCredentials` (on-demand only, excluded from periodic
-  polls), `Shutdown`, `PairingDecision`, `PairRequest`, `Unpair`, and
-  `PluginAction`.
+  keep-alive streams with reusable framing buffers, carrying `Share`,
+  `CancelTransfer`, `Status`, `GuiSnapshot`, `GuiSnapshotIfChanged {
+  since_revision }` (returning a compact `GuiSnapshotUnchanged` reply with zero
+  store reads or session telemetry RPCs when nothing changed),
+  `SetGlobalPluginEnabled`, `SetDevicePluginEnabled`, `SaveConfig`,
+  `GetSftpCredentials` (on-demand only, excluded from periodic polls),
+  `Shutdown`, `PairingDecision`, `PairRequest`, `Unpair`, and `PluginAction`
+  (including `MprisSetPosition`, `MprisSetLoopStatus`, and `MprisSetShuffle`).
 - **C-ABI Bridge (`handfast_daemon.dll`)**: `handfast_ffi_call` enforces a
-  `4 MiB` request cap (`MAX_FFI_REQUEST_BYTES`), exposes `gui_snapshot_if_changed`
-  and `Condvar`-backed `tray_wait_events` (0% idle CPU), and `handfast_ffi_free`
-  performs word-wide volatile zeroization before releasing every response buffer.
+  `4 MiB` request cap (`MAX_FFI_REQUEST_BYTES`), exposes `gui_snapshot_if_changed`,
+  `cancel_transfer`, `run_doctor`, and `Condvar`-backed `tray_wait_events`
+  (0% idle CPU), and `handfast_ffi_free` performs word-wide volatile zeroization
+  before releasing every response buffer.
 - **Client & Seams**: `control::ControlClient` and `control::ControlPool`
   consolidate synchronous Tokio runtime ownership, per-`data_dir` warm client
   pooling, `10s` RPC vs `300s` file-transfer deadlines, and
@@ -276,10 +289,15 @@ tests.
     Win32 tray code. Inside `ui/winui`, `AppController` sits behind narrow
     `IDaemonBackend` (`HandfastBridgeBackend` / `InMemoryDaemonBackend`) and
     `IUiDispatcher` (`WinUiDispatcher` / `ImmediateUiDispatcher`) seams—owning
-    31-plugin override resolution, share-URL validation, SMS compose parsing,
-    ephemeral SFTP secret wiping, and dirty `ConfigDraft` latching—while
-    `FluentCardBuilder` and `RevisionGate` centralize dynamic Fluent card
-    construction and theme-aware poll diffing across workspace views.
+    31-plugin override resolution, share-URL validation, SMS compose parsing and
+    contact name resolution, MPRIS seek/loop/shuffle controls, per-transfer
+    cancellation, ephemeral SFTP secret wiping, redacted diagnostics reports,
+    and dirty `ConfigDraft` latching—while `FluentCardBuilder`, virtualized
+    `ListView` feeds, and `RevisionGate` centralize dynamic Fluent card
+    construction and theme-aware poll diffing across workspace views. Under
+    `--minimized` / `--tray`, `Handfast.WinUI.exe` defers XAML window creation
+    until the first user open so background tray cold start avoids XAML visual
+    tree allocation.
   - **Linux**: Native Rust `egui`/`eframe` 8-workspace studio under
     `#[cfg(all(feature = "gui", not(windows)))]`, sharing the exact same
     `prefs.rs` (`gui.toml`) and `log_tail.rs` implementations.
@@ -301,8 +319,9 @@ tests.
   `src/tray/unix.rs` provides a zero-C-dependency graceful fallback
   (`TrayHandle::is_supported() == false`).
 - **Native File & Folder Dialogs**: WinUI 3 uses native WinRT `FileOpenPicker`
-  and `FolderPicker` (`WinRT.Interop.InitializeWithWindow`) plus `StorageFile`
-  window drag-and-drop; Linux uses off-thread `zenity` / `kdialog`.
+  and `FolderPicker` (`WinRT.Interop.InitializeWithWindow`) plus `StorageFile`,
+  folder, URL, and plain-text window drag-and-drop; Linux uses off-thread
+  `zenity` / `kdialog`.
 
 ## Security & Windows ACLs
 
@@ -373,8 +392,9 @@ A tag matching `[workspace.package] version` triggers
 - Arch Linux x86_64 `.pkg.tar.zst`
 - NixOS Flake verification (`nix flake check` & `nix build .#handfast`)
 - Windows 11 x64 per-user `.msi` (WiX with `CompressionLevel="high"` LZX CAB,
-  static CRT, `.pdb` symbols pruned; stops running service before file removal,
-  removes task only on full uninstall, registers task & tray autostart on
-  install/upgrade)
+  static CRT, `.pdb` symbols pruned and verified zero-`.pdb` in harvested
+  `winui.wxs` by `xtask`, plus unit-tested `handfast.wxs` invariants; stops
+  running service before file removal, removes task only on full uninstall,
+  registers task & tray autostart on install/upgrade)
 - Portable Linux (`rust:1.100-bookworm`) and signed Windows binaries +
   `THIRD-PARTY-NOTICES.md` + `SHA256SUMS`.

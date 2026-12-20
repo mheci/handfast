@@ -315,6 +315,8 @@ fn build_realistic_gui_snapshot(
         can_go_next: true,
         can_go_previous: true,
         can_seek: true,
+        loop_status: None,
+        shuffle: None,
     }];
     tel.sinks = vec![RemoteSinkTelemetry {
         name: "speaker".to_string(),

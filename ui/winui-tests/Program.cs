@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Handfast.WinUI.Tests;
 
@@ -47,6 +46,18 @@ public static class Program
             Run("Zero-allocation regression assertions on unchanged snapshot, empty tray wait, and memoized plugins", TestZeroAllocationHotPaths);
             Run("SemanticPalette WCAG AA (>= 4.5:1) foreground contrast across Dark and Light themes", TestSemanticPaletteContrastAcrossThemes);
             await RunAsync("Theme cycling (dark -> light -> system -> dark), ThemeRequested events, and minute uptime formatting", TestThemeCycleAndUptimeFormattingAsync);
+            Run("PluginActionPayload zero-DOM UTF-8 wire shapes across all 34 variants", TestPluginActionPayloadAll34Variants);
+            await RunAsync("MPRIS SetPosition, SetLoopStatus, SetShuffle wire actions and loop status cycling", TestMprisExtendedPositionLoopShuffleAsync);
+            await RunAsync("CancelActiveTransferAsync (cancel_transfer) and enriched TransferSummary (filename/direction)", TestCancelTransferAndEnrichedSummaryAsync);
+            await RunAsync("Multi-file ShareFilesAsync mid-batch cancellation halts remaining queued files cleanly", TestShareBatchMidStreamCancellationAsync);
+            Run("Phone tail normalization and SMS contact display-name / group-thread resolution", TestPhoneNormalizationAndContactResolution);
+            Run("DiagnosticsReportBuilder scrubs fingerprints, device IDs, IPs, SFTP secrets, phones, and user paths", TestDiagnosticsPiiScrubbing);
+            await RunAsync("BuildRedactedDiagnosticsAsync includes doctor stats, faulted plugins, and WARN/ERROR logs with 0 PII leaks", TestBuildRedactedDiagnosticsEndToEndAsync);
+            await RunAsync("RunDoctorAsync FFI envelope parsing and graceful degradation when daemon offline", TestRunDoctorEnvelopeAndFallbackAsync);
+            await RunAsync("Zero-XAML --minimized startup suppresses WindowVisibilityRequested(true) until tray activation", TestMinimizedDeferredWindowLifecycleAsync);
+            await RunAsync("Tray quit event during --minimized tray-only session shuts down cleanly without window", TestMinimizedTrayOnlyQuitLifecycleAsync);
+            Run("Dropped/pasted text payload classification routes http/https/mailto URLs vs plain text", TestDroppedTextPayloadClassification);
+            Run("Zero-allocation regression assertion on 1,000 PluginActionPayload UTF-8 FFI request formats", TestZeroAllocationPluginActionFormatting);
 
             Console.WriteLine($"PASS: {_passed} WinUI 3 headless interface test suites succeeded.");
 
@@ -1398,6 +1409,444 @@ public static class Program
         AssertEqual("3d 4h", FormattingHelpers.FormatUptime(273600), "273600s formats as 3d 4h");
     }
 
+    // -----------------------------------------------------------------------
+    // 31. PluginActionPayload Zero-DOM UTF-8 Wire Shapes Across All 34 Variants
+    // -----------------------------------------------------------------------
+    private static void TestPluginActionPayloadAll34Variants()
+    {
+        PluginActionPayload[] samples =
+        [
+            PluginActions.Ping(null),
+            PluginActions.Ping("hello"),
+            PluginActions.FindMyPhone(),
+            PluginActions.ShareText("snippet"),
+            PluginActions.ShareUrl("https://example.org"),
+            PluginActions.MprisListPlayers(),
+            PluginActions.MprisRequestNowPlaying("Spotify"),
+            PluginActions.MprisControl("Spotify", "PlayPause"),
+            PluginActions.MprisSetVolume("Spotify", 70),
+            PluginActions.MprisSeek("Spotify", -10_000),
+            PluginActions.MprisSetPosition("Spotify", 128_500),
+            PluginActions.MprisSetLoopStatus("Spotify", "Track"),
+            PluginActions.MprisSetShuffle("Spotify", true),
+            PluginActions.RemoteCommandRun("lock"),
+            PluginActions.RemoteCommandsList(),
+            PluginActions.RemoteVolumeRequestSinks(),
+            PluginActions.RemoteVolumeSet("speaker", 45),
+            PluginActions.RemoteVolumeMute("speaker", false),
+            PluginActions.SmsRequestConversations(),
+            PluginActions.SmsRequestConversation(42, null, 50),
+            PluginActions.SmsSend(["+15550101", "+15550102"], "Group msg", null),
+            PluginActions.SmsRequestAttachment(3, "att.png"),
+            PluginActions.SftpStartBrowsing(),
+            PluginActions.NotificationDismiss("n-1"),
+            PluginActions.NotificationReply("r-1", "On my way"),
+            PluginActions.NotificationAction("n-1", "Archive"),
+            PluginActions.NotificationRequestActive(),
+            PluginActions.ContactsSync(),
+            PluginActions.RemoteMove(5, -3),
+            PluginActions.RemoteClick(RemoteClickButton.Double),
+            PluginActions.RemoteScroll(0, -2),
+            PluginActions.RemoteKeyPress("v", 12, shift: true, ctrl: true, alt: false, superKey: true),
+            PluginActions.RemoteLock(false),
+            PluginActions.PresenterPointer(250, -500),
+            PluginActions.PresenterStop(),
+        ];
+
+        AssertEqual(35, samples.Length, "35 representative samples covering all 34 PluginActionKind values");
+        foreach (PluginActionPayload p in samples)
+        {
+            string json = p.ToJsonString();
+            using JsonDocument doc = JsonDocument.Parse(json);
+            Assert(doc.RootElement.ValueKind is JsonValueKind.Object or JsonValueKind.String, $"Valid JSON for {p.Kind}");
+        }
+
+        AssertEqual("{\"Ping\":{\"message\":null}}", samples[0].ToJsonString(), "Ping(null) exact serde JSON");
+        AssertEqual("{\"MprisSetPosition\":{\"player\":\"Spotify\",\"position_ms\":128500}}", samples[10].ToJsonString(), "MprisSetPosition exact serde JSON");
+        AssertEqual("{\"MprisSetLoopStatus\":{\"player\":\"Spotify\",\"loop_status\":\"Track\"}}", samples[11].ToJsonString(), "MprisSetLoopStatus exact serde JSON");
+        AssertEqual("{\"MprisSetShuffle\":{\"player\":\"Spotify\",\"shuffle\":true}}", samples[12].ToJsonString(), "MprisSetShuffle exact serde JSON");
+    }
+
+    // -----------------------------------------------------------------------
+    // 32. MPRIS SetPosition, SetLoopStatus, SetShuffle & Loop Cycling
+    // -----------------------------------------------------------------------
+    private static async Task TestMprisExtendedPositionLoopShuffleAsync()
+    {
+        AssertEqual("Playlist", FormattingHelpers.NextLoopStatusCycle(null), "null -> Playlist");
+        AssertEqual("Playlist", FormattingHelpers.NextLoopStatusCycle("None"), "None -> Playlist");
+        AssertEqual("Track", FormattingHelpers.NextLoopStatusCycle("Playlist"), "Playlist -> Track");
+        AssertEqual("None", FormattingHelpers.NextLoopStatusCycle("Track"), "Track -> None");
+        AssertEqual("Loop: Off", FormattingHelpers.LoopStatusLabel("None"), "Loop Off label");
+        AssertEqual("Loop: All", FormattingHelpers.LoopStatusLabel("Playlist"), "Loop All label");
+        AssertEqual("Loop: One", FormattingHelpers.LoopStatusLabel("Track"), "Loop One label");
+
+        byte[] playerSnapUtf8 = Encoding.UTF8.GetBytes(
+            "{\"ok\":true,\"data\":{\"daemon_state\":\"running\",\"error\":null,\"legacy_fallback\":false,\"snapshot\":{\"revision\":5,\"status\":{\"version\":\"0.3.0\",\"pid\":1,\"uptime_secs\":90,\"identity\":{\"device_id\":\"d1\",\"device_name\":\"Host\",\"device_type\":\"desktop\",\"fingerprint\":\"fp\",\"tcp_port\":1716},\"incoming_dir\":\"C:\\\\In\",\"connected\":[],\"paired\":[],\"pending_pairings\":[],\"transfers\":[],\"truncated\":false},\"telemetry\":[[\"p1\",{\"battery\":null,\"connectivity\":null,\"players\":[{\"player\":\"VLC\",\"title\":\"Song\",\"artist\":\"Band\",\"album\":\"LP\",\"is_playing\":true,\"pos_ms\":42000,\"length_ms\":180000,\"volume\":85,\"can_play\":true,\"can_pause\":true,\"can_go_next\":true,\"can_go_previous\":true,\"can_seek\":true,\"loop_status\":\"Track\",\"shuffle\":true}],\"sinks\":[],\"commands\":[],\"notifications\":[],\"sms\":{\"conversations\":[],\"messages\":[]},\"contacts\":{\"total_reported\":0,\"contacts\":[]},\"sftp\":{\"running\":false},\"peer_locked\":null,\"remote_keyboard_ready\":false,\"input_share_granted\":false,\"plugins\":[]}]],\"roster_plugins\":[],\"global_plugin_overrides\":[],\"device_plugin_overrides\":[],\"config\":{\"run_commands\":[],\"send_notifications_apps\":[],\"mmtelephony_enabled\":false,\"config_file\":\"\",\"log_file\":\"\"}}}}");
+        GuiSnapshotResult parsed = HandfastBridge.ParseGuiSnapshotEnvelope(playerSnapUtf8);
+        RemotePlayerTelemetry vlc = parsed.Snapshot!.TelemetryFor("p1")!.Players[0];
+        AssertEqual("Track", vlc.LoopStatus, "Deserialized loop_status");
+        AssertEqual(true, vlc.Shuffle, "Deserialized shuffle");
+
+        var backend = new InMemoryDaemonBackend
+        {
+            SnapshotResult = RunningSnapshotWithPeers(("p1", "Phone", true, false)),
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+
+        await ctrl.ExecutePluginActionAsync("p1", PluginActions.MprisSetPosition("VLC", 95_000), refreshAfter: false);
+        await ctrl.ExecutePluginActionAsync("p1", PluginActions.MprisSetLoopStatus("VLC", "Playlist"), refreshAfter: false);
+        await ctrl.ExecutePluginActionAsync("p1", PluginActions.MprisSetShuffle("VLC", false), refreshAfter: false);
+
+        AssertEqual(3, backend.DispatchedActions.Count, "3 extended MPRIS actions dispatched");
+        Assert(backend.DispatchedActions[0].ActionJson.Contains("\"position_ms\":95000", StringComparison.Ordinal), "position_ms dispatched");
+        Assert(backend.DispatchedActions[1].ActionJson.Contains("\"loop_status\":\"Playlist\"", StringComparison.Ordinal), "loop_status dispatched");
+        Assert(backend.DispatchedActions[2].ActionJson.Contains("\"shuffle\":false", StringComparison.Ordinal), "shuffle dispatched");
+    }
+
+    // -----------------------------------------------------------------------
+    // 33. CancelActiveTransferAsync & Enriched TransferSummary Deserialization
+    // -----------------------------------------------------------------------
+    private static async Task TestCancelTransferAndEnrichedSummaryAsync()
+    {
+        byte[] snapUtf8 = Encoding.UTF8.GetBytes(
+            "{\"ok\":true,\"data\":{\"daemon_state\":\"running\",\"error\":null,\"legacy_fallback\":false,\"snapshot\":{\"revision\":9,\"status\":{\"version\":\"0.3.0\",\"pid\":1,\"uptime_secs\":120,\"identity\":{\"device_id\":\"d1\",\"device_name\":\"Host\",\"device_type\":\"desktop\",\"fingerprint\":\"fp\",\"tcp_port\":1716},\"incoming_dir\":\"C:\\\\In\",\"connected\":[],\"paired\":[],\"pending_pairings\":[],\"transfers\":[{\"device_id\":\"p1\",\"transfer_id\":77,\"bytes\":1024,\"total\":4096,\"filename\":\"archive.tar.zst\",\"direction\":\"inbound\"}],\"truncated\":false},\"telemetry\":[],\"roster_plugins\":[],\"global_plugin_overrides\":[],\"device_plugin_overrides\":[],\"config\":{\"run_commands\":[],\"send_notifications_apps\":[],\"mmtelephony_enabled\":false,\"config_file\":\"\",\"log_file\":\"\"}}}}");
+        GuiSnapshotResult parsed = HandfastBridge.ParseGuiSnapshotEnvelope(snapUtf8);
+        TransferSummary tr = parsed.Snapshot!.Status.Transfers[0];
+        AssertEqual(77UL, tr.TransferId, "TransferId deserialized");
+        AssertEqual("archive.tar.zst", tr.Filename, "Filename deserialized");
+        AssertEqual("inbound", tr.Direction, "Direction deserialized");
+
+        var backend = new InMemoryDaemonBackend
+        {
+            SnapshotResult = parsed,
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+
+        await ctrl.CancelActiveTransferAsync("p1", 77UL, "archive.tar.zst");
+        AssertEqual(1, backend.CancelledTransfers.Count, "1 CancelTransferAsync call recorded");
+        AssertEqual(("p1", 77UL), backend.CancelledTransfers[0], "Exact (device_id, transfer_id) cancelled");
+    }
+
+    // -----------------------------------------------------------------------
+    // 34. Multi-File ShareFilesAsync Mid-Batch Cancellation
+    // -----------------------------------------------------------------------
+    private static async Task TestShareBatchMidStreamCancellationAsync()
+    {
+        var secondFileStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new InMemoryDaemonBackend
+        {
+            SnapshotResult = RunningSnapshotWithPeers(("peer_cancel", "Phone", true, false)),
+        };
+
+        int callIndex = 0;
+        backend.ShareFileHook = async (_, _, ct) =>
+        {
+            int idx = Interlocked.Increment(ref callIndex);
+            if (idx == 1)
+            {
+                return 2048UL;
+            }
+            secondFileStarted.TrySetResult();
+            await Task.Delay(5_000, ct);
+            return 2048UL;
+        };
+
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+
+        Task shareTask = ctrl.ShareFilesAsync("peer_cancel", [@"C:\Temp\f1.bin", @"C:\Temp\f2.bin", @"C:\Temp\f3.bin", @"C:\Temp\f4.bin"]);
+        await secondFileStarted.Task;
+
+        Assert(ctrl.CanCancelShareBatch, "CanCancelShareBatch is true while batch is active");
+        ctrl.CancelRemainingShareBatch();
+        await shareTask;
+
+        AssertEqual(0, ctrl.ActiveOutboundShares, "ActiveOutboundShares returns cleanly to 0 after mid-batch cancellation");
+        Assert(!ctrl.CanCancelShareBatch, "CanCancelShareBatch resets to false after batch ends");
+        AssertEqual(2, backend.SharedFiles.Count, "Files 3 and 4 skipped completely after mid-batch cancel");
+        AssertEqual(2, ctrl.TransferHistory.Count, "2 history entries recorded (1 sent, 1 cancelled)");
+        Assert(ctrl.TransferHistory[0].Succeeded, "First file recorded as succeeded");
+        Assert(!ctrl.TransferHistory[1].Succeeded, "Cancelled in-flight second file recorded as failed/cancelled");
+        AssertEqual("Cancelled by user", ctrl.TransferHistory[1].ErrorMessage, "Cancellation reason recorded");
+    }
+
+    // -----------------------------------------------------------------------
+    // 35. Phone Tail Normalization & SMS Contact Name Resolution
+    // -----------------------------------------------------------------------
+    private static void TestPhoneNormalizationAndContactResolution()
+    {
+        AssertEqual("5551234567", FormattingHelpers.NormalizePhoneTail("+1 (555) 123-4567"), "US E.164 normalizes to 10-digit tail");
+        AssertEqual("5551234567", FormattingHelpers.NormalizePhoneTail("555.123.4567"), "Formatted 10-digit matches E.164");
+        AssertEqual(string.Empty, FormattingHelpers.NormalizePhoneTail("12"), "Short <4-digit code does not false-match");
+
+        List<ContactSummary> contacts =
+        [
+            new ContactSummary
+            {
+                Uid = "u1",
+                FullName = "Alice Carter",
+                Phones = ["+1 (555) 123-4567"],
+                Emails = ["alice@example.org"],
+            },
+            new ContactSummary
+            {
+                Uid = "u2",
+                FullName = "Omar Hassan",
+                Phones = ["+20 100 987 6543"],
+            },
+        ];
+
+        AssertEqual("Alice Carter", FormattingHelpers.ResolveContactDisplayName("15551234567", contacts), "Matches E.164 without plus");
+        AssertEqual("Alice Carter (+15551234567)", FormattingHelpers.ResolveContactDisplayName("+15551234567", contacts, includeAddressWhenResolved: true), "Includes raw address when requested");
+        AssertEqual("Alice Carter", FormattingHelpers.ResolveContactDisplayName("ALICE@example.org", contacts), "Case-insensitive email match");
+        AssertEqual("Omar Hassan", FormattingHelpers.ResolveContactDisplayName("0100-987-6543", contacts), "Matches national trunk format against +20 E.164");
+        AssertEqual("+15559990000", FormattingHelpers.ResolveContactDisplayName("+15559990000", contacts), "Unmatched number returns raw address");
+        AssertEqual("Alice Carter, Omar Hassan", FormattingHelpers.ResolveConversationTitle(["555-123-4567", "+201009876543"], 88, contacts), "Group MMS resolves all matched participants");
+        AssertEqual("Conversation #88", FormattingHelpers.ResolveConversationTitle([], 88, contacts), "Empty address list falls back to thread ID");
+    }
+
+    // -----------------------------------------------------------------------
+    // 36. DiagnosticsReportBuilder Deterministic PII & Secret Scrubbing
+    // -----------------------------------------------------------------------
+    private static void TestDiagnosticsPiiScrubbing()
+    {
+        string raw =
+            @"2026-12-20T07:55:02Z WARN handfast v0.3.0 peer=a1b2c3d4e5f60718293a4b5c6d7e8f90 "
+            + @"uuid=550e8400-e29b-41d4-a716-446655440000 "
+            + @"sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "
+            + @"fp=AA:BB:CC:DD:EE:FF:00:11:22:33 "
+            + @"addr=192.168.1.42:1716 v6=[fe80::1ff:fe23:4567:890a]:1716 "
+            + @"uri=sftp://kdeuser:MyTopSecret99@10.0.0.8:1739/storage "
+            + @"sms=+1 (555) 867-5309 dir=C:\Users\alice_dev\AppData\Local\handfast\handfast.log";
+
+        string scrubbed = DiagnosticsReportBuilder.ScrubSensitiveText(
+            raw,
+            @"C:\Users\alice_dev",
+            ["MyTopSecret99"]);
+
+        Assert(scrubbed.Contains("2026-12-20T07:55:02Z", StringComparison.Ordinal), "ISO timestamp preserved");
+        Assert(scrubbed.Contains("v0.3.0", StringComparison.Ordinal), "Semantic version preserved");
+        Assert(!scrubbed.Contains("a1b2c3d4e5f60718293a4b5c6d7e8f90", StringComparison.Ordinal), "32-hex device ID scrubbed");
+        Assert(!scrubbed.Contains("550e8400-e29b-41d4-a716-446655440000", StringComparison.Ordinal), "UUID scrubbed");
+        Assert(!scrubbed.Contains("0123456789abcdef0123456789abcdef", StringComparison.Ordinal), "64-hex SHA-256 scrubbed");
+        Assert(!scrubbed.Contains("AA:BB:CC:DD:EE:FF:00:11:22:33", StringComparison.Ordinal), "Colon fingerprint scrubbed");
+        Assert(!scrubbed.Contains("192.168.1.42", StringComparison.Ordinal), "IPv4 scrubbed");
+        Assert(!scrubbed.Contains("10.0.0.8", StringComparison.Ordinal), "SFTP IPv4 scrubbed");
+        Assert(!scrubbed.Contains("fe80::1ff:fe23:4567:890a", StringComparison.Ordinal), "IPv6 scrubbed");
+        Assert(!scrubbed.Contains("MyTopSecret99", StringComparison.Ordinal), "SFTP password scrubbed");
+        Assert(!scrubbed.Contains("867-5309", StringComparison.Ordinal), "Phone number scrubbed");
+        Assert(!scrubbed.Contains("alice_dev", StringComparison.Ordinal), "Windows username path scrubbed");
+        Assert(scrubbed.Contains("<USER_HOME>", StringComparison.Ordinal), "Replaced with <USER_HOME> placeholder");
+    }
+
+    // -----------------------------------------------------------------------
+    // 37. BuildRedactedDiagnosticsAsync End-to-End Zero-PII Report
+    // -----------------------------------------------------------------------
+    private static async Task TestBuildRedactedDiagnosticsEndToEndAsync()
+    {
+        const string peerId = "feedfacecafebeef0123456789abcdef";
+        var snap = RunningSnapshotWithPeers((peerId, "SecretPhone", true, true));
+        snap.Snapshot!.Status.Identity.DeviceId = "deadbeefcafebabe0123456789abcdef";
+        snap.Snapshot.Status.Identity.Fingerprint = "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa";
+        snap.Snapshot.RosterPlugins =
+        [
+            new PluginSlotStatus
+            {
+                Name = "contacts",
+                Enabled = true,
+                Healthy = false,
+                DesktopSupported = true,
+                FailureReason = @"Failed to read C:\Users\secret_person\Contacts for 192.168.50.9",
+            },
+        ];
+
+        var backend = new InMemoryDaemonBackend(@"C:\Users\secret_person\AppData\Local\handfast")
+        {
+            SnapshotResult = snap,
+            DoctorResult = new DoctorReport
+            {
+                Healthy = false,
+                StoreStats = new DoctorStoreStats { DeviceCount = 2, PairedCount = 1, FileBytes = 32_768, HasIdentity = true },
+                Checks =
+                [
+                    new DoctorCheckItem { Name = "state_dir", Ok = true, Detail = @"ACL verified on C:\Users\secret_person\AppData\Local\handfast" },
+                ],
+            },
+            LogTail = new LogTailSnapshot
+            {
+                FileSize = 512,
+                Entries =
+                [
+                    new LogEntry { Level = "INFO", Raw = "12:00:00 INFO ignored info line 192.168.50.9" },
+                    new LogEntry { Level = "ERROR", Raw = $"12:00:05 ERROR tls handshake failed for {peerId} at 192.168.50.9" },
+                ],
+            },
+        };
+        backend.SftpSecretsByDevice[peerId] = new SftpCredentials
+        {
+            Host = "192.168.50.9",
+            Port = 1739,
+            User = "sftp_secret_usr",
+            Password = "UltraSecretPassword42!",
+        };
+
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+        await ctrl.LoadSftpCredentialsAsync(peerId);
+
+        string report = await ctrl.BuildRedactedDiagnosticsAsync();
+        Assert(report.Contains("## Doctor Checks (`healthy=False`)", StringComparison.Ordinal), "Doctor section included");
+        Assert(report.Contains("Faulted `contacts`", StringComparison.Ordinal), "Faulted plugin included");
+        Assert(report.Contains("## Recent Warnings & Errors (1)", StringComparison.Ordinal), "Only WARN/ERROR log entries included");
+        Assert(!report.Contains("secret_person", StringComparison.Ordinal), "User profile scrubbed everywhere");
+        Assert(!report.Contains("192.168.50.9", StringComparison.Ordinal), "IPv4 scrubbed everywhere");
+        Assert(!report.Contains(peerId, StringComparison.Ordinal), "Peer device ID scrubbed");
+        Assert(!report.Contains("deadbeefcafebabe0123456789abcdef", StringComparison.Ordinal), "Host device ID scrubbed");
+        Assert(!report.Contains("99887766554433221100ffeeddccbbaa", StringComparison.Ordinal), "Host fingerprint scrubbed");
+        Assert(!report.Contains("UltraSecretPassword42!", StringComparison.Ordinal), "Cached SFTP password scrubbed");
+        Assert(!report.Contains("sftp_secret_usr", StringComparison.Ordinal), "Cached SFTP user scrubbed");
+    }
+
+    // -----------------------------------------------------------------------
+    // 38. RunDoctorAsync FFI Envelope Parsing & Offline Fallback
+    // -----------------------------------------------------------------------
+    private static async Task TestRunDoctorEnvelopeAndFallbackAsync()
+    {
+        byte[] doctorUtf8 = Encoding.UTF8.GetBytes(
+            "{\"ok\":true,\"data\":{\"healthy\":true,\"version\":\"0.3.0\",\"platform\":\"windows\",\"daemon_running\":true,\"daemon_pid\":4242,\"daemon_uptime_secs\":900,\"autostart_installed\":true,\"firewall_ok\":false,\"store_stats\":{\"file_bytes\":131072,\"device_count\":4,\"paired_count\":2,\"plugin_override_count\":3,\"setting_count\":5,\"has_identity\":true,\"compacted\":false},\"checks\":[{\"name\":\"ipc\",\"status\":\"ok\",\"detail\":\"Pipe ready\"},{\"name\":\"fw\",\"status\":\"warn\",\"detail\":\"UDP 1716 blocked\"}]}}");
+        DoctorReport doc = HandfastBridge.ParseDoctorReportEnvelope(doctorUtf8);
+        Assert(doc.Healthy, "DoctorReport.Healthy parsed");
+        AssertEqual("windows", doc.Platform, "DoctorReport.Platform parsed");
+        AssertEqual(131072UL, doc.StoreStats!.FileBytes, "StoreStats.FileBytes parsed");
+        AssertEqual(4UL, doc.StoreStats.DeviceCount, "StoreStats.DeviceCount parsed");
+        AssertEqual(2UL, doc.StoreStats.PairedCount, "StoreStats.PairedCount parsed");
+        AssertEqual(2, doc.Checks.Count, "2 doctor checks parsed");
+        Assert(doc.Checks[0].IsHealthy, "status='ok' treated as healthy");
+        AssertEqual("Pipe ready", doc.Checks[0].EffectiveDetail, "detail parsed");
+        Assert(!doc.Checks[1].IsHealthy, "status='warn' treated as non-ok");
+
+        var backend = new InMemoryDaemonBackend
+        {
+            DoctorException = new HandfastBridgeException("unknown op run_doctor"),
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        await ctrl.InitializeAsync(cliMinimized: false);
+
+        string fallbackReport = await ctrl.BuildRedactedDiagnosticsAsync();
+        Assert(fallbackReport.Contains("# Handfast Redacted Diagnostics Report", StringComparison.Ordinal), "Report degrades gracefully when run_doctor is unsupported");
+        Assert(!fallbackReport.Contains("## Doctor Checks", StringComparison.Ordinal), "Doctor section omitted cleanly on fallback");
+    }
+
+    // -----------------------------------------------------------------------
+    // 39. Zero-XAML --minimized Deferred Window Lifecycle
+    // -----------------------------------------------------------------------
+    private static async Task TestMinimizedDeferredWindowLifecycleAsync()
+    {
+        var backend = new InMemoryDaemonBackend
+        {
+            TraySupported = true,
+            SnapshotResult = RunningSnapshotWithPeers(("peer_min", "Phone", true, false)),
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+
+        var visibilityEvents = new List<bool>();
+        ctrl.WindowVisibilityRequested += v => visibilityEvents.Add(v);
+
+        await ctrl.InitializeAsync(cliMinimized: true);
+        Assert(!ctrl.WindowVisible, "WindowVisible stays false on --minimized startup");
+        Assert(!visibilityEvents.Contains(true), "Zero WindowVisibilityRequested(true) fired during --minimized startup (0 XAML MainWindow constructed)");
+
+        // Simulate user clicking the system tray icon -> wakes deferred MainWindow!
+        backend.EnqueueTrayEvent(new TrayEventDto { Kind = "toggle_window" });
+        await Task.Delay(25);
+        Assert(ctrl.WindowVisible, "Tray toggle_window transitions WindowVisible to true");
+        Assert(visibilityEvents.Contains(true), "WindowVisibilityRequested(true) fires on tray click to construct deferred MainWindow");
+    }
+
+    // -----------------------------------------------------------------------
+    // 40. Tray Quit During --minimized Session Shuts Down Without Window
+    // -----------------------------------------------------------------------
+    private static async Task TestMinimizedTrayOnlyQuitLifecycleAsync()
+    {
+        var backend = new InMemoryDaemonBackend { TraySupported = true };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+
+        bool windowEverShown = false;
+        int quitEvents = 0;
+        ctrl.WindowVisibilityRequested += v =>
+        {
+            if (v) windowEverShown = true;
+        };
+        ctrl.QuitRequested += () => quitEvents++;
+
+        await ctrl.InitializeAsync(cliMinimized: true);
+        backend.EnqueueTrayEvent(new TrayEventDto { Kind = "quit" });
+        for (int i = 0; i < 40 && quitEvents == 0; i++)
+        {
+            await Task.Delay(5);
+        }
+
+        Assert(!windowEverShown, "Window never instantiated before quit");
+        Assert(ctrl.IsQuitting, "Controller entered IsQuitting state");
+        AssertEqual(1, quitEvents, "QuitRequested fired cleanly to exit tray-only process");
+        Assert(backend.TrayShutdownCount >= 1, "TrayShutdown invoked on tray-only quit");
+    }
+
+    // -----------------------------------------------------------------------
+    // 41. Dropped / Pasted Text Payload Classification (URL vs Plain Text)
+    // -----------------------------------------------------------------------
+    private static void TestDroppedTextPayloadClassification()
+    {
+        AssertEqual(DroppedTextKind.Empty, FormattingHelpers.ClassifyDroppedTextPayload(null), "null -> Empty");
+        AssertEqual(DroppedTextKind.Empty, FormattingHelpers.ClassifyDroppedTextPayload("   \r\n "), "whitespace -> Empty");
+        AssertEqual(DroppedTextKind.Url, FormattingHelpers.ClassifyDroppedTextPayload("  https://github.com/mheci/handfast/pull/320 "), "https URL -> Url");
+        AssertEqual(DroppedTextKind.Url, FormattingHelpers.ClassifyDroppedTextPayload("mailto:security@example.org"), "mailto -> Url");
+        AssertEqual(DroppedTextKind.PlainText, FormattingHelpers.ClassifyDroppedTextPayload("file:///C:/Windows/System32/calc.exe"), "disallowed file:// scheme -> PlainText (not auto-opened as URL)");
+        AssertEqual(DroppedTextKind.PlainText, FormattingHelpers.ClassifyDroppedTextPayload("Meeting notes from standup"), "normal text -> PlainText");
+    }
+
+    // -----------------------------------------------------------------------
+    // 42. Zero-Allocation Regression on PluginActionPayload FFI Request Formatting
+    // -----------------------------------------------------------------------
+    private static void TestZeroAllocationPluginActionFormatting()
+    {
+        PluginActionPayload pos = PluginActions.MprisSetPosition("Spotify", 64_000);
+        PluginActionPayload loop = PluginActions.MprisSetLoopStatus("Spotify", "Playlist");
+        PluginActionPayload shuf = PluginActions.MprisSetShuffle("Spotify", true);
+        PluginActionPayload click = PluginActions.RemoteClick(RemoteClickButton.Right);
+
+        for (int w = 0; w < 50; w++)
+        {
+            _ = HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", pos);
+            _ = HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", loop);
+            _ = HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", shuf);
+            _ = HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", click);
+        }
+
+        ForceCleanGc();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int totalBytes = 0;
+        for (int i = 0; i < 1_000; i++)
+        {
+            totalBytes += HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", pos);
+            totalBytes += HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", loop);
+            totalBytes += HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", shuf);
+            totalBytes += HandfastBridge.FormatPluginActionRequestUtf8(@"C:\HandfastBench", "peer_01", click);
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert(totalBytes > 400_000, "Formatted >400 KB of UTF-8 FFI requests");
+        AssertEqual(0L, allocated, "4,000 PluginActionPayload UTF-8 FFI request serializations MUST allocate 0 bytes");
+    }
+
     // Specialized test helper backends for Suites 10, 12, and 26
     private sealed class RollbackSimulatingBackend : IDaemonBackend
     {
@@ -1482,9 +1931,10 @@ public static class Program
         public Task<string> PairRequestAsync(string deviceId, CancellationToken ct = default) => _inner.PairRequestAsync(deviceId, ct);
         public Task PairingDecisionAsync(string deviceId, bool accept, string fingerprint, CancellationToken ct = default) => _inner.PairingDecisionAsync(deviceId, accept, fingerprint, ct);
         public Task UnpairAsync(string deviceId, CancellationToken ct = default) => _inner.UnpairAsync(deviceId, ct);
-        public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
+        public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
         public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) => _inner.SendRealtimePointer(deviceId, kind, dx, dy);
         public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) => _inner.ShareFileAsync(deviceId, path, ct);
+        public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) => _inner.CancelTransferAsync(deviceId, transferId, ct);
         public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetGlobalPluginEnabledAsync(plugin, enabled, ct);
         public Task SetDevicePluginEnabledAsync(string deviceId, string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetDevicePluginEnabledAsync(deviceId, plugin, enabled, ct);
         public Task<bool> SaveConfigAsync(SaveConfigRequest config, CancellationToken ct = default) => _inner.SaveConfigAsync(config, ct);
@@ -1497,6 +1947,7 @@ public static class Program
         public Task UninstallServiceAsync(CancellationToken ct = default) => _inner.UninstallServiceAsync(ct);
         public Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default) => _inner.CheckUpdatesAsync(ct);
         public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) => _inner.ApplyUpdateAsync(ct);
+        public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) => _inner.RunDoctorAsync(ct);
     }
 
     private sealed class UptimeSteppingBackend : IDaemonBackend
@@ -1549,9 +2000,10 @@ public static class Program
         public Task<string> PairRequestAsync(string deviceId, CancellationToken ct = default) => _inner.PairRequestAsync(deviceId, ct);
         public Task PairingDecisionAsync(string deviceId, bool accept, string fingerprint, CancellationToken ct = default) => _inner.PairingDecisionAsync(deviceId, accept, fingerprint, ct);
         public Task UnpairAsync(string deviceId, CancellationToken ct = default) => _inner.UnpairAsync(deviceId, ct);
-        public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
+        public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
         public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) => _inner.SendRealtimePointer(deviceId, kind, dx, dy);
         public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) => _inner.ShareFileAsync(deviceId, path, ct);
+        public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) => _inner.CancelTransferAsync(deviceId, transferId, ct);
         public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetGlobalPluginEnabledAsync(plugin, enabled, ct);
         public Task SetDevicePluginEnabledAsync(string deviceId, string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetDevicePluginEnabledAsync(deviceId, plugin, enabled, ct);
         public Task<bool> SaveConfigAsync(SaveConfigRequest config, CancellationToken ct = default) => _inner.SaveConfigAsync(config, ct);
@@ -1564,6 +2016,7 @@ public static class Program
         public Task UninstallServiceAsync(CancellationToken ct = default) => _inner.UninstallServiceAsync(ct);
         public Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default) => _inner.CheckUpdatesAsync(ct);
         public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) => _inner.ApplyUpdateAsync(ct);
+        public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) => _inner.RunDoctorAsync(ct);
     }
 
     private sealed class CountingLogBackend : IDaemonBackend
@@ -1599,9 +2052,10 @@ public static class Program
         public Task<string> PairRequestAsync(string deviceId, CancellationToken ct = default) => _inner.PairRequestAsync(deviceId, ct);
         public Task PairingDecisionAsync(string deviceId, bool accept, string fingerprint, CancellationToken ct = default) => _inner.PairingDecisionAsync(deviceId, accept, fingerprint, ct);
         public Task UnpairAsync(string deviceId, CancellationToken ct = default) => _inner.UnpairAsync(deviceId, ct);
-        public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
+        public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) => _inner.PluginActionAsync(deviceId, action, ct);
         public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) => _inner.SendRealtimePointer(deviceId, kind, dx, dy);
         public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) => _inner.ShareFileAsync(deviceId, path, ct);
+        public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) => _inner.CancelTransferAsync(deviceId, transferId, ct);
         public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetGlobalPluginEnabledAsync(plugin, enabled, ct);
         public Task SetDevicePluginEnabledAsync(string deviceId, string plugin, bool? enabled, CancellationToken ct = default) => _inner.SetDevicePluginEnabledAsync(deviceId, plugin, enabled, ct);
         public Task<bool> SaveConfigAsync(SaveConfigRequest config, CancellationToken ct = default) => _inner.SaveConfigAsync(config, ct);
@@ -1613,6 +2067,7 @@ public static class Program
         public Task UninstallServiceAsync(CancellationToken ct = default) => _inner.UninstallServiceAsync(ct);
         public Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default) => _inner.CheckUpdatesAsync(ct);
         public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) => _inner.ApplyUpdateAsync(ct);
+        public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) => _inner.RunDoctorAsync(ct);
     }
 
     // -----------------------------------------------------------------------
@@ -2330,9 +2785,10 @@ public static class Program
         public Task<string> PairRequestAsync(string deviceId, CancellationToken ct = default) => Task.FromResult("00000000");
         public Task PairingDecisionAsync(string deviceId, bool accept, string fingerprint, CancellationToken ct = default) => Task.CompletedTask;
         public Task UnpairAsync(string deviceId, CancellationToken ct = default) => Task.CompletedTask;
-        public Task PluginActionAsync(string deviceId, JsonNode action, CancellationToken ct = default) => Task.CompletedTask;
+        public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) => Task.CompletedTask;
         public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) { }
         public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) => Task.FromResult(0UL);
+        public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) => Task.CompletedTask;
         public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) => Task.CompletedTask;
         public Task SetDevicePluginEnabledAsync(string deviceId, string plugin, bool? enabled, CancellationToken ct = default) => Task.CompletedTask;
         public Task<bool> SaveConfigAsync(SaveConfigRequest config, CancellationToken ct = default) => Task.FromResult(false);
@@ -2351,5 +2807,6 @@ public static class Program
         public Task UninstallServiceAsync(CancellationToken ct = default) => Task.CompletedTask;
         public Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default) => Task.FromResult(new UpdateCheckInfo());
         public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) => Task.FromResult(new UpdateApplyInfo());
+        public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) => Task.FromResult(new DoctorReport { Healthy = true });
     }
 }

@@ -18,6 +18,7 @@ pub mod winacl;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 pub use error::{DesktopError, Result};
@@ -36,7 +37,7 @@ pub use traits::{
 };
 
 /// Presence of desktop adapters on the current host.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopCapabilities {
     /// Clipboard read/write is available.
     pub clipboard: bool,

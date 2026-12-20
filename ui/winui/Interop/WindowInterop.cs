@@ -146,11 +146,16 @@ public static partial class WindowInterop
     /// so cold-boot WinRT/XAML initialization temporaries are returned from Private Commit
     /// without calling <c>K32EmptyWorkingSet</c> on hot visible pages.
     /// </summary>
-    public static void ScheduleStartupHeapCompaction()
+    public static void ScheduleStartupHeapCompaction(bool trimWorkingSetWhenHidden = false)
     {
         _ = Task.Run(async () =>
         {
             await Task.Delay(1_500).ConfigureAwait(false);
+            if (trimWorkingSetWhenHidden && App.MainWindowInstance is null && App.Controller is { WindowVisible: false })
+            {
+                TrimWorkingSet(force: true);
+                return;
+            }
             try
             {
                 GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;

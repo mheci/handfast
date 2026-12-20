@@ -97,6 +97,12 @@ pub struct RemotePlayerTelemetry {
     pub can_go_previous: bool,
     /// Whether the player supports `Seek`.
     pub can_seek: bool,
+    /// Loop status (`"None"`, `"Track"`, or `"Playlist"`), when reported.
+    #[serde(default)]
+    pub loop_status: Option<String>,
+    /// Whether shuffle mode is active, when reported.
+    #[serde(default)]
+    pub shuffle: Option<bool>,
 }
 
 /// One remote audio sink cached by `remotesystemvolume`.
