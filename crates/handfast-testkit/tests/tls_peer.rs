@@ -1,5 +1,7 @@
 //! Independent TLS peer behavior.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::PathBuf;
 
 use handfast_testkit::frame::TestkitError;

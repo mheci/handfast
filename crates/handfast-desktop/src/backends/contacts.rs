@@ -74,6 +74,21 @@ impl VcardDirectory {
     }
 }
 
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_dir(root: &Path) -> Vec<(String, i64, PathBuf)> {
     let Ok(directory) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -81,13 +96,13 @@ fn read_dir(root: &Path) -> Vec<(String, i64, PathBuf)> {
     let mut found = Vec::new();
     for entry in directory.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(&metadata) || !metadata.is_file() {
             continue;
         }
         let Some(uid) = VcardDirectory::uid_for(&path) else {
-            continue;
-        };
-        let Ok(metadata) = entry.metadata() else {
             continue;
         };
         if metadata.len() > MAX_VCARD_BYTES {

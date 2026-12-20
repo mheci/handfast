@@ -95,6 +95,34 @@ impl Default for PayloadLimits {
     }
 }
 
+impl PayloadLimits {
+    /// Configure an explicit inclusive payload port range (`port_min..=port_max`).
+    #[must_use]
+    pub const fn with_port_range(mut self, port_min: u16, port_max: u16) -> Self {
+        self.port_min = port_min;
+        self.port_max = port_max;
+        self
+    }
+
+    /// Use OS-assigned ephemeral payload ports (`0..=0`) and accept any
+    /// non-zero offered port, eliminating `1739..=1764` port contention across
+    /// parallel test binaries.
+    #[must_use]
+    pub const fn with_ephemeral_ports(mut self) -> Self {
+        self.port_min = 0;
+        self.port_max = 0;
+        self
+    }
+
+    fn allows_port(&self, port: u16) -> bool {
+        if self.port_min == 0 && self.port_max == 0 {
+            port != 0
+        } else {
+            (self.port_min..=self.port_max).contains(&port)
+        }
+    }
+}
+
 /// The bytes one sender writes, or one receiver reads.
 pub struct PayloadSource {
     /// Declared size, or `None` when the length is unknown.
@@ -227,7 +255,7 @@ impl PayloadService {
         peer: PayloadPeer,
         offer: PayloadOffer,
     ) -> Result<PendingPayload, PayloadError> {
-        if !(self.limits.port_min..=self.limits.port_max).contains(&offer.port) {
+        if !self.limits.allows_port(offer.port) {
             return Err(PayloadError::PortOutOfRange(offer.port));
         }
         let permit = acquire_permit(

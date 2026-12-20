@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, RemotePlayerTelemetry,
 };
 use serde_json::{json, Map, Value};
 
@@ -43,7 +43,7 @@ const ACTIONS: &[&str] = &[
 const MAX_SEEK_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What one `kdeconnect.mpris` packet told us about one player.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RemotePlayer {
     /// Whether the phone reports the player as playing.
     playing: bool,
@@ -51,12 +51,39 @@ struct RemotePlayer {
     title: Option<String>,
     /// Track artist, when the phone sent one.
     artist: Option<String>,
+    /// Track album, when the phone sent one.
+    album: Option<String>,
     /// Playback position, in milliseconds.
     position_ms: i64,
     /// Track length, in milliseconds.
     length_ms: i64,
     /// Player volume, 0-100.
     volume: Option<u8>,
+    /// Transport capability flags (defaulting to `true` when omitted by peer).
+    can_play: bool,
+    can_pause: bool,
+    can_go_next: bool,
+    can_go_previous: bool,
+    can_seek: bool,
+}
+
+impl Default for RemotePlayer {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            title: None,
+            artist: None,
+            album: None,
+            position_ms: 0,
+            length_ms: 0,
+            volume: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            can_seek: true,
+        }
+    }
 }
 
 impl RemotePlayer {
@@ -74,6 +101,9 @@ impl RemotePlayer {
         if let Some(artist) = body.get("artist").and_then(Value::as_str) {
             self.artist = Some(artist.to_string());
         }
+        if let Some(album) = body.get("album").and_then(Value::as_str) {
+            self.album = Some(album.to_string());
+        }
         if let Some(position) = body.get("pos").and_then(Value::as_i64) {
             self.position_ms = position.max(0);
         }
@@ -82,6 +112,21 @@ impl RemotePlayer {
         }
         if let Some(volume) = body.get("volume").and_then(Value::as_i64) {
             self.volume = Some(volume.clamp(0, 100) as u8);
+        }
+        if let Some(can_play) = body.get("canPlay").and_then(Value::as_bool) {
+            self.can_play = can_play;
+        }
+        if let Some(can_pause) = body.get("canPause").and_then(Value::as_bool) {
+            self.can_pause = can_pause;
+        }
+        if let Some(can_next) = body.get("canGoNext").and_then(Value::as_bool) {
+            self.can_go_next = can_next;
+        }
+        if let Some(can_prev) = body.get("canGoPrevious").and_then(Value::as_bool) {
+            self.can_go_previous = can_prev;
+        }
+        if let Some(can_seek) = body.get("canSeek").and_then(Value::as_bool) {
+            self.can_seek = can_seek;
         }
     }
 }
@@ -326,6 +371,87 @@ impl Plugin for MprisRemotePlugin {
         }
         Ok(self.apply(packet))
     }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.players.clear();
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.players = self
+            .players
+            .iter()
+            .map(|(name, player)| RemotePlayerTelemetry {
+                player: name.clone(),
+                title: player.title.clone(),
+                artist: player.artist.clone(),
+                album: player.album.clone(),
+                is_playing: player.playing,
+                pos_ms: player.position_ms,
+                length_ms: player.length_ms,
+                volume: player.volume,
+                can_play: player.can_play,
+                can_pause: player.can_pause,
+                can_go_next: player.can_go_next,
+                can_go_previous: player.can_go_previous,
+                can_seek: player.can_seek,
+            })
+            .collect();
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        let outgoing = match action {
+            PluginAction::MprisListPlayers => Outgoing::PlayerList,
+            PluginAction::MprisRequestNowPlaying { player } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::NowPlaying {
+                    player: player.clone(),
+                }
+            }
+            PluginAction::MprisControl { player, action } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                let Some(wire_action) = ACTIONS.iter().find(|known| **known == action.as_str())
+                else {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::UnsupportedAction.to_string(),
+                    ));
+                };
+                Outgoing::Action {
+                    player: player.clone(),
+                    action: (*wire_action).to_string(),
+                }
+            }
+            PluginAction::MprisSetVolume { player, volume } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Outgoing::Volume {
+                    player: player.clone(),
+                    volume: (*volume).min(100),
+                }
+            }
+            PluginAction::MprisSeek { player, offset_ms } => {
+                valid_player(player).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                if *offset_ms == 0 || offset_ms.unsigned_abs() > MAX_SEEK_MS as u64 {
+                    return Err(PluginError::InvalidAction(
+                        RemoteError::InvalidSeek.to_string(),
+                    ));
+                }
+                Outgoing::Seek {
+                    player: player.clone(),
+                    offset_ms: *offset_ms,
+                }
+            }
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        Ok(PluginOutput::new().with_packet(outgoing.packet()?))
+    }
 }
 
 /// Builds MPRIS remote plugin instances.
@@ -537,5 +663,48 @@ mod tests {
             Packet::from_body(types::MPRIS_REQUEST, &json!({ "requestPlayerList": true })).unwrap();
         assert!(feed(&mut plugin, &packet).await.packets.is_empty());
         assert!(plugin.players().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_action_emits_mpris_requests_immediately() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = MprisRemotePlugin::new();
+
+        let list = plugin
+            .on_action(&mut ctx, &PluginAction::MprisListPlayers)
+            .await
+            .unwrap();
+        assert_eq!(list.packets.len(), 1);
+        assert_eq!(list.packets[0].body["requestPlayerList"], json!(true));
+
+        let ctrl = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisControl {
+                    player: "vlc".to_string(),
+                    action: "PlayPause".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl.packets[0].body["player"], json!("vlc"));
+        assert_eq!(ctrl.packets[0].body["action"], json!("PlayPause"));
+
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::MprisControl {
+                    player: "vlc".to_string(),
+                    action: "BadAction".to_string(),
+                },
+            )
+            .await
+            .is_err());
     }
 }

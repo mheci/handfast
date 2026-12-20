@@ -39,13 +39,17 @@ pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// Deadline for one release request or asset download.
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Hosts an update may be fetched from. A final URL after redirects is checked
-/// against the same list.
+/// Hosts an update may be fetched from. Every initial URL and every redirect
+/// hop is checked against this exact list before the request is sent.
 pub const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 ];
+
+/// Maximum number of validated HTTPS redirect hops followed per request.
+const MAX_REDIRECTS: usize = 5;
 
 const RENAME_ATTEMPTS: u32 = 3;
 const RENAME_DELAY: Duration = Duration::from_millis(200);
@@ -98,7 +102,11 @@ fn parse_component(part: Option<&str>, tag: &str) -> Result<u64, UpdateError> {
 /// This build's version, from the package metadata.
 #[must_use]
 pub fn current_version() -> Version {
-    Version::parse_tag(env!("CARGO_PKG_VERSION")).expect("cargo sets a semver package version")
+    Version::parse_tag(env!("CARGO_PKG_VERSION")).unwrap_or(Version {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    })
 }
 
 /// The release asset name for a target triple, with the platform's exe suffix.
@@ -169,12 +177,76 @@ impl GitHub {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(UPDATE_TIMEOUT))
+            .max_redirects(0)
+            .http_status_as_error(false)
             .user_agent(concat!("handfast/", env!("CARGO_PKG_VERSION")))
             .build();
         Self {
             agent: config.into(),
         }
     }
+
+    /// Perform a GET request while validating every redirect hop against
+    /// [`check_url`] *before* following it.
+    fn get_validated(
+        &self,
+        initial_url: &str,
+        accept: Option<&str>,
+    ) -> Result<ureq::http::Response<ureq::Body>, UpdateError> {
+        let mut current = initial_url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            check_url(&current)?;
+            let mut request = self.agent.get(&current);
+            if let Some(header) = accept {
+                request = request.header("Accept", header);
+            }
+            let response = request.call().map_err(http_error)?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(location) = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Err(UpdateError::Http(format!(
+                        "redirect {status} missing Location header"
+                    )));
+                };
+                current = resolve_redirect(&current, location)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(UpdateError::Http(format!("http status {status}")));
+            }
+            check_url(&response.get_uri().to_string())?;
+            return Ok(response);
+        }
+        Err(UpdateError::Http("too many redirects".to_string()))
+    }
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String, UpdateError> {
+    if location.starts_with("//") {
+        return Err(UpdateError::Url(format!(
+            "protocol-relative redirect rejected: {location}"
+        )));
+    }
+    if location.starts_with("https://") || location.starts_with("http://") {
+        check_url(location)?;
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') {
+        let Some(rest) = base.strip_prefix("https://") else {
+            return Err(UpdateError::Url(format!("{base} is not https")));
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let resolved = format!("https://{authority}{location}");
+        check_url(&resolved)?;
+        return Ok(resolved);
+    }
+    Err(UpdateError::Url(format!(
+        "unsupported redirect target {location}"
+    )))
 }
 
 impl Default for GitHub {
@@ -199,14 +271,7 @@ struct AssetJson {
 impl ReleaseSource for GitHub {
     fn latest_release(&self) -> Result<Release, UpdateError> {
         let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-        check_url(&url)?;
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(http_error)?;
-        check_url(&response.get_uri().to_string())?;
+        let mut response = self.get_validated(&url, Some("application/vnd.github+json"))?;
         let body = response.body_mut().read_to_string().map_err(http_error)?;
         let release: ReleaseJson = serde_json::from_str(&body)?;
         Ok(Release {
@@ -223,9 +288,7 @@ impl ReleaseSource for GitHub {
     }
 
     fn download(&self, url: &str, sink: &mut dyn Write) -> Result<u64, UpdateError> {
-        check_url(url)?;
-        let response = self.agent.get(url).call().map_err(http_error)?;
-        check_url(&response.get_uri().to_string())?;
+        let response = self.get_validated(url, None)?;
         let mut body = response.into_body();
         let mut reader = body.as_reader().take(MAX_ASSET_BYTES + 1);
         let written = io::copy(&mut reader, &mut *sink)?;
@@ -332,8 +395,7 @@ fn parse_hex(value: &str) -> Option<[u8; 32]> {
 /// # Errors
 ///
 /// Fails when the scheme is not `https`, the authority carries user
-/// information, or the host is not [`ALLOWED_HOSTS`] or a
-/// `*.githubusercontent.com` name.
+/// information, or the host is not in [`ALLOWED_HOSTS`].
 pub fn check_url(url: &str) -> Result<(), UpdateError> {
     let Some(rest) = url.strip_prefix("https://") else {
         return Err(UpdateError::Url(format!("{url} is not https")));
@@ -347,7 +409,7 @@ pub fn check_url(url: &str) -> Result<(), UpdateError> {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if ALLOWED_HOSTS.contains(&host.as_str()) || host.ends_with(".githubusercontent.com") {
+    if ALLOWED_HOSTS.contains(&host.as_str()) {
         return Ok(());
     }
     Err(UpdateError::Host(host))
@@ -510,7 +572,7 @@ impl<'a> Updater<'a> {
             return Ok(false);
         }
         self.service
-            .start(self.control)
+            .start_or_spawn_detached(self.control)
             .map_err(|error| UpdateError::Restart(error.to_string()))?;
         Ok(true)
     }
@@ -578,6 +640,43 @@ impl<'a> Updater<'a> {
     }
 }
 
+/// Non-interactive helper for checking the latest GitHub release against the
+/// current binary version.
+///
+/// # Errors
+///
+/// Fails on transport, parse, or version errors.
+pub fn check_latest_release(data_dir: &Path) -> Result<Check, UpdateError> {
+    let exe = std::env::current_exe()?;
+    let log = crate::service::default_log_path(data_dir);
+    let runner = crate::service::SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    let control = crate::service::LocalControl::new(data_dir.to_path_buf())?;
+    let source = GitHub::new();
+    let verifier = Authenticode;
+    let updater = Updater::new(&source, &verifier, &control, &service);
+    updater.check()
+}
+
+/// Non-interactive helper for downloading, verifying (SHA-256 + Windows
+/// Authenticode), and applying the latest GitHub release to the running binary.
+///
+/// # Errors
+///
+/// Fails if no newer release exists, verification fails, or the binary cannot
+/// be replaced.
+pub fn apply_latest_release(data_dir: &Path) -> Result<Applied, UpdateError> {
+    let exe = std::env::current_exe()?;
+    let log = crate::service::default_log_path(data_dir);
+    let runner = crate::service::SystemCommands;
+    let service = Service::new(exe.clone(), data_dir.to_path_buf(), log, &runner)?;
+    let control = crate::service::LocalControl::new(data_dir.to_path_buf())?;
+    let source = GitHub::new();
+    let verifier = Authenticode;
+    let updater = Updater::new(&source, &verifier, &control, &service);
+    updater.apply(&exe)
+}
+
 fn check_release(release: &Release) -> Result<Check, UpdateError> {
     Ok(Check {
         current: current_version(),
@@ -587,18 +686,45 @@ fn check_release(release: &Release) -> Result<Check, UpdateError> {
 }
 
 fn create_temp(temp: &Path) -> Result<std::fs::File, UpdateError> {
-    std::fs::File::create(temp).map_err(|error| {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-        ) {
-            UpdateError::NotWritable {
-                directory: temp.parent().map(Path::to_path_buf).unwrap_or_default(),
+    // Refuse to follow a pre-planted symlink or reparse point at the temp path;
+    // remove a stale regular leftover before creating exclusively.
+    if let Ok(metadata) = std::fs::symlink_metadata(temp) {
+        let is_reparse = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             }
-        } else {
-            UpdateError::Io(error)
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if metadata.file_type().is_symlink() || is_reparse || !metadata.is_file() {
+            return Err(UpdateError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to overwrite unsafe temp path {}", temp.display()),
+            )));
         }
-    })
+        std::fs::remove_file(temp)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)
+        .map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                UpdateError::NotWritable {
+                    directory: temp.parent().map(Path::to_path_buf).unwrap_or_default(),
+                }
+            } else {
+                UpdateError::Io(error)
+            }
+        })
 }
 
 fn sha256_file(path: &Path) -> Result<[u8; 32], UpdateError> {
@@ -944,7 +1070,7 @@ mod tests {
             "https://github.com/mheci/handfast/releases/download/v1/handfast-x",
             "https://api.github.com/repos/mheci/handfast/releases/latest",
             "https://objects.githubusercontent.com/github-production-asset/x",
-            "https://foo.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x",
         ] {
             assert!(check_url(url).is_ok(), "{url} is allowed");
         }
@@ -953,11 +1079,23 @@ mod tests {
             "https://evil.com/github.com",
             "https://github.com.evil.com/x",
             "https://evilgithubusercontent.com/x",
+            "https://raw.githubusercontent.com/attacker/repo/main/bin",
+            "https://foo.githubusercontent.com/x",
             "https://raw.githubusercontent.com.evil.com/x",
             "https://user@github.com/x",
         ] {
             assert!(check_url(url).is_err(), "{url} is refused");
         }
+        assert!(resolve_redirect(
+            "https://github.com/mheci/handfast/releases/download/v1/a",
+            "https://evil.com/a"
+        )
+        .is_err());
+        assert!(resolve_redirect(
+            "https://github.com/mheci/handfast/releases/download/v1/a",
+            "https://release-assets.githubusercontent.com/a"
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1142,5 +1280,16 @@ mod tests {
 
         assert!(matches!(error, UpdateError::MissingAsset(_)), "{error}");
         assert_eq!(std::fs::read(&exe).expect("read the exe"), b"old");
+    }
+
+    #[test]
+    fn resolve_redirect_rejects_protocol_relative_and_disallowed_hosts() {
+        let base = "https://github.com/mheci/handfast/releases/download/v0.3.0/asset";
+        assert!(resolve_redirect(base, "//evil.example/asset").is_err());
+        assert!(resolve_redirect(base, "https://evil.example/asset").is_err());
+        assert_eq!(
+            resolve_redirect(base, "/mheci/handfast/releases/other").unwrap(),
+            "https://github.com/mheci/handfast/releases/other"
+        );
     }
 }

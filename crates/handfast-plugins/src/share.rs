@@ -7,11 +7,11 @@
 use std::collections::{HashSet, VecDeque};
 
 use async_trait::async_trait;
-use handfast_proto::share::ShareRequest;
+use handfast_proto::share::{text_request, url_request, ShareRequest};
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput, Transfer,
+    LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
+    PluginMeta, PluginOutput, Transfer,
 };
 
 use crate::roster;
@@ -23,11 +23,20 @@ const URL_NOT_OPENED: &str = "share url could not be opened";
 const UNSAFE_URL: &str = "discarding share url with an unsafe scheme";
 const RECENT_LIMIT: usize = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DedupKey {
+    ptype: String,
+    id: i64,
+    body_json: String,
+    payload_size: Option<i64>,
+    payload_port: Option<u16>,
+}
+
 /// Applies inbound share requests and returns transfer intents.
 #[derive(Debug, Default)]
 pub struct SharePlugin {
-    seen_order: VecDeque<(String, i64)>,
-    seen_set: HashSet<(String, i64)>,
+    seen_order: VecDeque<DedupKey>,
+    seen_set: HashSet<DedupKey>,
 }
 
 impl SharePlugin {
@@ -37,7 +46,9 @@ impl SharePlugin {
         Self::default()
     }
 
-    /// Only non-zero ids dedupe: `id` is deprecated and senders may leave it at 0.
+    /// Only non-zero ids with identical wire content dedupe: `id` is a
+    /// millisecond timestamp, so a remote KDE Connect batch sender legitimately
+    /// emits multiple distinct files in the same millisecond.
     fn is_duplicate(&mut self, packet: &Packet) -> bool {
         if packet.id == 0
             || !matches!(
@@ -47,7 +58,13 @@ impl SharePlugin {
         {
             return false;
         }
-        let key = (packet.ptype.clone(), packet.id);
+        let key = DedupKey {
+            ptype: packet.ptype.clone(),
+            id: packet.id,
+            body_json: serde_json::to_string(&packet.body).unwrap_or_default(),
+            payload_size: packet.payload_size,
+            payload_port: packet.payload_transfer_info.as_ref().map(|info| info.port),
+        };
         if !self.seen_set.insert(key.clone()) {
             return true;
         }
@@ -156,6 +173,31 @@ impl Plugin for SharePlugin {
             _ => PluginOutput::new(),
         };
         Ok(output)
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::ShareText { text } => {
+                let packet = text_request(text)
+                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::ShareUrl { url } => {
+                if !is_safe_url(url) {
+                    return Err(PluginError::InvalidAction(
+                        "share url must use http, https or mailto".to_string(),
+                    ));
+                }
+                let packet = url_request(url)
+                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
     }
 }
 
@@ -552,8 +594,8 @@ mod tests {
         let mock = MockDesktop::new();
         let desktop = mock.desktop();
         let mut plugin = SharePlugin::new();
-        let url = url_request("https://example.com").unwrap();
-        assert_eq!(url.id, 0);
+        let mut url = url_request("https://example.com").unwrap();
+        url.id = 0;
         assert_eq!(
             run_plugin(&mut plugin, &desktop, &url).await.events.len(),
             1
@@ -563,6 +605,83 @@ mod tests {
             1
         );
         assert_eq!(mock.shell_urls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_batch_files_with_distinct_names_or_ports_are_accepted() {
+        let desktop = Desktop::default();
+        let mut plugin = SharePlugin::new();
+        let mut first = file_request(&file(), Some(1739)).unwrap();
+        first.id = 1_731_691_234_567;
+        let mut second_file = file();
+        second_file.filename = Some("second.pdf".to_string());
+        let mut second = file_request(&second_file, Some(1740)).unwrap();
+        second.id = 1_731_691_234_567;
+
+        assert_eq!(
+            run_plugin(&mut plugin, &desktop, &first)
+                .await
+                .transfers
+                .len(),
+            1
+        );
+        assert_eq!(
+            run_plugin(&mut plugin, &desktop, &second)
+                .await
+                .transfers
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_share_text_and_url_actions_emit_packets_and_validate_scheme() {
+        let desktop = Desktop::default();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = SharePlugin::new();
+
+        let text_out = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::ShareText {
+                    text: "clip".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(text_out.packets.len(), 1);
+        assert_eq!(text_out.packets[0].ptype, types::SHARE_REQUEST);
+        assert_eq!(text_out.packets[0].body["text"], json!("clip"));
+
+        let url_out = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::ShareUrl {
+                    url: "https://kdeconnect.kde.org".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(url_out.packets.len(), 1);
+        assert_eq!(
+            url_out.packets[0].body["url"],
+            json!("https://kdeconnect.kde.org")
+        );
+
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::ShareUrl {
+                    url: "file:///etc/passwd".to_string(),
+                },
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]

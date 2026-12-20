@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to Handfast are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Windows 11 `.msi` installer branding (`ARPPRODUCTICON`, Start Menu shortcut AUMID), immediate post-install daemon startup (`ServiceStart`), per-user WinUI 3 tray logon autostart (`HKCU\...\Run\Handfast`), and silent opt-out via `ENABLE_AUTOSTART=0`.
+- Console-free Windows 11 daemon logon execution when launched from Task Scheduler with `--log-file` as the sole console process, plus `HKCU\...\Run` tray autostart registration in `handfast service install` / cleanup in `handfast service uninstall`.
+- Multi-distro Linux packaging for **Debian 13 (Trixie)**, **Debian 12 (Bookworm)**, **Ubuntu 26.04 LTS**, **Ubuntu 24.04 LTS**, **Fedora (`.rpm`)**, and **Arch Linux (`.pkg.tar.zst`)**, including FreeDesktop `.desktop` launcher, autostart entry, and scalable SVG icon.
+- First-class **NixOS Flake** (`flake.nix`, `nixosModules.handfast`, `homeManagerModules.handfast`, `overlays.default`, `devShells.default`, and `checks`).
+- Automated Conventional Commit release cuts (`.github/workflows/auto-release.yml` + `xtask bump-version` + reusable `release.yml`) and Mend Renovate (`renovate.json`) covering Cargo, WinUI NuGet, Nix flake inputs, and digest-pinned GitHub Actions.
+
+## [0.3.0] - 2026-12-20
+
+### Added
+- Unified `handfast` binary replacing `handfastd` and `hfctl` (daemon, CLI, local control IPC, autostart service manager, self-updater, and desktop studio).
+- Native Windows 11 **WinUI 3** 8-workspace Fluent desktop studio (`ui/winui`, Windows App SDK 1.6, `.NET 10`) backed by `handfast_daemon.dll` C-ABI JSON bridge, with zero `egui`/`eframe` compiled on Windows, plus native Win32 `Shell_NotifyIconW` system tray and single-instance activation.
+- Native Linux `egui`/`eframe` 8-workspace desktop studio (`--features gui`) with persistent `gui.toml` preferences, single-instance activation, and off-thread `zenity`/`kdialog` pickers.
+- Native Windows Win32/WinRT desktop adapters for Battery, Clipboard, Toast Notifications, Shell URL opening, Screensaver Inhibit, Workstation Lock, and Remote Input (`SendInput`).
+- Protocol v7/v8 pairing with 8-character uppercase hex `verificationKey` SAS codes, live hardware interop verified against official KDE Connect Android 1.37.6 on Windows 11 x64, and all 31 KDE Connect plugin wire contracts.
+- Deepened core architecture (`PluginConfig`, `ControlClient`/`ControlPool`, `Desktop::detect`, `pairing::pin_peer`/`PeerRegistry`, WinUI `AppController` seams, and headless `ui/winui-tests` interface suite).
+
+## [0.2.0] - 2026-11-15
+
+### Added
+- Clean-room Rust rewrite of the KDE Connect protocol stack (`handfast-proto`, `handfast-net`, `handfast-runtime`, `handfast-plugins`, `handfast-desktop`, `handfast-store`, `handfast-testkit`, `handfast-daemon`).
+- Independent `handfast-testkit` peer with golden vectors and TLS 1.2/1.3 + payload self-tests.
+
+## [0.1.1] - 2026-09-01
+
+### Fixed
+- Early prototype stability and packaging fixes.
+
+## [0.1.0] - 2026-08-15
+
+### Added
+- Initial Handfast prototype release.

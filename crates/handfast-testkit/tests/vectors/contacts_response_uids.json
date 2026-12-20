@@ -1,7 +1,9 @@
 {
-  "id": 0,
+  "id": 1731691234567,
   "type": "kdeconnect.contacts.response_uids_timestamps",
   "body": {
-    "uids": {"alice": 1700000000000}
+    "uids": ["alice", "bob"],
+    "alice": 1700000000000,
+    "bob": 1700000001000
   }
 }

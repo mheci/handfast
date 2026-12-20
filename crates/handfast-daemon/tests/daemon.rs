@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Daemon composition tests.
 //!
 //! The Unix startup test observes the daemon's own discovery announcement and
@@ -241,10 +243,10 @@ async fn paired_peer_reaches_a_session_and_dispatches_a_ping() {
     peer.send(&config.identity.ping_packet("after pairing"))
         .await
         .expect("send a ping after pairing");
-    wait_for_log(&log, "plugin events", &mut daemon).await;
+    wait_for_log(&log, "Ping", &mut daemon).await;
     let log_text = read_log(&log);
     assert!(
-        log_text.contains("Ping"),
+        log_text.contains("plugin events") && log_text.contains("Ping"),
         "the ping reached the session and the ping plugin: {log_text}"
     );
 
@@ -1018,6 +1020,7 @@ async fn spawn_and_pair(
     (daemon, peer, config, daemon_id)
 }
 
+#[cfg(unix)]
 async fn wait_for_path(path: &Path, daemon: &mut Child) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {
@@ -1032,6 +1035,28 @@ async fn wait_for_path(path: &Path, daemon: &mut Child) {
             path.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_control(data_dir: &Path, daemon: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if send_request(data_dir, &ControlRequest::Status)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "handfast exited before the control endpoint became ready"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "control endpoint never became ready for {}",
+            data_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1785,15 +1810,15 @@ async fn full_share_channel_closes_the_link() {
     let _ = task.await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_share_reaches_a_testkit_receiver() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("report.pdf");
@@ -1848,15 +1873,15 @@ async fn outbound_share_reaches_a_testkit_receiver() {
     stop(daemon);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_empty_file_sends_no_payload_listener() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, _config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     // Every payload port is taken. An empty share must still succeed because it
     // binds no listener.
@@ -1902,15 +1927,15 @@ async fn outbound_empty_file_sends_no_payload_listener() {
     stop(daemon);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn outbound_with_no_free_payload_port_sends_no_packet() {
     let _serial = serial().await;
+    std::env::remove_var("XDG_RUNTIME_DIR");
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("daemon.log");
     let (mut daemon, mut peer, _config, _) =
         spawn_and_pair(directory.path(), &log, free_udp_port()).await;
-    wait_for_path(&control_socket(directory.path()), &mut daemon).await;
+    wait_for_control(directory.path(), &mut daemon).await;
 
     let occupied = occupy_payload_ports();
     let source_dir = tempfile::tempdir().unwrap();

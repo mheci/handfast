@@ -1,0 +1,109 @@
+<Page
+    x:Class="Handfast.WinUI.Views.PluginsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+        <StackPanel Spacing="16">
+            <controls:EmptyStateCard
+                x:Name="OfflineEmptyCard"
+                Glyph="&#xEA86;"
+                Title="Daemon Not Running"
+                Description="Start the daemon to inspect and hot-toggle global or per-device plugin inclusions across all 31 KDE Connect features."
+                ActionText="Start Daemon"
+                Visibility="Collapsed"
+                ActionClicked="OnStartDaemonClicked" />
+
+            <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
+                <!-- 1. Scope Switcher, Search, Category/Status Filters & Bulk Actions -->
+                <Border Style="{StaticResource FluentCardStyle}">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <TextBlock Text="Configuration Scope:" Style="{StaticResource BodyStrongTextStyle}" VerticalAlignment="Center" />
+                                <ToggleButton
+                                    x:Name="GlobalScopeButton"
+                                    Content="Global Defaults (All Devices)"
+                                    Click="OnGlobalScopeClicked" />
+                                <ComboBox
+                                    x:Name="DeviceScopeCombo"
+                                    MinWidth="240"
+                                    PlaceholderText="Select Paired Device..."
+                                    SelectionChanged="OnDeviceScopeSelectionChanged" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Button
+                                    x:Name="EnableAllSupportedButton"
+                                    Content="Enable All Supported"
+                                    Click="OnEnableAllSupportedClicked" />
+                                <Button
+                                    x:Name="ResetOverridesButton"
+                                    Content="Reset Global Overrides"
+                                    Click="OnResetOverridesClicked" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="PluginSearchBox"
+                                PlaceholderText="Filter 31 plugins by name, summary, OS adapter requirement, or kdeconnect.* packet type..."
+                                TextChanged="OnPluginSearchChanged" />
+                            <Button
+                                x:Name="ClearPluginSearchBtn"
+                                Grid.Column="1"
+                                Content="Clear"
+                                Visibility="Collapsed"
+                                Click="OnClearPluginSearchClicked" />
+                        </Grid>
+
+                        <!-- Category Pills -->
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto" VerticalScrollBarVisibility="Disabled" VerticalScrollMode="Disabled">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <ToggleButton x:Name="CatAllBtn" Content="All (31)" Tag="All" Click="OnCategoryClicked" />
+                                <ToggleButton x:Name="CatSharingBtn" Content="Sharing &amp; Storage" Tag="SharingStorage" Click="OnCategoryClicked" />
+                                <ToggleButton x:Name="CatMessagingBtn" Content="Messaging &amp; Contacts" Tag="MessagingContacts" Click="OnCategoryClicked" />
+                                <ToggleButton x:Name="CatMediaBtn" Content="Media &amp; Audio" Tag="MediaAudio" Click="OnCategoryClicked" />
+                                <ToggleButton x:Name="CatInputBtn" Content="Input &amp; Slides" Tag="InputPresentation" Click="OnCategoryClicked" />
+                                <ToggleButton x:Name="CatSystemBtn" Content="Telemetry &amp; System" Tag="TelemetrySystem" Click="OnCategoryClicked" />
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <!-- Status Filter Pills -->
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto" VerticalScrollBarVisibility="Disabled" VerticalScrollMode="Disabled">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <ToggleButton x:Name="StAllBtn" Content="Any Status" Tag="All" Click="OnStatusFilterClicked" />
+                                <ToggleButton x:Name="StEnabledBtn" Content="Enabled" Tag="Enabled" Click="OnStatusFilterClicked" />
+                                <ToggleButton x:Name="StDisabledBtn" Content="Disabled" Tag="Disabled" Click="OnStatusFilterClicked" />
+                                <ToggleButton x:Name="StUnsupportedBtn" Content="OS Unsupported" Tag="HostUnsupported" Click="OnStatusFilterClicked" />
+                                <ToggleButton x:Name="StOverriddenBtn" Content="Overridden" Tag="Overridden" Click="OnStatusFilterClicked" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Empty Filter Match State -->
+                <controls:EmptyStateCard
+                    x:Name="NoMatchingPluginsCard"
+                    Glyph="&#xE721;"
+                    Title="No Matching Plugins"
+                    Description="Clear or broaden the active search, category, or status filters to see all 31 plugins."
+                    ActionText="Reset Filters"
+                    Visibility="Collapsed"
+                    ActionClicked="OnResetFiltersClicked" />
+
+                <!-- 3. 31-Plugin Roster Cards -->
+                <StackPanel x:Name="PluginsListPanel" Spacing="10" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

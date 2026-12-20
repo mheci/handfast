@@ -1,11 +1,13 @@
 //! Ping plugin.
 
 use async_trait::async_trait;
+use handfast_desktop::Notification;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta, PluginOutput,
+    LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
+    PluginMeta, PluginOutput,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::roster;
 
@@ -29,7 +31,7 @@ impl Plugin for PingPlugin {
 
     async fn on_packet(
         &mut self,
-        _ctx: &mut PluginContext<'_>,
+        ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
         if packet.ptype != types::PING {
@@ -40,7 +42,41 @@ impl Plugin for PingPlugin {
             .get("message")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        Ok(PluginOutput::new().with_event(PluginEvent::Ping { message }))
+        let mut output = PluginOutput::new();
+        if let Some(notifier) = ctx.desktop.notifier.as_ref() {
+            let body = message
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Ping!");
+            let notification = Notification::new("Handfast", ctx.device.name.as_str(), body);
+            if let Err(error) = notifier.notify(&notification).await {
+                output.events.push(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("ping notification failed: {error}"),
+                });
+            }
+        }
+        output.events.push(PluginEvent::Ping { message });
+        Ok(output)
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::Ping { message } => {
+                let body = match message {
+                    Some(message) => json!({ "message": message }),
+                    None => json!({}),
+                };
+                let packet = Packet::new(types::PING, body)
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
     }
 }
 
@@ -87,9 +123,9 @@ mod tests {
 
     #[tokio::test]
     async fn ping_emits_event() {
-        let desktop = MockDesktop::new();
+        let mock = MockDesktop::new();
         let device = device();
-        let desktop = desktop.desktop();
+        let desktop = mock.desktop();
         let mut ctx = context(&desktop, &device);
         let packet = Packet::from_body(types::PING, &json!({"message": "hello"})).unwrap();
         let output = PingPlugin::new()
@@ -102,6 +138,10 @@ mod tests {
                 message: Some("hello".to_string())
             }]
         );
+        let notifications = mock.notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].title, "Test");
+        assert_eq!(notifications[0].text, "hello");
     }
 
     #[tokio::test]
@@ -131,5 +171,33 @@ mod tests {
             .unwrap();
         assert!(output.packets.is_empty());
         assert!(output.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbound_ping_action_emits_packet() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = context(&desktop, &device);
+        let mut plugin = PingPlugin::new();
+
+        let with_msg = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::Ping {
+                    message: Some("hi".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_msg.packets.len(), 1);
+        assert_eq!(with_msg.packets[0].ptype, types::PING);
+        assert_eq!(with_msg.packets[0].body["message"], json!("hi"));
+
+        let empty = plugin
+            .on_action(&mut ctx, &PluginAction::Ping { message: None })
+            .await
+            .unwrap();
+        assert_eq!(empty.packets.len(), 1);
+        assert!(empty.packets[0].body.is_empty());
     }
 }

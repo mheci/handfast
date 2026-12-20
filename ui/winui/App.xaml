@@ -1,0 +1,100 @@
+<Application
+    x:Class="Handfast.WinUI.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <controls:XamlControlsResources />
+                <ResourceDictionary>
+                    <ResourceDictionary.ThemeDictionaries>
+                        <ResourceDictionary x:Key="Default">
+                            <SolidColorBrush x:Key="HandfastTealBrush" Color="#2DD4BF" />
+                            <SolidColorBrush x:Key="HandfastTealMutedBgBrush" Color="#2414B8A6" />
+                            <SolidColorBrush x:Key="HandfastTealBorderBrush" Color="#882DD4BF" />
+                            <SolidColorBrush x:Key="HandfastCodeSurfaceBrush" Color="#AA0B101A" />
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Dark">
+                            <SolidColorBrush x:Key="HandfastTealBrush" Color="#2DD4BF" />
+                            <SolidColorBrush x:Key="HandfastTealMutedBgBrush" Color="#2414B8A6" />
+                            <SolidColorBrush x:Key="HandfastTealBorderBrush" Color="#882DD4BF" />
+                            <SolidColorBrush x:Key="HandfastCodeSurfaceBrush" Color="#AA0B101A" />
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Light">
+                            <SolidColorBrush x:Key="HandfastTealBrush" Color="#0F766E" />
+                            <SolidColorBrush x:Key="HandfastTealMutedBgBrush" Color="#1A0D9488" />
+                            <SolidColorBrush x:Key="HandfastTealBorderBrush" Color="#770D9488" />
+                            <SolidColorBrush x:Key="HandfastCodeSurfaceBrush" Color="#E6F1F5F9" />
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="HighContrast">
+                            <SolidColorBrush x:Key="HandfastTealBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                            <SolidColorBrush x:Key="HandfastTealMutedBgBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                            <SolidColorBrush x:Key="HandfastTealBorderBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                            <SolidColorBrush x:Key="HandfastCodeSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                        </ResourceDictionary>
+                    </ResourceDictionary.ThemeDictionaries>
+
+                    <FontFamily x:Key="HandfastMonoFont">Cascadia Mono, Consolas</FontFamily>
+
+                    <Style x:Key="FluentCardStyle" TargetType="Border">
+                        <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                        <Setter Property="BorderThickness" Value="1" />
+                        <Setter Property="CornerRadius" Value="8" />
+                        <Setter Property="Padding" Value="18,16" />
+                    </Style>
+
+                    <Style x:Key="SubtleItemCardStyle" TargetType="Border">
+                        <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}" />
+                        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                        <Setter Property="BorderThickness" Value="1" />
+                        <Setter Property="CornerRadius" Value="6" />
+                        <Setter Property="Padding" Value="14,12" />
+                    </Style>
+
+                    <Style x:Key="CodeBoxBorderStyle" TargetType="Border">
+                        <Setter Property="Background" Value="{ThemeResource HandfastCodeSurfaceBrush}" />
+                        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                        <Setter Property="BorderThickness" Value="1" />
+                        <Setter Property="CornerRadius" Value="6" />
+                        <Setter Property="Padding" Value="12,10" />
+                    </Style>
+
+                    <Style x:Key="PageTitleTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontSize" Value="22" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                        <Setter Property="TextWrapping" Value="NoWrap" />
+                    </Style>
+
+                    <Style x:Key="SectionTitleTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontSize" Value="16" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                    </Style>
+
+                    <Style x:Key="CardTitleTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontSize" Value="14.5" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                    </Style>
+
+                    <Style x:Key="BodyStrongTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontSize" Value="13" />
+                        <Setter Property="FontWeight" Value="SemiBold" />
+                    </Style>
+
+                    <Style x:Key="CaptionSecondaryTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontSize" Value="12" />
+                        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Setter Property="TextWrapping" Value="Wrap" />
+                    </Style>
+
+                    <Style x:Key="MonoTextStyle" TargetType="TextBlock">
+                        <Setter Property="FontFamily" Value="{StaticResource HandfastMonoFont}" />
+                        <Setter Property="FontSize" Value="12" />
+                        <Setter Property="IsTextSelectionEnabled" Value="True" />
+                    </Style>
+                </ResourceDictionary>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

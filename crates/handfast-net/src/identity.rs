@@ -86,6 +86,7 @@ impl std::fmt::Display for Fingerprint {
 pub struct TlsIdentity {
     device_id: DeviceId,
     cert_der: Vec<u8>,
+    spki_der: Vec<u8>,
     key_der: Zeroizing<Vec<u8>>,
     fingerprint: Fingerprint,
 }
@@ -179,6 +180,7 @@ impl TlsIdentity {
         Ok(Self {
             device_id,
             cert_der,
+            spki_der: parsed.spki_der,
             key_der,
             fingerprint,
         })
@@ -200,6 +202,20 @@ impl TlsIdentity {
     #[must_use]
     pub fn cert_der(&self) -> &[u8] {
         &self.cert_der
+    }
+
+    /// The ASN.1 DER `SubjectPublicKeyInfo` of the certificate public key,
+    /// matching Qt `QSslKey::toDer()` and Java `PublicKey.getEncoded()`.
+    #[must_use]
+    pub fn spki_der(&self) -> &[u8] {
+        &self.spki_der
+    }
+
+    /// Compute the 8-character uppercase hex KDE Connect pairing verification
+    /// key against `peer` (`Some(timestamp)` for protocol v8, `None` for v7).
+    #[must_use]
+    pub fn verification_key(&self, peer: &PeerCertificate, timestamp: Option<i64>) -> String {
+        verification_key(&self.spki_der, &peer.spki_der, timestamp)
     }
 
     /// The PKCS#8 DER private key. The bytes are zeroized when this value is
@@ -286,6 +302,7 @@ pub struct PeerCertificate {
     device_id: DeviceId,
     fingerprint: Fingerprint,
     der: Vec<u8>,
+    spki_der: Vec<u8>,
 }
 
 impl PeerCertificate {
@@ -304,6 +321,7 @@ impl PeerCertificate {
             device_id: parsed.device_id,
             fingerprint: Fingerprint::of_certificate(der),
             der: der.to_vec(),
+            spki_der: parsed.spki_der,
         })
     }
 
@@ -323,6 +341,12 @@ impl PeerCertificate {
     #[must_use]
     pub fn der(&self) -> &[u8] {
         &self.der
+    }
+
+    /// The ASN.1 DER `SubjectPublicKeyInfo` of the peer certificate public key.
+    #[must_use]
+    pub fn spki_der(&self) -> &[u8] {
+        &self.spki_der
     }
 
     /// The one certificate trust policy.
@@ -428,9 +452,43 @@ impl TrustTable {
     }
 }
 
+/// Derive the 8-character uppercase hexadecimal KDE Connect pairing
+/// `verificationKey` from two X.509 `SubjectPublicKeyInfo` DER byte slices.
+///
+/// Matches upstream `kdeconnect-kde` (`PairingHandler::verificationKey`) and
+/// `kdeconnect-android` (`PairingHandler.getVerificationKey` / `getVerificationKeyV7`):
+/// - Unsigned lexicographical descending order (`max` first, `min` second:
+///   `if a < b { swap(a, b) }`).
+/// - When `timestamp` is `Some(ts)` (protocol v8+), appends the ASCII decimal
+///   encoding of `ts` (seconds since the Unix epoch).
+/// - When `timestamp` is `None` (protocol v7), hashes only the ordered SPKI DER
+///   slices.
+/// - Takes the first 8 hex characters (first 4 bytes) of the SHA-256 digest in
+///   uppercase ASCII.
+#[must_use]
+pub fn verification_key(spki_a: &[u8], spki_b: &[u8], timestamp: Option<i64>) -> String {
+    let (first, second) = if spki_a < spki_b {
+        (spki_b, spki_a)
+    } else {
+        (spki_a, spki_b)
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(first);
+    hasher.update(second);
+    if let Some(timestamp) = timestamp {
+        hasher.update(timestamp.to_string().as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 struct ParsedCertificate {
     device_id: DeviceId,
     public_key: Vec<u8>,
+    spki_der: Vec<u8>,
 }
 
 fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, TlsError> {
@@ -472,6 +530,7 @@ fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, TlsError> {
             .subject_public_key
             .data
             .to_vec(),
+        spki_der: certificate.tbs_certificate.subject_pki.raw.to_vec(),
     })
 }
 
@@ -1053,5 +1112,66 @@ mod tests {
             PeerTrust::Unpaired,
             "a handshake keeps the pins it started with"
         );
+    }
+
+    #[test]
+    fn verification_key_matches_deterministic_v7_and_v8_vectors_and_unsigned_order() {
+        // Unsigned comparison check: 0x90 > 0x10 when unsigned (would be < if signed i8).
+        // Upstream `Arrays.compareUnsigned(a, b) < 0` swaps so `max` (0x90..) comes first.
+        let spki_low = &[0x10, 0x01, 0x02];
+        let spki_high = &[0x90, 0x01, 0x02];
+
+        // Expected v7: SHA-256([0x90,0x01,0x02, 0x10,0x01,0x02])[..4] uppercase hex.
+        let expected_v7 = {
+            let digest = Sha256::digest([0x90u8, 0x01, 0x02, 0x10, 0x01, 0x02]);
+            format!(
+                "{:02X}{:02X}{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        };
+        assert_eq!(verification_key(spki_low, spki_high, None), expected_v7);
+        assert_eq!(verification_key(spki_high, spki_low, None), expected_v7);
+        assert_eq!(expected_v7.len(), 8);
+
+        // Expected v8 with timestamp 1700000000: appends ASCII b"1700000000".
+        let expected_v8 = {
+            let mut h = Sha256::new();
+            h.update([0x90u8, 0x01, 0x02, 0x10, 0x01, 0x02]);
+            h.update(b"1700000000");
+            let digest = h.finalize();
+            format!(
+                "{:02X}{:02X}{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        };
+        assert_eq!(
+            verification_key(spki_low, spki_high, Some(1_700_000_000)),
+            expected_v8
+        );
+        assert_eq!(
+            verification_key(spki_high, spki_low, Some(1_700_000_000)),
+            expected_v8
+        );
+        assert_ne!(expected_v7, expected_v8);
+    }
+
+    #[test]
+    fn tls_identity_and_peer_certificate_expose_spki_der_and_symmetric_sas() {
+        let local_a = TlsIdentity::generate(device_id(DEVICE_A)).expect("generate A");
+        let local_b = TlsIdentity::generate(device_id(DEVICE_B)).expect("generate B");
+        let cert_a = PeerCertificate::parse(local_a.cert_der()).expect("parse A");
+        let cert_b = PeerCertificate::parse(local_b.cert_der()).expect("parse B");
+
+        // SPKI DER starts with an ASN.1 SEQUENCE tag (0x30) and equals between both types.
+        assert_eq!(local_a.spki_der().first(), Some(&0x30));
+        assert_eq!(local_a.spki_der(), cert_a.spki_der());
+
+        let sas_ab = local_a.verification_key(&cert_b, Some(1_731_691_234));
+        let sas_ba = local_b.verification_key(&cert_a, Some(1_731_691_234));
+        assert_eq!(sas_ab, sas_ba);
+        assert_eq!(sas_ab.len(), 8);
+        assert!(sas_ab
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)));
     }
 }

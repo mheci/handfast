@@ -28,26 +28,32 @@ use crate::traits::Telephony;
 pub const PROGRAM: &str = "mmcli";
 
 /// Runs one command and returns its standard output.
+#[async_trait]
 pub trait Runner: Send + Sync {
     /// Run `program` with `args`.
     ///
     /// # Errors
     /// Fails when the process cannot be started, exits non-zero, or its output
     /// is not UTF-8.
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<String>;
+    async fn run(&self, program: &str, args: &[&str]) -> io::Result<String>;
 }
 
-/// [`Runner`] backed by [`std::process::Command`].
+/// [`Runner`] backed by [`tokio::process::Command`] with `kill_on_drop(true)`
+/// so a hung `mmcli` invocation is reaped if the plugin tick times out.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct StdRunner;
+pub struct TokioRunner;
 
-impl Runner for StdRunner {
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
-        let output = std::process::Command::new(program)
+#[async_trait]
+impl Runner for TokioRunner {
+    async fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        let output = tokio::process::Command::new(program)
             .args(args)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()?;
+            .kill_on_drop(true)
+            .output()
+            .await?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "{program} exited with {}",
@@ -158,7 +164,7 @@ impl MmTelephony {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(StdRunner),
+            runner: Arc::new(TokioRunner),
         }
     }
 
@@ -178,15 +184,14 @@ impl Default for MmTelephony {
 #[async_trait]
 impl Telephony for MmTelephony {
     async fn poll(&self) -> Result<Vec<CallEvent>> {
-        let runner = Arc::clone(&self.runner);
-        let text =
-            tokio::task::spawn_blocking(move || runner.run(PROGRAM, &["--voice-list-calls"]))
-                .await
-                .map_err(|error| DesktopError::Backend(error.to_string()))?
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::NotFound => DesktopError::Unsupported("mmcli is not installed"),
-                    _ => DesktopError::Backend(error.to_string()),
-                })?;
+        let text = self
+            .runner
+            .run(PROGRAM, &["-m", "any", "--voice-list-calls"])
+            .await
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => DesktopError::Unsupported("mmcli is not installed"),
+                _ => DesktopError::Backend(error.to_string()),
+            })?;
         Ok(parse_calls(&text))
     }
 }
@@ -201,8 +206,9 @@ mod tests {
         calls: Mutex<Vec<(String, Vec<String>)>>,
     }
 
+    #[async_trait]
     impl Runner for FakeRunner {
-        fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        async fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
             self.calls.lock().unwrap().push((
                 program.to_string(),
                 args.iter().map(|arg| (*arg).to_string()).collect(),
@@ -296,7 +302,14 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(
             runner.calls.lock().unwrap().clone(),
-            vec![("mmcli".to_string(), vec!["--voice-list-calls".to_string()])]
+            vec![(
+                "mmcli".to_string(),
+                vec![
+                    "-m".to_string(),
+                    "any".to_string(),
+                    "--voice-list-calls".to_string()
+                ]
+            )]
         );
     }
 

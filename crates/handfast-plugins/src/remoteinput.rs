@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use handfast_desktop::{Modifiers, PointerAction, PointerButton, PointerEvent};
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, RemoteClickButton,
 };
 use serde_json::{json, Map, Value};
 
@@ -266,6 +266,54 @@ impl Plugin for RemoteControlPlugin {
         // incoming type, so a peer sending one is confused rather than hostile.
         Ok(PluginOutput::new())
     }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        let packet = match action {
+            PluginAction::RemoteMove { dx, dy } => {
+                let clamped_dx = f64::from((*dx).clamp(-2000, 2000));
+                let clamped_dy = f64::from((*dy).clamp(-2000, 2000));
+                movement_packet(clamped_dx, clamped_dy)
+                    .map_err(|err| PluginError::InvalidAction(err.to_string()))?
+            }
+            PluginAction::RemoteClick { button } => {
+                let event = match button {
+                    RemoteClickButton::Single => PointerEvent::click(PointerButton::Left, 1),
+                    RemoteClickButton::Double => PointerEvent::click(PointerButton::Left, 2),
+                    RemoteClickButton::Middle => PointerEvent::click(PointerButton::Middle, 1),
+                    RemoteClickButton::Right => PointerEvent::click(PointerButton::Right, 1),
+                    RemoteClickButton::Press => PointerEvent::button(PointerButton::Left, true),
+                    RemoteClickButton::Release => PointerEvent::button(PointerButton::Left, false),
+                };
+                pointer_packet(&event).map_err(|err| PluginError::InvalidAction(err.to_string()))?
+            }
+            PluginAction::RemoteScroll { dx, dy } => {
+                if *dx == 0 && *dy == 0 {
+                    return Err(PluginError::InvalidAction(
+                        RemoteInputError::InvalidDelta.to_string(),
+                    ));
+                }
+                let event = PointerEvent::scroll(
+                    f64::from((*dx).clamp(-2000, 2000)),
+                    f64::from((*dy).clamp(-2000, 2000)),
+                );
+                pointer_packet(&event).map_err(|err| PluginError::InvalidAction(err.to_string()))?
+            }
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        Ok(PluginOutput::new().with_packet(packet))
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
 }
 
 /// Builds [`RemoteControlPlugin`] instances.
@@ -406,6 +454,68 @@ impl Plugin for RemoteKeyboardPlugin {
             }
             _ => Ok(PluginOutput::new()),
         }
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::RemoteKeyPress {
+                key,
+                special_key,
+                shift,
+                ctrl,
+                alt,
+                super_key,
+            } => {
+                let code = match special_key {
+                    Some(raw) => {
+                        let byte = u8::try_from(*raw).map_err(|_| {
+                            PluginError::InvalidAction(
+                                RemoteInputError::InvalidSpecialKey.to_string(),
+                            )
+                        })?;
+                        Some(byte)
+                    }
+                    None => None,
+                };
+                let text = if key.is_empty() {
+                    None
+                } else {
+                    Some(key.as_str())
+                };
+                let packet = key_packet(
+                    text,
+                    code,
+                    Modifiers {
+                        shift: *shift,
+                        ctrl: *ctrl,
+                        alt: *alt,
+                        sup: *super_key,
+                    },
+                    true,
+                )
+                .map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.pending.clear();
+        self.ready = false;
+        self.keyboard_state = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.remote_keyboard_ready = self.ready || self.keyboard_state == Some(true);
     }
 }
 

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Handfast
+Comment=Start Handfast minimized in the background at desktop login
+Exec=handfast gui --minimized
+TryExec=handfast
+Icon=handfast
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

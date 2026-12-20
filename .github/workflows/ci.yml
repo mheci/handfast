@@ -56,16 +56,20 @@ jobs:
       - run: cargo test --workspace --doc
 
   msrv:
-    name: msrv (1.90)
+    name: msrv (1.95)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.90.0
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - run: cargo check --locked --workspace
+      - run: cargo check --locked -p handfast-daemon --features gui
 
   deny:
     name: deny
@@ -109,9 +113,9 @@ jobs:
       - run: cargo test -p handfast-daemon --features gui --lib
 
   windows:
-    name: windows (build)
+    name: windows
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Match the static CRT used by the signed MSI.
       RUSTFLAGS: -C target-feature=+crt-static
@@ -120,19 +124,111 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p handfast-daemon --features gui --all-targets -- -D warnings
       - run: cargo build --workspace --all-features --locked
-      # The socket-option read-back test is Windows-specific. Keep the build
-      # job as the provider gate and run the net tests on the same runner.
-      - run: cargo test -p handfast-net --all-features
-      # The save policy is cross-platform; run the desktop tests here too.
-      # This includes the incoming-directory DACL read-back.
-      - run: cargo test -p handfast-desktop --all-features
-      # The state-file DACL is Windows-specific; run the daemon unit tests
-      # that read it back.
-      - run: cargo test -p handfast-daemon --all-features --lib identity::tests
-      # The control pipe name and DACL shape tests are Windows-only lib tests.
-      - run: cargo test -p handfast-daemon --lib
+      - run: cargo test --workspace --all-targets
+      - run: cargo test -p handfast-daemon --features gui --lib
+      - run: dotnet build ui/winui/Handfast.WinUI.csproj -c Release -p:Platform=x64 -warnaserror
+      - run: dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64
+      - run: cargo run -p handfast-testkit -- self-test
+      - run: cargo run -p handfast-testkit -- tls-self-test
+      - run: cargo run -p handfast-testkit -- payload-self-test
+      - name: Locate WiX Toolset
+        shell: pwsh
+        run: |
+          $wixBin = $null
+          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
+          if ($candle) { $wixBin = Split-Path $candle.Source }
+          if (-not $wixBin) {
+            $wixBin = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*" -Directory -ErrorAction SilentlyContinue |
+              Select-Object -First 1 |
+              ForEach-Object { Join-Path $_.FullName "bin" }
+          }
+          if (-not $wixBin) { throw "WiX Toolset not found" }
+          "WIX_BIN=$wixBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build release and Windows 11 MSI
+        shell: pwsh
+        run: |
+          cargo run -p xtask -- build
+          if ($LASTEXITCODE -ne 0) { throw "xtask build failed" }
+          cargo run -p xtask -- msi
+          if ($LASTEXITCODE -ne 0) { throw "xtask msi failed" }
+          Get-ChildItem dist\*.msi | Format-Table Name, Length
+
+  pkg-debian-stable:
+    name: pkg-debian-stable (trixie)
+    runs-on: ubuntu-latest
+    container: rust:1.95-trixie
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install GUI build dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - run: cargo run -p xtask -- build
+      - run: cargo run -p xtask -- deb --glibc auto --label debian13 --out dist
+      - run: dpkg-deb -I dist/*.deb && dpkg-deb -c dist/*.deb
+
+  pkg-ubuntu-lts:
+    name: pkg-ubuntu-lts (26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install GUI build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - run: cargo run -p xtask -- build
+      - run: cargo run -p xtask -- deb --glibc auto --label ubuntu-lts --out dist
+      - run: dpkg-deb -I dist/*.deb && dpkg-deb -c dist/*.deb
+
+  pkg-fedora:
+    name: pkg-fedora (rpm)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 45
+    steps:
+      - name: Install build and RPM packaging dependencies
+        run: dnf install -y git cargo rust gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel rpm-build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo run -p xtask -- build
+      - run: cargo run -p xtask -- rpm --label fedora --out dist
+      - run: rpm -qip dist/*.rpm && rpm -qlp dist/*.rpm
+
+  pkg-archlinux:
+    name: pkg-archlinux (pkg.tar.zst)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 45
+    steps:
+      - name: Install git
+        run: pacman -Syu --noconfirm git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install build and packaging tools
+        run: pacman -S --noconfirm --needed base-devel rust libx11 libxkbcommon wayland mesa
+      - run: cargo run -p xtask -- build
+      - run: cargo run -p xtask -- arch --out dist
+      - run: ls -lh dist/*.pkg.tar.*
+
+  pkg-nix-flake:
+    name: pkg-nix-flake
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: nix flake check --print-build-logs
+      - run: nix build .#handfast --no-link --print-build-logs
 
   testkit-self-test:
     name: testkit self-test

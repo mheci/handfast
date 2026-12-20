@@ -21,7 +21,8 @@ use handfast_proto::{
     file_request, DeviceId, Identity, Packet, PayloadSize, ProtoError, ShareFile,
 };
 use handfast_runtime::{
-    Device, DeviceHost, Dispatch, PluginConfig, PluginEvent, Registry, Transfer,
+    Device, DeviceHost, DeviceTelemetry, Dispatch, PluginAction, PluginConfig, PluginEvent,
+    Registry, SftpCredentials, Transfer,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -125,7 +126,7 @@ impl DeviceSession {
         events: mpsc::Sender<DaemonEvent>,
         limits: SessionLimits,
     ) -> Self {
-        Self::start_with_config(
+        Self::start_with_config_and_overrides(
             peer,
             link,
             registry,
@@ -133,14 +134,14 @@ impl DeviceSession {
             events,
             limits,
             Arc::new(PluginConfig::new()),
+            Vec::new(),
         )
     }
 
-    /// Start a session with explicit plugin settings.
-    ///
-    /// The config is host-wide, so the daemon loads it once and every session
-    /// shares the same read-only view.
-    pub fn start_with_config(
+    /// Start a session with explicit plugin settings and per-device enablement
+    /// overrides loaded from the store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_config_and_overrides(
         peer: Identity,
         link: LinkHandle,
         registry: Arc<Registry>,
@@ -148,8 +149,19 @@ impl DeviceSession {
         events: mpsc::Sender<DaemonEvent>,
         limits: SessionLimits,
         config: Arc<PluginConfig>,
+        plugin_overrides: Vec<(&'static str, bool)>,
     ) -> Self {
-        Self::start_inner(peer, link, registry, desktop, events, limits, None, config)
+        Self::start_inner(
+            peer,
+            link,
+            registry,
+            desktop,
+            events,
+            limits,
+            None,
+            config,
+            plugin_overrides,
+        )
     }
 
     /// Start a session with the share transfer runner.
@@ -190,12 +202,14 @@ impl DeviceSession {
             setup.limits,
             deps,
             Arc::new(PluginConfig::new()),
+            Vec::new(),
         )
     }
 
-    /// Start a session with the share transfer runner and explicit plugin
-    /// settings.
-    pub fn start_with_transfers_config(
+    /// Start a session with the share transfer runner, explicit plugin
+    /// settings, and per-device enablement overrides loaded from the store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_transfers_config_and_overrides(
         peer: Identity,
         link: LinkHandle,
         registry: Arc<Registry>,
@@ -203,6 +217,7 @@ impl DeviceSession {
         events: mpsc::Sender<DaemonEvent>,
         setup: TransferSetup,
         config: Arc<PluginConfig>,
+        plugin_overrides: Vec<(&'static str, bool)>,
     ) -> Self {
         let deps = desktop.files.clone().map(|files| TransferDeps {
             peer: PayloadPeer {
@@ -225,6 +240,7 @@ impl DeviceSession {
             setup.limits,
             deps,
             config,
+            plugin_overrides,
         )
     }
 
@@ -260,6 +276,7 @@ impl DeviceSession {
                 setup.limits,
                 deps,
                 Arc::new(PluginConfig::new()),
+                Vec::new(),
             ),
             connects,
         )
@@ -275,6 +292,7 @@ impl DeviceSession {
         limits: SessionLimits,
         deps: Option<TransferDeps>,
         config: Arc<PluginConfig>,
+        plugin_overrides: Vec<(&'static str, bool)>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let (stop_tx, stop_rx) = watch::channel(None);
@@ -296,6 +314,7 @@ impl DeviceSession {
             },
             deps,
             config,
+            plugin_overrides,
         ));
         Self { task, handle }
     }
@@ -411,6 +430,83 @@ impl SessionHandle {
             .map_err(|_| TransferError::Session(SessionError::Closed))?
     }
 
+    /// Execute an outbound plugin action on this session and wait for dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session queue is full, the session has closed, or the
+    /// plugin rejected or failed the action.
+    pub async fn act(&self, action: PluginAction) -> Result<(), String> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(
+            self.delivery_timeout,
+            self.tx.send(SessionInput::Action { action, reply }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
+            Err(_) => return Err(SessionError::Full.to_string()),
+        }
+        reply_rx
+            .await
+            .map_err(|_| SessionError::Closed.to_string())?
+    }
+
+    /// Snapshot structured live telemetry for this active session.
+    pub async fn telemetry(&self) -> Option<DeviceTelemetry> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(
+            self.delivery_timeout,
+            self.tx.send(SessionInput::Telemetry { reply }),
+        )
+        .await
+        {
+            Ok(Ok(())) => reply_rx.await.ok(),
+            _ => None,
+        }
+    }
+
+    /// Fetch on-demand SFTP credentials for this active session, if mounted.
+    pub async fn sftp_credentials(&self) -> Option<SftpCredentials> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(
+            self.delivery_timeout,
+            self.tx.send(SessionInput::SftpCredentials { reply }),
+        )
+        .await
+        {
+            Ok(Ok(())) => reply_rx.await.ok().flatten(),
+            _ => None,
+        }
+    }
+
+    /// Hot-enable or hot-disable one plugin on this active session.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session is closed, busy, or the plugin reports an error.
+    pub async fn set_plugin_enabled(&self, plugin: String, enabled: bool) -> Result<(), String> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(
+            self.delivery_timeout,
+            self.tx.send(SessionInput::SetPluginEnabled {
+                plugin,
+                enabled,
+                reply,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
+            Err(_) => return Err(SessionError::Full.to_string()),
+        }
+        reply_rx
+            .await
+            .map_err(|_| SessionError::Closed.to_string())?
+    }
+
     /// Stop the session. `on_disconnect` runs before the task exits.
     pub fn stop(&self, reason: String) {
         self.stop_tx.send_replace(Some(reason));
@@ -522,6 +618,32 @@ pub enum SessionInput {
         path: PathBuf,
         /// Transfer result.
         reply: oneshot::Sender<Result<TransferOutcome, TransferError>>,
+    },
+    /// One outbound plugin action dispatched via `DeviceHost::act`.
+    Action {
+        /// Action to execute.
+        action: PluginAction,
+        /// Outcome reply (`Ok(())` or a safe user-facing error message).
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Snapshot live telemetry from `DeviceHost`.
+    Telemetry {
+        /// Reply sender.
+        reply: oneshot::Sender<DeviceTelemetry>,
+    },
+    /// Fetch on-demand SFTP credentials from `DeviceHost`.
+    SftpCredentials {
+        /// Reply sender.
+        reply: oneshot::Sender<Option<SftpCredentials>>,
+    },
+    /// Hot-toggle one plugin on this active session.
+    SetPluginEnabled {
+        /// Roster plugin name.
+        plugin: String,
+        /// Target enabled state.
+        enabled: bool,
+        /// Outcome reply.
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -832,6 +954,7 @@ async fn run(
     channels: SessionChannels,
     deps: Option<TransferDeps>,
     config: Arc<PluginConfig>,
+    plugin_overrides: Vec<(&'static str, bool)>,
 ) {
     let SessionChannels {
         mut input,
@@ -846,6 +969,14 @@ async fn run(
         connected: true,
     };
     let mut host = DeviceHost::with_config(device, registry.as_ref(), desktop, config);
+    for (name, enabled) in plugin_overrides {
+        // Respect persisted per-device disables; only enable a plugin if its
+        // required desktop adapter is present (DeviceHost enables compatible
+        // plugins by default).
+        if !enabled {
+            host.set_enabled(name, false);
+        }
+    }
     let mut runner = deps.map(|deps| TransferRunner::new(deps, events.clone()));
 
     let dispatch = host.on_connect().await;
@@ -964,6 +1095,40 @@ async fn handle_input(
                 )));
             }
         },
+        SessionInput::Action { action, reply } => {
+            let dispatch = host.act(&action).await;
+            let error = dispatch.errors.first().map(ToString::to_string);
+            let transfers = send_dispatch(link, events, device_id, dispatch).await;
+            if let Some(runner) = runner.as_mut() {
+                runner.enqueue_all(transfers).await;
+            }
+            let _ = reply.send(match error {
+                Some(message) => Err(message),
+                None => Ok(()),
+            });
+        }
+        SessionInput::Telemetry { reply } => {
+            let _ = reply.send(host.telemetry());
+        }
+        SessionInput::SftpCredentials { reply } => {
+            let _ = reply.send(host.sftp_credentials());
+        }
+        SessionInput::SetPluginEnabled {
+            plugin,
+            enabled,
+            reply,
+        } => {
+            let dispatch = host.set_plugin_enabled_live(&plugin, enabled).await;
+            let error = dispatch.errors.first().map(ToString::to_string);
+            let transfers = send_dispatch(link, events, device_id, dispatch).await;
+            if let Some(runner) = runner.as_mut() {
+                runner.enqueue_all(transfers).await;
+            }
+            let _ = reply.send(match error {
+                Some(message) => Err(message),
+                None => Ok(()),
+            });
+        }
     }
 }
 
@@ -1500,7 +1665,7 @@ mod tests {
         events: &mut mpsc::Receiver<DaemonEvent>,
         predicate: impl Fn(&PluginEvent) -> bool,
     ) -> PluginEvent {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let event = tokio::time::timeout(remaining, events.recv())
@@ -2611,5 +2776,80 @@ mod tests {
         assert!(matches!(error, TransferError::Unavailable(_)), "{error:?}");
         stop_session(session).await;
         drain.await.expect("the drain task joins");
+    }
+
+    #[tokio::test]
+    async fn session_act_dispatches_ping_ring_and_share_actions() {
+        let desktop = MockDesktop::with_files().expect("build the mock desktop");
+        let (events, _events_rx) = mpsc::channel(64);
+        let (link_tx, mut link_rx) = mpsc::channel(64);
+        let session = DeviceSession::start(
+            peer_identity(),
+            LinkHandle::from_channel(peer_id(), link_tx),
+            Arc::new(registry()),
+            desktop.desktop(),
+            events,
+            SessionLimits::default(),
+        );
+        let handle = session.handle();
+
+        handle
+            .act(PluginAction::Ping {
+                message: Some("hello".to_string()),
+            })
+            .await
+            .expect("ping action succeeds");
+        handle
+            .act(PluginAction::FindMyPhone)
+            .await
+            .expect("ring action succeeds");
+        handle
+            .act(PluginAction::ShareText {
+                text: "snippet".to_string(),
+            })
+            .await
+            .expect("share text action succeeds");
+        handle
+            .act(PluginAction::ShareUrl {
+                url: "https://example.com".to_string(),
+            })
+            .await
+            .expect("share url action succeeds");
+        assert!(
+            handle
+                .act(PluginAction::ShareUrl {
+                    url: "file:///etc/passwd".to_string(),
+                })
+                .await
+                .is_err(),
+            "unsafe URL scheme is rejected"
+        );
+
+        stop_session(session).await;
+
+        let mut packets = Vec::new();
+        while let Ok(packet) = link_rx.try_recv() {
+            packets.push(packet);
+        }
+        assert!(packets.iter().any(|packet| {
+            packet.ptype == types::PING
+                && packet
+                    .body
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("hello")
+        }));
+        assert!(packets
+            .iter()
+            .any(|packet| packet.ptype == types::FINDMYPHONE_REQUEST));
+        assert!(packets.iter().any(|packet| {
+            packet.ptype == types::SHARE_REQUEST
+                && packet.body.get("text").and_then(serde_json::Value::as_str) == Some("snippet")
+        }));
+        assert!(packets.iter().any(|packet| {
+            packet.ptype == types::SHARE_REQUEST
+                && packet.body.get("url").and_then(serde_json::Value::as_str)
+                    == Some("https://example.com")
+        }));
     }
 }

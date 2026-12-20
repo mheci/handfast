@@ -31,12 +31,16 @@ use crate::roster;
 /// from throwing the cursor to a screen corner in one step.
 const MAX_DELTA: f64 = 2000.0;
 
-/// Mousepad button fields that mean a click.
-const CLICK_FIELDS: [(&str, PointerButton); 3] = [
-    ("leftclick", PointerButton::Left),
-    ("middleclick", PointerButton::Middle),
-    ("rightclick", PointerButton::Right),
+/// Mousepad button fields that mean a click (`singleclick`, not `leftclick`,
+/// per upstream `mousepad` / `shareinputdevices`).
+const CLICK_FIELDS: [(&str, PointerButton, u8); 4] = [
+    ("singleclick", PointerButton::Left, 1),
+    ("doubleclick", PointerButton::Left, 2),
+    ("middleclick", PointerButton::Middle, 1),
+    ("rightclick", PointerButton::Right, 1),
 ];
+
+const SPECIAL_KEY_MAX: u8 = 32;
 
 /// Forwards phone input to the desktop, but only while sharing is on.
 #[derive(Debug, Default)]
@@ -91,11 +95,11 @@ impl ShareInputDevicesPlugin {
 
     /// Convert a mousepad pointer body into a desktop pointer event.
     fn pointer_event(body: &serde_json::Map<String, Value>) -> Option<PointerEvent> {
-        if let Some(button) = CLICK_FIELDS
+        if let Some((_, button, count)) = CLICK_FIELDS
             .iter()
-            .find(|(field, _)| body.get(*field).and_then(Value::as_bool).unwrap_or(false))
+            .find(|(field, _, _)| body.get(*field).and_then(Value::as_bool).unwrap_or(false))
         {
-            return Some(PointerEvent::click(button.1, 1));
+            return Some(PointerEvent::click(*button, *count));
         }
         if body
             .get("singlehold")
@@ -111,18 +115,59 @@ impl ShareInputDevicesPlugin {
         {
             return Some(PointerEvent::button(PointerButton::Left, false));
         }
-        let dx = body.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
-        let dy = body.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
-        if dx == 0.0 && dy == 0.0 {
+        let scroll = body.get("scroll").and_then(Value::as_bool).unwrap_or(false);
+        let dx = body
+            .get("dx")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let dy = body
+            .get("dy")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        if !scroll && dx == 0.0 && dy == 0.0 {
             return None;
         }
         let dx = dx.clamp(-MAX_DELTA, MAX_DELTA);
         let dy = dy.clamp(-MAX_DELTA, MAX_DELTA);
+        if scroll {
+            return Some(PointerEvent::scroll(dx, dy));
+        }
         Some(PointerEvent {
             dx,
             dy,
             scroll: false,
             action: PointerAction::Move,
+        })
+    }
+
+    fn modifiers(body: &serde_json::Map<String, Value>) -> Modifiers {
+        Modifiers {
+            alt: body.get("alt").and_then(Value::as_bool).unwrap_or(false),
+            ctrl: body.get("ctrl").and_then(Value::as_bool).unwrap_or(false),
+            shift: body.get("shift").and_then(Value::as_bool).unwrap_or(false),
+            sup: body.get("super").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+
+    fn key_event(body: &serde_json::Map<String, Value>) -> Option<KeyEvent> {
+        let modifiers = Self::modifiers(body);
+        if let Some(code) = body
+            .get("specialKey")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|code| (1..=SPECIAL_KEY_MAX).contains(code))
+        {
+            return Some(KeyEvent::Special { code, modifiers });
+        }
+        let text = body
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())?;
+        Some(KeyEvent::Text {
+            text: text.to_string(),
+            modifiers,
         })
     }
 }
@@ -140,13 +185,45 @@ impl Plugin for ShareInputDevicesPlugin {
     ) -> Result<PluginOutput, PluginError> {
         match packet.ptype.as_str() {
             types::SHAREINPUTDEVICES_REQUEST => {
-                let Some(share) = packet.body.get("share").and_then(Value::as_bool) else {
-                    return Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                        level: LogLevel::Warn,
-                        message: "share input request without a share flag".to_string(),
-                    }));
+                // Accept both explicit `{"share": bool}` and upstream KDE Connect's
+                // edge-crossing handshake `{"exitEdge": ..., "deltax": ..., "deltay": ...}`.
+                let edge_start = packet.body.contains_key("exitEdge")
+                    || packet.body.contains_key("deltax")
+                    || packet.body.contains_key("deltay");
+                let share = match packet.body.get("share").and_then(Value::as_bool) {
+                    Some(flag) => flag,
+                    None if edge_start => true,
+                    None => {
+                        return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                            level: LogLevel::Warn,
+                            message: "share input request without a share flag or edge".to_string(),
+                        }));
+                    }
                 };
                 self.sharing = share;
+                if share && edge_start {
+                    let dx = packet
+                        .body
+                        .get("deltax")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(-MAX_DELTA, MAX_DELTA);
+                    let dy = packet
+                        .body
+                        .get("deltay")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(-MAX_DELTA, MAX_DELTA);
+                    if (dx != 0.0 || dy != 0.0) && ctx.desktop.input.is_some() {
+                        if let Some(input) = &ctx.desktop.input {
+                            if input.pointer(PointerEvent::movement(dx, dy)).await.is_ok() {
+                                self.injected += 1;
+                            }
+                        }
+                    }
+                }
                 Ok(PluginOutput::new()
                     .with_optional_packet(ShareInputDevicesPlugin::reply(share))
                     .with_event(PluginEvent::Log {
@@ -176,11 +253,7 @@ impl Plugin for ShareInputDevicesPlugin {
                     self.injected += 1;
                     return Ok(PluginOutput::new());
                 }
-                if let Some(text) = packet.body.get("key").and_then(Value::as_str) {
-                    let event = KeyEvent::Text {
-                        text: text.to_string(),
-                        modifiers: Modifiers::default(),
-                    };
+                if let Some(event) = ShareInputDevicesPlugin::key_event(&packet.body) {
                     if let Err(error) = input.key(event).await {
                         return Ok(PluginOutput::new().with_event(PluginEvent::Log {
                             level: LogLevel::Warn,
@@ -193,6 +266,14 @@ impl Plugin for ShareInputDevicesPlugin {
             }
             _ => Ok(PluginOutput::new()),
         }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.disconnect();
+        Ok(PluginOutput::new())
     }
 }
 
@@ -246,11 +327,31 @@ mod tests {
         assert_eq!(roster::SHAREINPUTDEVICES.status, PluginStatus::Implemented);
         assert_eq!(
             roster::SHAREINPUTDEVICES.incoming,
-            &[types::SHAREINPUTDEVICES_REQUEST, types::MOUSEPAD_REQUEST]
+            &[types::SHAREINPUTDEVICES_REQUEST]
         );
         assert_eq!(
             roster::SHAREINPUTDEVICES.outgoing,
             &[types::SHAREINPUTDEVICES]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_dispatch_does_not_double_inject_mousepad_packets() {
+        let mock = MockDesktop::new();
+        let registry = crate::registry();
+        let mut host = handfast_runtime::DeviceHost::new(device(), &registry, mock.desktop());
+        let share_req =
+            Packet::from_body(types::SHAREINPUTDEVICES_REQUEST, &json!({ "share": true })).unwrap();
+        host.dispatch(&share_req).await;
+
+        let click =
+            Packet::from_body(types::MOUSEPAD_REQUEST, &json!({ "singleclick": true })).unwrap();
+        let dispatched = host.dispatch(&click).await;
+        assert!(dispatched.errors.is_empty());
+        assert_eq!(
+            mock.input_events().len(),
+            1,
+            "MOUSEPAD_REQUEST must be injected once, not twice"
         );
     }
 
@@ -360,6 +461,7 @@ mod tests {
         )
         .await;
         for body in [
+            json!({ "singleclick": true }),
             json!({ "rightclick": true }),
             json!({ "singlehold": true }),
             json!({ "singlerelease": true }),
@@ -368,9 +470,19 @@ mod tests {
         }
 
         let events = mock.input_events();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert!(matches!(
             events[0],
+            handfast_desktop::mock::InputEvent::Pointer(PointerEvent {
+                action: PointerAction::Click {
+                    button: PointerButton::Left,
+                    count: 1,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            events[1],
             handfast_desktop::mock::InputEvent::Pointer(PointerEvent {
                 action: PointerAction::Click {
                     button: PointerButton::Right,
@@ -380,14 +492,14 @@ mod tests {
             })
         ));
         assert!(matches!(
-            events[1],
+            events[2],
             handfast_desktop::mock::InputEvent::Pointer(PointerEvent {
                 action: PointerAction::Press(PointerButton::Left),
                 ..
             })
         ));
         assert!(matches!(
-            events[2],
+            events[3],
             handfast_desktop::mock::InputEvent::Pointer(PointerEvent {
                 action: PointerAction::Release(PointerButton::Left),
                 ..

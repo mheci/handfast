@@ -10,3 +10,7 @@
 Thumbs.db
 dist/
 aur-work/
+ui/winui/bin/
+ui/winui/obj/
+ui/winui-tests/bin/
+ui/winui-tests/obj/

@@ -1,12 +1,18 @@
-#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use handfast_daemon::control::{control_path, ControlResponse, ControlServer, DaemonCommand};
+#[cfg(unix)]
+use handfast_daemon::control::control_path;
+use handfast_daemon::control::{
+    ControlClient, ControlError, ControlPool, ControlResponse, ControlServer, DaemonCommand,
+    DaemonConfigSnapshot, DaemonStatus, GuiSnapshot, IdentitySummary, SaveConfigRequest,
+};
 use handfast_desktop::{FileLimits, Files, LocalFiles};
 use handfast_proto::DeviceId;
+use handfast_runtime::{PluginAction, SftpCredentials};
 use tokio::sync::mpsc;
 
 const DEVICE: &str = "0123456789abcdef0123456789abcdef";
@@ -100,6 +106,7 @@ async fn share_round_trips_over_the_socket() {
             let _ = reply.send(ControlResponse::Ok { bytes: 7 });
         }
     });
+    #[cfg(unix)]
     assert!(
         control_path(data_dir.path()).exists(),
         "the control socket is bound"
@@ -226,4 +233,330 @@ async fn share_rejects_a_malformed_device_id() {
     .expect("the handfast task joins");
 
     assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+}
+
+#[tokio::test]
+async fn share_text_url_ping_and_ring_round_trip_as_plugin_actions() {
+    use handfast_runtime::PluginAction;
+
+    let env = TestEnv::new().await;
+    let data_dir = tempfile::TempDir::new().expect("a temp data dir");
+
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let server = ControlServer::start(data_dir.path(), commands)
+        .await
+        .expect("start the control server");
+    let script = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            if let Some(DaemonCommand::PluginAction {
+                device_id,
+                action,
+                reply,
+            }) = command_rx.recv().await
+            {
+                assert_eq!(device_id.as_str(), DEVICE);
+                seen.push(action);
+                let _ = reply.send(ControlResponse::ActionOk);
+            }
+        }
+        seen
+    });
+
+    let cases: &[&[&str]] = &[
+        &["share", "--device", DEVICE, "--text", "hello world"],
+        &["share", "--device", DEVICE, "--url", "https://example.com"],
+        &["ping", "--device", DEVICE, "--message", "yo"],
+        &["ring", "--device", DEVICE],
+    ];
+    for args in cases {
+        let runtime = env.runtime().to_path_buf();
+        let data_dir = data_dir.path().to_path_buf();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_handfast"))
+                .env("XDG_RUNTIME_DIR", runtime)
+                .args(&owned)
+                .arg("--data-dir")
+                .arg(&data_dir)
+                .output()
+                .expect("run handfast action")
+        })
+        .await
+        .expect("task joins");
+        assert!(output.status.success(), "stderr: {}", stderr(&output));
+    }
+
+    server.shutdown().await;
+    let seen = script.await.expect("script joins");
+    assert_eq!(
+        seen,
+        vec![
+            PluginAction::ShareText {
+                text: "hello world".to_string()
+            },
+            PluginAction::ShareUrl {
+                url: "https://example.com".to_string()
+            },
+            PluginAction::Ping {
+                message: Some("yo".to_string())
+            },
+            PluginAction::FindMyPhone,
+        ]
+    );
+}
+
+fn sample_daemon_status(data_dir: &Path) -> DaemonStatus {
+    DaemonStatus {
+        version: "0.3.0".to_string(),
+        pid: 4242,
+        uptime_secs: 61,
+        identity: IdentitySummary {
+            device_id: device_id(),
+            device_name: "Test Desktop".to_string(),
+            device_type: "desktop".to_string(),
+            fingerprint: "ab".repeat(32),
+            tcp_port: 1716,
+        },
+        incoming_dir: data_dir.join("incoming"),
+        connected: Vec::new(),
+        paired: Vec::new(),
+        pending_pairings: Vec::new(),
+        transfers: Vec::new(),
+        truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn control_client_and_pool_round_trip_all_operations_against_server() {
+    let _env = TestEnv::new().await;
+    let data_dir = tempfile::TempDir::new().expect("a temp data dir");
+    let expected_status = sample_daemon_status(data_dir.path());
+    let expected_snapshot = GuiSnapshot {
+        status: expected_status.clone(),
+        telemetry: Vec::new(),
+        roster_plugins: Vec::new(),
+        global_plugin_overrides: vec![("ping".to_string(), false)],
+        device_plugin_overrides: Vec::new(),
+        config: DaemonConfigSnapshot {
+            config_file: data_dir.path().join("plugins.toml"),
+            log_file: data_dir.path().join("handfast.log"),
+            ..DaemonConfigSnapshot::default()
+        },
+    };
+    let expected_creds = SftpCredentials {
+        host: Some("127.0.0.1".to_string()),
+        port: 1739,
+        user: "kdeconnect".to_string(),
+        password: "secret".to_string(),
+        paths: vec![(
+            "Internal storage".to_string(),
+            "/storage/emulated/0".to_string(),
+        )],
+    };
+
+    let (commands, mut command_rx) = mpsc::channel(16);
+    let server = ControlServer::start(data_dir.path(), commands)
+        .await
+        .expect("start the control server");
+
+    let status_for_server = expected_status.clone();
+    let snap_for_server = expected_snapshot.clone();
+    let creds_for_server = expected_creds.clone();
+    let script = tokio::spawn(async move {
+        let mut pairing_calls = 0usize;
+        while let Some(command) = command_rx.recv().await {
+            match command {
+                DaemonCommand::Status { reply } => {
+                    let _ = reply.send(ControlResponse::Status {
+                        status: Box::new(status_for_server.clone()),
+                    });
+                }
+                DaemonCommand::GuiSnapshot { reply } => {
+                    let _ = reply.send(ControlResponse::GuiSnapshot {
+                        snapshot: Box::new(snap_for_server.clone()),
+                    });
+                }
+                DaemonCommand::Share { reply, .. } => {
+                    let _ = reply.send(ControlResponse::Ok { bytes: 512 });
+                }
+                DaemonCommand::PairRequest { reply, .. } => {
+                    let _ = reply.send(ControlResponse::PairRequested {
+                        verification_key: "A1B2C3D4".to_string(),
+                    });
+                }
+                DaemonCommand::PairingDecision { reply, .. } => {
+                    pairing_calls += 1;
+                    let response = match pairing_calls {
+                        1 => ControlResponse::Decided,
+                        2 => ControlResponse::Err {
+                            message: "no pairing request".to_string(),
+                        },
+                        _ => ControlResponse::ShuttingDown,
+                    };
+                    let _ = reply.send(response);
+                }
+                DaemonCommand::Unpair { reply, .. } => {
+                    let _ = reply.send(ControlResponse::Unpaired);
+                }
+                DaemonCommand::PluginAction { reply, .. } => {
+                    let _ = reply.send(ControlResponse::ActionOk);
+                }
+                DaemonCommand::SetGlobalPluginEnabled { reply, .. }
+                | DaemonCommand::SetDevicePluginEnabled { reply, .. } => {
+                    let _ = reply.send(ControlResponse::PluginUpdated);
+                }
+                DaemonCommand::SaveConfig { reply, .. } => {
+                    let _ = reply.send(ControlResponse::ConfigSaved {
+                        restart_required: true,
+                    });
+                }
+                DaemonCommand::GetSftpCredentials { reply, .. } => {
+                    let _ = reply.send(ControlResponse::SftpCredentials {
+                        credentials: Some(creds_for_server.clone()),
+                    });
+                }
+                DaemonCommand::Shutdown { reply } => {
+                    let _ = reply.send(ControlResponse::ShuttingDown);
+                    break;
+                }
+            }
+        }
+    });
+
+    let dir_path = data_dir.path().to_path_buf();
+    let expected_status_check = expected_status.clone();
+    let expected_snapshot_check = expected_snapshot.clone();
+    let expected_creds_check = expected_creds.clone();
+    tokio::task::spawn_blocking(move || {
+        let dev = device_id();
+        let pooled = ControlPool::checkout(&dir_path).expect("checkout pooled client");
+        let client = pooled.client().expect("borrow pooled client");
+
+        assert_eq!(client.status().expect("status"), expected_status_check);
+        let snap = client
+            .gui_snapshot_with_fallback()
+            .expect("gui snapshot direct");
+        assert!(!snap.legacy_fallback);
+        assert_eq!(snap.snapshot, expected_snapshot_check);
+        assert_eq!(
+            client
+                .share_file(&dev, dir_path.join("sample.bin"))
+                .expect("share file"),
+            512
+        );
+        assert_eq!(client.pair_request(&dev).expect("pair request"), "A1B2C3D4");
+        client
+            .pairing_decision(&dev, true, &"ab".repeat(32))
+            .expect("pairing decided");
+        let err = client
+            .pairing_decision(&dev, true, &"ab".repeat(32))
+            .expect_err("remote pairing error");
+        assert!(err.to_string().contains("no pairing request"), "{err}");
+        let unexpected = client
+            .pairing_decision(&dev, false, &"ab".repeat(32))
+            .expect_err("unexpected control response");
+        assert!(
+            unexpected
+                .to_string()
+                .contains("unexpected control response"),
+            "{unexpected}"
+        );
+        client.unpair(&dev).expect("unpair");
+        client
+            .plugin_action(&dev, PluginAction::Ping { message: None })
+            .expect("plugin action");
+        client
+            .set_global_plugin_enabled("ping", Some(false))
+            .expect("global toggle");
+        client
+            .set_device_plugin_enabled(&dev, "ping", Some(true))
+            .expect("device toggle");
+        assert!(client
+            .save_config(SaveConfigRequest::default())
+            .expect("save config"));
+        assert_eq!(
+            client.get_sftp_credentials(&dev).expect("sftp credentials"),
+            Some(expected_creds_check)
+        );
+        client.shutdown().expect("shutdown");
+    })
+    .await
+    .expect("blocking client task joins");
+
+    server.shutdown().await;
+    join_script(script).await;
+}
+
+#[tokio::test]
+async fn control_client_gui_snapshot_falls_back_to_legacy_status_and_reports_not_running() {
+    let _env = TestEnv::new().await;
+    let empty_dir = tempfile::TempDir::new().expect("empty dir");
+    let empty_path = empty_dir.path().to_path_buf();
+    let missing_err = tokio::task::spawn_blocking(move || {
+        let client = ControlClient::new(empty_path).expect("build client");
+        client.gui_snapshot_with_fallback()
+    })
+    .await
+    .expect("task joins")
+    .expect_err("stopped daemon returns NotRunning");
+    assert!(
+        matches!(missing_err, ControlError::NotRunning),
+        "{missing_err:?}"
+    );
+
+    let data_dir = tempfile::TempDir::new().expect("a temp data dir");
+    let expected_status = sample_daemon_status(data_dir.path());
+    let (commands, mut command_rx) = mpsc::channel(8);
+    let server = ControlServer::start(data_dir.path(), commands)
+        .await
+        .expect("start the control server");
+
+    let status_for_server = expected_status.clone();
+    let script = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while let Some(command) = command_rx.recv().await {
+            handled += 1;
+            match command {
+                DaemonCommand::GuiSnapshot { reply } => {
+                    let _ = reply.send(ControlResponse::Err {
+                        message: "unsupported legacy request".to_string(),
+                    });
+                }
+                DaemonCommand::Status { reply } => {
+                    let _ = reply.send(ControlResponse::Status {
+                        status: Box::new(status_for_server.clone()),
+                    });
+                }
+                _ => {}
+            }
+            if handled >= 2 {
+                break;
+            }
+        }
+    });
+
+    let dir_path = data_dir.path().to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let client = ControlClient::new(dir_path).expect("build client");
+        client.gui_snapshot_with_fallback()
+    })
+    .await
+    .expect("task joins")
+    .expect("legacy status fallback succeeds");
+
+    assert!(result.legacy_fallback);
+    assert_eq!(result.snapshot.status, expected_status);
+    assert_eq!(result.snapshot.roster_plugins.len(), 31);
+    assert_eq!(
+        result.snapshot.config.config_file,
+        data_dir.path().join("plugins.toml")
+    );
+    assert_eq!(
+        result.snapshot.config.log_file,
+        data_dir.path().join("handfast.log")
+    );
+
+    server.shutdown().await;
+    join_script(script).await;
 }

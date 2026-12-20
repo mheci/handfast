@@ -17,14 +17,114 @@ pub mod sftp;
 pub mod shell;
 pub mod telephony;
 pub mod volume;
+#[cfg(windows)]
+pub mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::traits::{
     Battery, Clipboard, Contacts, Display, Input, Lock, Media, Notifier, Presenter, Screensaver,
     Shell, Telephony, Volume,
 };
+use crate::{Desktop, DesktopOptions};
+
+/// Probe the current host and populate a [`Desktop`] from `options`.
+#[must_use]
+pub(crate) fn detect_desktop(
+    options: DesktopOptions,
+    wayland: bool,
+    available: impl Fn(&str) -> bool,
+) -> Desktop {
+    let mut desktop = Desktop {
+        files: options.files,
+        ..Desktop::default()
+    };
+    install_host_adapters(&mut desktop, wayland, &available);
+    apply_opt_in_adapters(
+        &mut desktop,
+        options.contacts_dir.as_deref(),
+        options.telephony_enabled,
+        &available,
+    );
+    desktop
+}
+
+/// Reconfigure opt-in configuration adapters (`contacts` and `telephony`) on an
+/// existing [`Desktop`] without reprobing host tools.
+pub(crate) fn apply_opt_in_adapters(
+    desktop: &mut Desktop,
+    contacts_dir: Option<&Path>,
+    telephony_enabled: bool,
+    available: impl Fn(&str) -> bool,
+) {
+    desktop.contacts = contacts_dir
+        .filter(|dir| {
+            !dir.as_os_str().is_empty() && dir.to_str().is_none_or(|text| !text.trim().is_empty())
+        })
+        .map(contacts);
+
+    desktop.telephony = None;
+    #[cfg(unix)]
+    if telephony_enabled && available(telephony::PROGRAM) {
+        desktop.telephony = Some(telephony());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (telephony_enabled, available);
+    }
+}
+
+#[cfg(windows)]
+fn install_host_adapters(desktop: &mut Desktop, _wayland: bool, _available: impl Fn(&str) -> bool) {
+    // Native Win32/WinRT adapters require no external Linux CLI tools.
+    desktop.clipboard = Some(clipboard());
+    desktop.notifier = Some(notifier());
+    desktop.shell = Some(shell());
+    desktop.screensaver = Some(screensaver());
+    desktop.lock = Some(lock());
+    desktop.input = Some(input());
+    desktop.battery = Some(battery());
+}
+
+#[cfg(not(windows))]
+fn install_host_adapters(desktop: &mut Desktop, wayland: bool, available: impl Fn(&str) -> bool) {
+    let clipboard_available = if wayland {
+        available("wl-paste") && available("wl-copy")
+    } else {
+        available("xclip")
+    };
+    if clipboard_available {
+        desktop.clipboard = Some(clipboard());
+    }
+    if available("notify-send") {
+        desktop.notifier = Some(notifier());
+    }
+    if available("playerctl") {
+        desktop.media = Some(media());
+    }
+    if available("wpctl") {
+        desktop.volume = Some(volume());
+    }
+    if available("xdg-open") {
+        desktop.shell = Some(shell());
+    }
+    if available("systemd-inhibit") {
+        desktop.screensaver = Some(screensaver());
+    }
+    if available("loginctl") {
+        desktop.lock = Some(lock());
+    }
+    // Remote input needs an X display: xdotool speaks XTest to Xwayland on a
+    // Wayland session, and to the X server directly otherwise.
+    if available("xdotool") {
+        desktop.input = Some(input());
+    }
+    // Battery needs no external tool: sysfs is read directly, and a host
+    // without a battery reports charge -1 rather than hiding the plugin.
+    // The presenter overlay stub is intentionally not installed.
+    desktop.battery = Some(battery());
+}
 
 /// Whether `program` resolves to a regular file on `PATH`.
 ///
@@ -66,13 +166,27 @@ fn program_suffixes() -> Vec<String> {
 /// Build the host clipboard backend.
 #[must_use]
 pub fn clipboard() -> Arc<dyn Clipboard> {
-    Arc::new(clipboard::CommandClipboard::detect())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::clipboard::WindowsClipboard::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(clipboard::CommandClipboard::detect())
+    }
 }
 
 /// Build the host notification backend.
 #[must_use]
 pub fn notifier() -> Arc<dyn Notifier> {
-    Arc::new(notifications::CommandNotifier::new())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::notifications::WindowsNotifier::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(notifications::CommandNotifier::new())
+    }
 }
 
 /// Build the host MPRIS media backend.
@@ -90,12 +204,20 @@ pub fn volume() -> Arc<dyn Volume> {
 /// Build the host URL opening backend.
 #[must_use]
 pub fn shell() -> Arc<dyn Shell> {
-    Arc::new(shell::XdgOpenShell::new())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::shell::WindowsShell::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(shell::XdgOpenShell::new())
+    }
 }
 
 /// Build the host battery backend.
 ///
-/// Linux reads sysfs; other hosts report "no battery" rather than failing.
+/// Linux reads sysfs; Windows queries `GetSystemPowerStatus`; other hosts
+/// report "no battery" rather than failing.
 #[must_use]
 pub fn battery() -> Arc<dyn Battery> {
     battery::adapter()
@@ -103,11 +225,17 @@ pub fn battery() -> Arc<dyn Battery> {
 
 /// Build the synthetic input backend.
 ///
-/// Injection needs `xdotool`, which drives the same XTest calls the desktop
-/// client makes.
+/// Windows uses Win32 `SendInput`; Linux drives `xdotool` over XTest.
 #[must_use]
 pub fn input() -> Arc<dyn Input> {
-    Arc::new(input::XdotoolInput::new())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::input::WindowsInput::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(input::XdotoolInput::new())
+    }
 }
 
 /// Build the presenter view backend.
@@ -119,13 +247,27 @@ pub fn presenter() -> Arc<dyn Presenter> {
 /// Build the host screensaver inhibition backend.
 #[must_use]
 pub fn screensaver() -> Arc<dyn Screensaver> {
-    Arc::new(screensaver::SystemdInhibitor::new())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::screensaver::WindowsScreensaver::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(screensaver::SystemdInhibitor::new())
+    }
 }
 
 /// Build the host session lock backend.
 #[must_use]
 pub fn lock() -> Arc<dyn Lock> {
-    Arc::new(lock::LoginctlLock::new())
+    #[cfg(windows)]
+    {
+        Arc::new(windows::lock::WindowsLock::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(lock::LoginctlLock::new())
+    }
 }
 
 /// Build the host telephony backend.

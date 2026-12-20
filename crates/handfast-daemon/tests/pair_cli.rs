@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,6 +46,7 @@ fn pending() -> PairingSummary {
         device_id: device_id(),
         device_name: "Pixel".to_string(),
         fingerprint: row_fingerprint(),
+        verification_key: Some("1A2B3C4D".to_string()),
     }
 }
 
@@ -300,4 +301,46 @@ async fn pair_needs_exactly_one_answer() {
     )
     .await;
     assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+}
+
+#[tokio::test]
+async fn pair_request_and_unpair_round_trip_over_control() {
+    let env = TestEnv::new().await;
+    let data_dir = tempfile::TempDir::new().expect("a temp data dir");
+
+    let (commands, mut command_rx) = mpsc::channel(4);
+    let server = ControlServer::start(data_dir.path(), commands)
+        .await
+        .expect("start the control server");
+    let script = tokio::spawn(async move {
+        if let Some(DaemonCommand::PairRequest { device_id, reply }) = command_rx.recv().await {
+            assert_eq!(device_id.as_str(), DEVICE);
+            let _ = reply.send(ControlResponse::PairRequested {
+                verification_key: "A1B2C3D4".to_string(),
+            });
+        }
+        if let Some(DaemonCommand::Unpair { device_id, reply }) = command_rx.recv().await {
+            assert_eq!(device_id.as_str(), DEVICE);
+            let _ = reply.send(ControlResponse::Unpaired);
+        }
+    });
+
+    let req_out = run_cli(&env, data_dir.path(), &["--request", DEVICE]).await;
+    assert!(req_out.status.success(), "stderr: {}", stderr(&req_out));
+    assert!(
+        stdout(&req_out).contains("A1B2C3D4"),
+        "prints verification key: {}",
+        stdout(&req_out)
+    );
+
+    let unpair_out = run_cli(&env, data_dir.path(), &["--unpair", DEVICE]).await;
+    assert!(
+        unpair_out.status.success(),
+        "stderr: {}",
+        stderr(&unpair_out)
+    );
+    assert_eq!(stdout(&unpair_out).trim(), format!("unpaired {DEVICE}"));
+
+    server.shutdown().await;
+    script.await.expect("script joins");
 }

@@ -124,10 +124,15 @@ impl Plugin for ClipboardPlugin {
         let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
             return Ok(PluginOutput::new());
         };
-        let text = clipboard
-            .read_text()
-            .await
-            .map_err(|error| PluginError::Backend(error.to_string()))?;
+        let text = match clipboard.read_text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("clipboard read failed on connect: {error}"),
+                }));
+            }
+        };
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return Ok(PluginOutput::new());
         };
@@ -139,9 +144,12 @@ impl Plugin for ClipboardPlugin {
     }
 
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        match self.poll(ctx).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.poll(ctx).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            // Non-text selections (images, empty X11 owner) can fail transiently;
+            // keep the plugin running quietly until text appears.
+            Err(_) => Ok(PluginOutput::new()),
         }
     }
 
@@ -172,10 +180,12 @@ impl Plugin for ClipboardPlugin {
         let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
             return Err(PluginError::UnsupportedDesktop("clipboard"));
         };
-        clipboard
-            .write_text(content)
-            .await
-            .map_err(|error| PluginError::Backend(error.to_string()))?;
+        if let Err(error) = clipboard.write_text(content).await {
+            return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("clipboard write failed: {error}"),
+            }));
+        }
 
         if let Some(value) = timestamp {
             self.last_timestamp_ms = self.last_timestamp_ms.max(value);

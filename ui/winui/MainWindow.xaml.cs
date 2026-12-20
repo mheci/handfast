@@ -1,0 +1,509 @@
+using Handfast.WinUI.Controls;
+using Handfast.WinUI.Interop;
+using Handfast.WinUI.State;
+using Handfast.WinUI.Views;
+using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
+using Windows.System;
+
+namespace Handfast.WinUI;
+
+public sealed partial class MainWindow : Window
+{
+    private sealed record DeviceComboOption(string DeviceId, string DisplayText);
+
+    private readonly AppController _controller;
+    private readonly AppWindow _appWindow;
+    private readonly RevisionGate _comboGate = new();
+    private bool _suppressNavCallback;
+    private bool _suppressDeviceComboCallback;
+
+    public MainWindow(AppController controller)
+    {
+        _controller = controller;
+        InitializeComponent();
+
+        ConfigureBackdrop();
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(CustomTitleBar);
+
+        _appWindow = WindowInterop.GetAppWindow(this);
+        WindowInterop.ApplyAppIcon(this);
+        WindowInterop.SetInitialSizeAndCenter(this, 1200, 790);
+        WindowInterop.SetMinWindowSize(this, 900, 600);
+
+        _appWindow.Closing += OnAppWindowClosing;
+        Closed += OnWindowClosed;
+
+        _controller.StateChanged += RefreshShellChrome;
+        _controller.ToastsChanged += RebuildToastStack;
+        _controller.WorkspaceRequested += NavigateFrameToWorkspace;
+        _controller.ThemeRequested += ApplyElementTheme;
+        _controller.WindowVisibilityRequested += ApplyWindowVisibility;
+        _controller.QuitRequested += Close;
+    }
+
+    public void InitializeLifecycle()
+    {
+        SelectNavItem(NavWorkspace.Overview);
+        WorkspaceFrame.Navigate(typeof(OverviewPage), null, new SuppressNavigationTransitionInfo());
+        RefreshShellChrome();
+        _ = _controller.InitializeAsync(LaunchOptions.Current.StartMinimized);
+    }
+
+    private void ConfigureBackdrop()
+    {
+        if (MicaController.IsSupported())
+        {
+            SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
+        }
+        else if (DesktopAcrylicController.IsSupported())
+        {
+            SystemBackdrop = new DesktopAcrylicBackdrop();
+        }
+    }
+
+    private void ApplyElementTheme(ElementTheme theme)
+    {
+        RootGrid.RequestedTheme = theme;
+    }
+
+    private void ApplyWindowVisibility(bool visible)
+    {
+        if (visible)
+        {
+            WindowInterop.ShowAndActivate(this);
+        }
+        else
+        {
+            WindowInterop.HideWindow(this);
+        }
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (FormattingHelpers.ShouldInterceptCloseToTray(
+            _controller.Prefs.CloseToTray,
+            _controller.TraySupported,
+            _controller.IsQuitting))
+        {
+            args.Cancel = true;
+            _controller.SetWindowVisible(false);
+            return;
+        }
+
+        _controller.ShutdownOnWindowClosed();
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        _controller.StateChanged -= RefreshShellChrome;
+        _controller.ToastsChanged -= RebuildToastStack;
+        _controller.WorkspaceRequested -= NavigateFrameToWorkspace;
+        _controller.ThemeRequested -= ApplyElementTheme;
+        _controller.WindowVisibilityRequested -= ApplyWindowVisibility;
+        _controller.QuitRequested -= Close;
+        _controller.ShutdownOnWindowClosed();
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation & Keyboard Accelerators (Ctrl+R, Ctrl+1..8)
+    // -----------------------------------------------------------------------
+
+    private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        if (_suppressNavCallback)
+        {
+            return;
+        }
+        if (args.SelectedItemContainer?.Tag is string tag
+            && Enum.TryParse(tag, out NavWorkspace workspace))
+        {
+            _controller.NavigateTo(workspace);
+        }
+    }
+
+    private void NavigateFrameToWorkspace(NavWorkspace workspace)
+    {
+        SelectNavItem(workspace);
+        HeaderTitleText.Text = FormattingHelpers.WorkspaceTitle(workspace);
+        HeaderSubtitleText.Text = FormattingHelpers.WorkspaceSubtitle(workspace);
+
+        Type targetType = workspace switch
+        {
+            NavWorkspace.Overview => typeof(OverviewPage),
+            NavWorkspace.Devices => typeof(DevicesPage),
+            NavWorkspace.Share => typeof(SharePage),
+            NavWorkspace.Messaging => typeof(MessagingPage),
+            NavWorkspace.Media => typeof(MediaPage),
+            NavWorkspace.RemoteInput => typeof(RemoteInputPage),
+            NavWorkspace.Plugins => typeof(PluginsPage),
+            NavWorkspace.Settings => typeof(SettingsPage),
+            _ => typeof(OverviewPage),
+        };
+
+        if (WorkspaceFrame.CurrentSourcePageType != targetType)
+        {
+            WorkspaceFrame.Navigate(targetType, null, new SuppressNavigationTransitionInfo());
+        }
+    }
+
+    private void SelectNavItem(NavWorkspace workspace)
+    {
+        NavigationViewItem target = workspace switch
+        {
+            NavWorkspace.Overview => NavOverview,
+            NavWorkspace.Devices => NavDevices,
+            NavWorkspace.Share => NavShare,
+            NavWorkspace.Messaging => NavMessaging,
+            NavWorkspace.Media => NavMedia,
+            NavWorkspace.RemoteInput => NavRemoteInput,
+            NavWorkspace.Plugins => NavPlugins,
+            NavWorkspace.Settings => NavSettings,
+            _ => NavOverview,
+        };
+
+        if (!ReferenceEquals(NavShell.SelectedItem, target))
+        {
+            _suppressNavCallback = true;
+            NavShell.SelectedItem = target;
+            _suppressNavCallback = false;
+        }
+    }
+
+    private void OnRefreshAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        _ = _controller.RefreshAllAsync();
+    }
+
+    private void OnWorkspaceAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        NavWorkspace? target = sender.Key switch
+        {
+            VirtualKey.Number1 => NavWorkspace.Overview,
+            VirtualKey.Number2 => NavWorkspace.Devices,
+            VirtualKey.Number3 => NavWorkspace.Share,
+            VirtualKey.Number4 => NavWorkspace.Messaging,
+            VirtualKey.Number5 => NavWorkspace.Media,
+            VirtualKey.Number6 => NavWorkspace.RemoteInput,
+            VirtualKey.Number7 => NavWorkspace.Plugins,
+            VirtualKey.Number8 => NavWorkspace.Settings,
+            _ => null,
+        };
+
+        if (target is NavWorkspace ws)
+        {
+            args.Handled = true;
+            _controller.NavigateTo(ws);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shell Header, InfoBadges & Toast Overlay Rendering
+    // -----------------------------------------------------------------------
+
+    private void RefreshShellChrome()
+    {
+        HeaderTitleText.Text = FormattingHelpers.WorkspaceTitle(_controller.ActiveWorkspace);
+        HeaderSubtitleText.Text = FormattingHelpers.WorkspaceSubtitle(_controller.ActiveWorkspace);
+        ThemeCycleButton.Content = $"Theme: {FormattingHelpers.ThemeDisplayLabel(_controller.Prefs.Theme)}";
+        HideToTrayButton.IsEnabled = _controller.TraySupported;
+
+        GuiSnapshot? snap = _controller.Snapshot;
+        switch (_controller.ConnectionKind)
+        {
+            case DaemonConnectionKind.Running when snap is not null:
+                int onlineCount = snap.Status.Paired.Count(p => p.Connected);
+                TitleDaemonPill.Text = $"Daemon v{snap.Status.Version}";
+                TitleDaemonPill.Tone = StatusTone.Success;
+                FooterStatusLine.Text = $"{onlineCount}/{snap.Status.Paired.Count} peers online • up {FormattingHelpers.FormatUptime(snap.Status.UptimeSecs)}";
+                DaemonToggleButton.Content = "Stop Daemon";
+                DaemonRestartButton.Visibility = Visibility.Visible;
+                break;
+
+            case DaemonConnectionKind.Connecting:
+                TitleDaemonPill.Text = "Connecting...";
+                TitleDaemonPill.Tone = StatusTone.Neutral;
+                FooterStatusLine.Text = "Connecting to control pipe...";
+                DaemonToggleButton.Content = "Start Daemon";
+                DaemonRestartButton.Visibility = Visibility.Collapsed;
+                break;
+
+            case DaemonConnectionKind.Unreachable:
+                TitleDaemonPill.Text = "Unreachable";
+                TitleDaemonPill.Tone = StatusTone.Danger;
+                FooterStatusLine.Text = "Daemon pipe unreachable";
+                DaemonToggleButton.Content = "Start Daemon";
+                DaemonRestartButton.Visibility = Visibility.Collapsed;
+                break;
+
+            default:
+                TitleDaemonPill.Text = "Daemon Stopped";
+                TitleDaemonPill.Tone = StatusTone.Warning;
+                FooterStatusLine.Text = "Background daemon stopped";
+                DaemonToggleButton.Content = "Start Daemon";
+                DaemonRestartButton.Visibility = Visibility.Collapsed;
+                break;
+        }
+
+        // InfoBadges on Sidebar NavigationViewItems
+        int pendingCount = snap?.Status.PendingPairings.Count ?? 0;
+        DevicesInfoBadge.Value = pendingCount;
+        DevicesInfoBadge.Visibility = pendingCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        int transferCount = (snap?.Status.Transfers.Count ?? 0) + _controller.ActiveOutboundShares;
+        ShareInfoBadge.Value = transferCount;
+        ShareInfoBadge.Visibility = transferCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        int notifCount = _controller.ActiveTelemetry?.Notifications.Count ?? 0;
+        MessagingInfoBadge.Value = notifCount;
+        MessagingInfoBadge.Visibility = notifCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        // Active Target Paired Device ComboBox
+        UpdateTargetDeviceCombo(snap);
+
+        // Top Bar Battery Gauge for connected active device
+        BatteryTelemetry? bat = _controller.ConnectedActiveDevice is not null
+            ? _controller.ActiveTelemetry?.Battery
+            : null;
+        if (bat is not null && bat.Charge.HasValue)
+        {
+            TopBarBatteryGauge.Charge = bat.Charge.Value;
+            TopBarBatteryGauge.IsCharging = bat.Charging;
+            TopBarBatteryGauge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TopBarBatteryGauge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateTargetDeviceCombo(GuiSnapshot? snap)
+    {
+        List<PairedDevice> paired = snap?.Status.Paired ?? [];
+        if (paired.Count == 0)
+        {
+            if (_comboGate.TryAdvance(RootGrid.ActualTheme, "<empty>"))
+            {
+                _suppressDeviceComboCallback = true;
+                TargetDeviceCombo.Items.Clear();
+                TargetDeviceCombo.IsEnabled = false;
+                _suppressDeviceComboCallback = false;
+            }
+            return;
+        }
+
+        string activeId = _controller.ResolveActiveDevice()?.DeviceId ?? paired[0].DeviceId;
+        string key = string.Join("|", paired.Select(p => $"{p.DeviceId}:{p.DeviceName}:{p.Connected}"))
+            + $"#{activeId}";
+
+        if (!_comboGate.TryAdvance(RootGrid.ActualTheme, key))
+        {
+            return;
+        }
+
+        _suppressDeviceComboCallback = true;
+        TargetDeviceCombo.Items.Clear();
+        TargetDeviceCombo.DisplayMemberPath = nameof(DeviceComboOption.DisplayText);
+        DeviceComboOption? selectedOption = null;
+
+        foreach (PairedDevice dev in paired)
+        {
+            string stateLabel = dev.Connected ? "Online" : "Offline";
+            var opt = new DeviceComboOption(dev.DeviceId, $"{dev.DeviceName} ({stateLabel})");
+            TargetDeviceCombo.Items.Add(opt);
+            if (string.Equals(dev.DeviceId, activeId, StringComparison.Ordinal))
+            {
+                selectedOption = opt;
+            }
+        }
+
+        TargetDeviceCombo.IsEnabled = true;
+        TargetDeviceCombo.SelectedItem = selectedOption ?? TargetDeviceCombo.Items.FirstOrDefault();
+        _suppressDeviceComboCallback = false;
+    }
+
+    private void RebuildToastStack()
+    {
+        ToastStackPanel.Children.Clear();
+        foreach (ToastNotification toast in _controller.Toasts)
+        {
+            ulong toastId = toast.Id;
+            var bar = new InfoBar
+            {
+                IsOpen = true,
+                IsClosable = true,
+                Title = toast.Title,
+                Message = toast.Message,
+                Severity = toast.Severity switch
+                {
+                    ToastSeverity.Success => InfoBarSeverity.Success,
+                    ToastSeverity.Warning => InfoBarSeverity.Warning,
+                    ToastSeverity.Error => InfoBarSeverity.Error,
+                    _ => InfoBarSeverity.Informational,
+                },
+            };
+            bar.CloseButtonClick += (_, _) => _controller.DismissToast(toastId);
+            ToastStackPanel.Children.Add(bar);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Top Bar & Footer Click Handlers
+    // -----------------------------------------------------------------------
+
+    private void OnTargetDeviceSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressDeviceComboCallback)
+        {
+            return;
+        }
+        if (TargetDeviceCombo.SelectedItem is DeviceComboOption opt)
+        {
+            _controller.SelectDevice(opt.DeviceId);
+        }
+    }
+
+    private void OnDaemonToggleClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectionKind == DaemonConnectionKind.Running)
+        {
+            _ = _controller.StopDaemonAsync();
+        }
+        else
+        {
+            _ = _controller.StartDaemonAsync();
+        }
+    }
+
+    private void OnDaemonRestartClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.RestartDaemonAsync();
+
+    private void OnRefreshClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.RefreshAllAsync();
+
+    private void OnThemeCycleClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.CycleThemeAsync();
+
+    private void OnHideToTrayClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.TraySupported)
+        {
+            _controller.SetWindowVisible(false);
+        }
+    }
+
+    private void OnQuitAppClicked(object sender, RoutedEventArgs e) =>
+        _controller.RequestQuit();
+
+    // -----------------------------------------------------------------------
+    // Window-Wide File Drag & Drop
+    // -----------------------------------------------------------------------
+
+    private async void OnRootDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        DragOperationDeferral deferral = e.GetDeferral();
+        try
+        {
+            IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+            List<string> files = items
+                .OfType<IStorageFile>()
+                .Select(f => f.Name)
+                .ToList();
+
+            if (files.Count == 0)
+            {
+                e.AcceptedOperation = DataPackageOperation.None;
+                return;
+            }
+
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            PairedDevice? target = _controller.ConnectedActiveDevice;
+            e.DragUIOverride.Caption = target is not null
+                ? $"Send {files.Count} file(s) to {target.DeviceName}"
+                : "Connect a paired peer to stream files";
+
+            _controller.SetHoveredDropFiles(files);
+            if (_controller.ActiveWorkspace != NavWorkspace.Share)
+            {
+                GlobalDropBannerText.Text = target is not null
+                    ? $"Drop {files.Count} file(s) anywhere to stream immediately to {target.DeviceName}."
+                    : $"Drop {files.Count} file(s) — connect and select a paired peer first.";
+                GlobalDropBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                GlobalDropBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private void OnRootDragLeave(object sender, DragEventArgs e)
+    {
+        GlobalDropBanner.Visibility = Visibility.Collapsed;
+        _controller.SetHoveredDropFiles(null);
+    }
+
+    private async void OnRootDrop(object sender, DragEventArgs e)
+    {
+        GlobalDropBanner.Visibility = Visibility.Collapsed;
+        _controller.SetHoveredDropFiles(null);
+
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+            List<string> paths = items
+                .OfType<IStorageFile>()
+                .Select(f => f.Path)
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .ToList();
+
+            if (paths.Count == 0)
+            {
+                return;
+            }
+
+            PairedDevice? target = _controller.ConnectedActiveDevice;
+            if (target is null)
+            {
+                _controller.PushWarningToast(
+                    "No Connected Peer",
+                    "Connect and select a paired peer before dropping files onto the window.");
+                return;
+            }
+
+            _controller.NavigateTo(NavWorkspace.Share);
+            await _controller.ShareFilesAsync(target.DeviceId, paths);
+        }
+        catch (Exception ex)
+        {
+            _controller.PushErrorToast("Drop Failed", ex.Message);
+        }
+    }
+}

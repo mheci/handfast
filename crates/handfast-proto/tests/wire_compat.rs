@@ -1,5 +1,7 @@
 //! Wire compatibility against real Android and desktop packets.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use handfast_proto::{
     DeviceId, DeviceName, DeviceType, DiscoveryAnnouncement, Identity, IdentityHello, Packet,
     MIN_TCP_PORT, PROTOCOL_VERSION,
@@ -113,4 +115,14 @@ fn strict_identity_rejects_the_desktop_discovery_packets() {
             "{name} must stay rejected by the strict parser"
         );
     }
+}
+
+#[test]
+fn desktop_string_packet_id_deserializes_across_discovery_hello_and_steady_state() {
+    let raw = r#"{"id":"1731691234567","type":"kdeconnect.identity","body":{"deviceId":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","deviceName":"kde-desktop","protocolVersion":8,"tcpPort":1716}}"#;
+    let decoded = packet(raw);
+    assert_eq!(decoded.id, 1_731_691_234_567);
+    let announcement = DiscoveryAnnouncement::from_packet(&decoded).unwrap();
+    assert_eq!(announcement.device_id.as_str(), DESKTOP_ID);
+    assert_eq!(announcement.tcp_port, 1716);
 }

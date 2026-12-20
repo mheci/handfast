@@ -1,0 +1,302 @@
+<Window
+    x:Class="Handfast.WinUI.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls"
+    Title="Handfast">
+
+    <Grid
+        x:Name="RootGrid"
+        AllowDrop="True"
+        DragOver="OnRootDragOver"
+        DragLeave="OnRootDragLeave"
+        Drop="OnRootDrop">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnRefreshAccelerator" />
+            <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number3" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number4" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number5" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number6" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number7" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+            <KeyboardAccelerator Key="Number8" Modifiers="Control" Invoked="OnWorkspaceAccelerator" />
+        </Grid.KeyboardAccelerators>
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="38" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Custom Mica Titlebar Drag Region -->
+        <Grid
+            x:Name="CustomTitleBar"
+            Grid.Row="0"
+            Padding="14,0,152,0"
+            Background="Transparent">
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="10"
+                VerticalAlignment="Center">
+                <Border
+                    Width="22"
+                    Height="22"
+                    CornerRadius="5"
+                    Background="{ThemeResource HandfastTealMutedBgBrush}"
+                    BorderBrush="{ThemeResource HandfastTealBorderBrush}"
+                    BorderThickness="1">
+                    <FontIcon
+                        Glyph="&#xE703;"
+                        FontSize="12"
+                        Foreground="{ThemeResource HandfastTealBrush}"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center" />
+                </Border>
+                <TextBlock
+                    Text="Handfast"
+                    FontSize="13"
+                    FontWeight="SemiBold"
+                    VerticalAlignment="Center" />
+                <TextBlock
+                    Text="KDE Connect Studio"
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    VerticalAlignment="Center" />
+                <controls:StatusPill
+                    x:Name="TitleDaemonPill"
+                    Text="Connecting..."
+                    Tone="Neutral" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Left NavigationView + Top Command Bar + Active Workspace Frame -->
+        <NavigationView
+            x:Name="NavShell"
+            Grid.Row="1"
+            PaneDisplayMode="Left"
+            OpenPaneLength="246"
+            IsBackButtonVisible="Collapsed"
+            IsSettingsVisible="False"
+            IsPaneToggleButtonVisible="True"
+            SelectionChanged="OnNavSelectionChanged">
+
+            <NavigationView.MenuItems>
+                <NavigationViewItem x:Name="NavOverview" Content="Overview" Tag="Overview" ToolTipService.ToolTip="Overview (Ctrl+1)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE80F;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavDevices" Content="Devices &amp; Pairing" Tag="Devices" ToolTipService.ToolTip="Devices &amp; Pairing (Ctrl+2)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8EA;" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge x:Name="DevicesInfoBadge" Style="{StaticResource CautionValueInfoBadgeStyle}" Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavShare" Content="Share &amp; Transfers" Tag="Share" ToolTipService.ToolTip="Share &amp; Transfers (Ctrl+3)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE72D;" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge x:Name="ShareInfoBadge" Style="{StaticResource InformationalValueInfoBadgeStyle}" Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavMessaging" Content="Notifications &amp; SMS" Tag="Messaging" ToolTipService.ToolTip="Notifications &amp; SMS (Ctrl+4)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8BD;" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge x:Name="MessagingInfoBadge" Style="{StaticResource AttentionValueInfoBadgeStyle}" Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavMedia" Content="Media, Volume &amp; Files" Tag="Media" ToolTipService.ToolTip="Media, Volume &amp; Files (Ctrl+5)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8D6;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavRemoteInput" Content="Remote Input &amp; Slides" Tag="RemoteInput" ToolTipService.ToolTip="Remote Input &amp; Slides (Ctrl+6)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE962;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavPlugins" Content="Features &amp; Plugins" Tag="Plugins" ToolTipService.ToolTip="31-Plugin Feature Inclusions (Ctrl+7)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xEA86;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem x:Name="NavSettings" Content="Settings &amp; Logs" Tag="Settings" ToolTipService.ToolTip="Settings, Service, Updates &amp; Logs (Ctrl+8)">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE713;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <NavigationView.PaneFooter>
+                <StackPanel Spacing="6" Padding="10,6,10,10">
+                    <Border
+                        Padding="10,8"
+                        CornerRadius="6"
+                        Background="{ThemeResource LayerFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1">
+                        <StackPanel Spacing="6">
+                            <TextBlock
+                                x:Name="FooterStatusLine"
+                                Text="Daemon Connecting..."
+                                FontSize="11.5"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <Grid ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="HideToTrayButton"
+                                    Grid.Column="0"
+                                    Content="Hide"
+                                    HorizontalAlignment="Stretch"
+                                    FontSize="11.5"
+                                    Padding="8,4"
+                                    ToolTipService.ToolTip="Hide window to Windows system tray"
+                                    Click="OnHideToTrayClicked" />
+                                <Button
+                                    x:Name="QuitAppButton"
+                                    Grid.Column="1"
+                                    Content="Quit"
+                                    HorizontalAlignment="Stretch"
+                                    FontSize="11.5"
+                                    Padding="8,4"
+                                    ToolTipService.ToolTip="Exit Handfast desktop client completely"
+                                    Click="OnQuitAppClicked" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </NavigationView.PaneFooter>
+
+            <!-- Main Right Content Shell -->
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <!-- Top Command & Active-Peer Selector Bar -->
+                <Border
+                    Grid.Row="0"
+                    Padding="24,14,24,14"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock
+                                x:Name="HeaderTitleText"
+                                Text="Overview"
+                                Style="{StaticResource PageTitleTextStyle}" />
+                            <TextBlock
+                                x:Name="HeaderSubtitleText"
+                                Text="Daemon health, TLS 1.3 identity, connected device telemetry, and host OS adapter readiness"
+                                Style="{StaticResource CaptionSecondaryTextStyle}"
+                                MaxLines="1"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+
+                        <StackPanel
+                            Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center">
+                            <ComboBox
+                                x:Name="TargetDeviceCombo"
+                                MinWidth="220"
+                                PlaceholderText="No paired devices"
+                                ToolTipService.ToolTip="Active target paired device across workspaces"
+                                SelectionChanged="OnTargetDeviceSelectionChanged" />
+
+                            <controls:BatteryGauge
+                                x:Name="TopBarBatteryGauge"
+                                Visibility="Collapsed" />
+
+                            <Button
+                                x:Name="DaemonToggleButton"
+                                Content="Start Daemon"
+                                Click="OnDaemonToggleClicked" />
+
+                            <Button
+                                x:Name="DaemonRestartButton"
+                                ToolTipService.ToolTip="Restart background daemon"
+                                Visibility="Collapsed"
+                                Click="OnDaemonRestartClicked">
+                                <FontIcon Glyph="&#xE777;" FontSize="13" />
+                            </Button>
+
+                            <Button
+                                x:Name="RefreshButton"
+                                ToolTipService.ToolTip="Refresh live snapshot and logs (Ctrl+R)"
+                                Click="OnRefreshClicked">
+                                <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                            </Button>
+
+                            <Button
+                                x:Name="ThemeCycleButton"
+                                Content="Theme: System"
+                                ToolTipService.ToolTip="Cycle Dark, Light, and Follow Windows System theme"
+                                Click="OnThemeCycleClicked" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- Global Window-Wide Drag & Drop Banner -->
+                <Border
+                    x:Name="GlobalDropBanner"
+                    Grid.Row="1"
+                    Margin="24,14,24,0"
+                    Padding="16,12"
+                    CornerRadius="8"
+                    Background="{ThemeResource HandfastTealMutedBgBrush}"
+                    BorderBrush="{ThemeResource HandfastTealBorderBrush}"
+                    BorderThickness="1.5"
+                    Visibility="Collapsed">
+                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                        <FontIcon Glyph="&#xE898;" FontSize="18" Foreground="{ThemeResource HandfastTealBrush}" />
+                        <TextBlock
+                            x:Name="GlobalDropBannerText"
+                            Text="Release anywhere on the window to send files immediately to the selected peer."
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Scrollable Active Workspace Frame -->
+                <Frame
+                    x:Name="WorkspaceFrame"
+                    Grid.Row="2" />
+            </Grid>
+        </NavigationView>
+
+        <!-- Floating Bottom-Right InfoBar Toast Stack -->
+        <StackPanel
+            x:Name="ToastStackPanel"
+            Grid.Row="1"
+            HorizontalAlignment="Right"
+            VerticalAlignment="Bottom"
+            Margin="0,0,22,20"
+            Spacing="8"
+            Width="372"
+            Canvas.ZIndex="60" />
+    </Grid>
+</Window>

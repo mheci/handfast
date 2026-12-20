@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, RemoteCommandItem,
 };
 use serde_json::{json, Value};
 
@@ -34,6 +34,8 @@ pub struct RemoteCommand {
     pub key: String,
     /// Display name the phone chose.
     pub name: String,
+    /// Underlying command string advertised by the phone, when provided.
+    pub command: String,
 }
 
 /// Why a request was rejected before it queued.
@@ -77,7 +79,12 @@ pub fn parse_command_list(body: &Value) -> BTreeMap<String, RemoteCommand> {
             .filter(|name| !name.is_empty())
             .unwrap_or(&key)
             .to_string();
-        commands.insert(key.clone(), RemoteCommand { key, name });
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        commands.insert(key.clone(), RemoteCommand { key, name, command });
     }
     commands
 }
@@ -191,6 +198,55 @@ impl Plugin for RemoteCommandsPlugin {
             }
             _ => Ok(PluginOutput::new()),
         }
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::RemoteCommandRun { key } => {
+                if !self.commands.contains_key(key) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteCommandError::InvalidKey.to_string(),
+                    ));
+                }
+                let packet = Packet::new(types::RUNCOMMAND_REQUEST, json!({ "key": key }))
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::RemoteCommandsList => {
+                let packet = Packet::new(
+                    types::RUNCOMMAND_REQUEST,
+                    json!({ "requestCommandList": true }),
+                )
+                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.commands.clear();
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.commands = self
+            .commands
+            .values()
+            .map(|cmd| RemoteCommandItem {
+                key: cmd.key.clone(),
+                name: cmd.name.clone(),
+                command: cmd.command.clone(),
+            })
+            .collect();
     }
 }
 
@@ -345,5 +401,44 @@ mod tests {
             let output = feed(&mut plugin, &packet).await;
             assert_eq!(output.events.len(), 1, "body {body} is reported");
         }
+    }
+
+    #[tokio::test]
+    async fn on_action_emits_known_remote_command_request() {
+        let mut plugin = RemoteCommandsPlugin::new();
+        feed(
+            &mut plugin,
+            &list_packet(json!({ "commandList": { "flash": {"name": "Flash"} } })),
+        )
+        .await;
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let out = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::RemoteCommandRun {
+                    key: "flash".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.packets.len(), 1);
+        assert_eq!(out.packets[0].ptype, types::RUNCOMMAND_REQUEST);
+        assert_eq!(out.packets[0].body["key"], json!("flash"));
+
+        assert!(plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::RemoteCommandRun {
+                    key: "unknown".to_string(),
+                },
+            )
+            .await
+            .is_err());
     }
 }

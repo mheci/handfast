@@ -154,6 +154,15 @@ impl Volume for WpctlVolume {
     }
 
     async fn set_sink(&self, name: &str, volume: Option<i64>, muted: Option<bool>) -> Result<()> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+        {
+            return Err(DesktopError::Backend(
+                "refusing invalid or option-like audio sink name".to_string(),
+            ));
+        }
         if let Some(volume) = volume {
             let percent = format!("{}%", volume.clamp(0, 100));
             self.run(&["set-volume", name, percent.as_str()]).await?;
@@ -530,6 +539,19 @@ mod tests {
         volume.set_sink("47", None, Some(false)).await.unwrap();
 
         assert_eq!(runner.calls(), vec![call(&["set-mute", "47", "0"])]);
+    }
+
+    #[tokio::test]
+    async fn set_sink_rejects_option_like_and_control_names() {
+        let (volume, runner) = volume(Reply::Output {
+            code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        for bad in ["", "-h", "--version", "47\nfoo"] {
+            assert!(volume.set_sink(bad, Some(50), None).await.is_err());
+        }
+        assert!(runner.calls().is_empty());
     }
 
     #[tokio::test]

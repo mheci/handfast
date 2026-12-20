@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Every test spawns the real binary, so the subcommand surface, the exit
 //! codes and the printed packets are the contract a user sees.
 
@@ -130,16 +132,32 @@ fn identity_matches_the_daemon_print_path_byte_for_byte() {
         let printed = handfast(&printed_args);
         assert!(printed.status.success(), "stderr: {}", stderr(&printed));
 
+        let mut identity_packet: Value =
+            serde_json::from_slice(&identity.stdout).expect("a JSON packet");
+        let mut printed_packet: Value =
+            serde_json::from_slice(&printed.stdout).expect("a JSON packet");
+        assert!(
+            identity_packet["id"].as_i64().is_some_and(|id| id > 0),
+            "identity packet stamps a positive timestamp id: {identity_packet}"
+        );
+        assert!(
+            printed_packet["id"].as_i64().is_some_and(|id| id > 0),
+            "printed packet stamps a positive timestamp id: {printed_packet}"
+        );
+        identity_packet["id"] = serde_json::json!(0);
+        printed_packet["id"] = serde_json::json!(0);
         assert_eq!(
-            identity.stdout, printed.stdout,
+            identity_packet, printed_packet,
             "handfast identity and handfast daemon --print-identity print the same packet at {expected}"
         );
-        let packet: Value = serde_json::from_slice(&identity.stdout).expect("a JSON packet");
         assert_eq!(
-            packet["body"]["tcpPort"],
+            identity_packet["body"]["tcpPort"],
             serde_json::json!(expected.parse::<u16>().unwrap())
         );
-        assert!(packet["body"]["deviceId"].as_str().is_some(), "{packet}");
+        assert!(
+            identity_packet["body"]["deviceId"].as_str().is_some(),
+            "{identity_packet}"
+        );
     }
 }
 
@@ -153,8 +171,12 @@ fn data_dir_is_global_before_and_after_the_subcommand() {
     let after = handfast(&["identity", "--data-dir", data_dir]);
     assert!(after.status.success(), "stderr: {}", stderr(&after));
 
+    let mut before_packet: Value = serde_json::from_slice(&before.stdout).expect("a JSON packet");
+    let mut after_packet: Value = serde_json::from_slice(&after.stdout).expect("a JSON packet");
+    before_packet["id"] = serde_json::json!(0);
+    after_packet["id"] = serde_json::json!(0);
     assert_eq!(
-        before.stdout, after.stdout,
+        before_packet, after_packet,
         "the global --data-dir resolves to the same store in both positions"
     );
 }
@@ -187,11 +209,8 @@ fn version_prints_the_package_version() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn share_without_a_daemon_exits_one_and_reports_not_running() {
-    // The Windows control pipe is per user, so a live daemon would answer this
-    // request instead of the missing endpoint.
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().to_str().unwrap();
     let source = directory.path().join("report.txt");

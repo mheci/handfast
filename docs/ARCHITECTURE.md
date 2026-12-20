@@ -2,69 +2,72 @@
 
 ## Goals
 
-1. Full parity with the 31 plugins shipped by `kdeconnect-kde` on Linux.
-2. Wire compatibility with KDE Connect protocol version 8 and the official
-   Android/iOS apps.
-3. One Rust workspace, one async runtime, one plugin model.
-4. Rust-first test and release tooling. No Python peer. `xtask` owns every
-   release task; the deb tree comes from `packaging/linux/make-deb.sh`, because
-   `dpkg-deb` is the tool that builds the package either way.
-5. A CI that is fast, deterministic and honest: every required job is a real
-   gate.
+1. Clean-room Rust implementation of all 31 KDE Connect plugins on Linux and
+   Windows desktops.
+2. Wire compatibility with KDE Connect protocol version 7/8 and the official
+   Android, iOS, and `kdeconnect-kde` desktop clients.
+3. One Rust workspace, one async runtime (`tokio`), one plugin model.
+4. Rust-first test and release tooling (`handfast-testkit`, `xtask`,
+   `packaging/linux/make-deb.sh`, `packaging/windows/handfast.wxs`).
+5. Fast, deterministic, honest CI across both Linux and Windows with explicit
+   separation between automated testkit verification and manual live-device
+   interoperability testing.
 
-## Non-goals for v2
+## Non-Goals
 
-- Replacing the Android or iOS clients.
-- Windows and macOS desktop backends. The adapter traits leave room for them,
-  but v2 ships Linux only.
-- Cloud relay, accounts or telemetry.
+- Replacing the official KDE Connect Android or iOS apps (they are interop
+  targets, not in-repo mobile clients).
+- macOS desktop backends (not targeted yet).
+- Cloud relay, accounts, or telemetry.
 
-## Compatibility contract
+## Compatibility Contract
 
-The wire contract is frozen independently of the implementation:
+The wire contract is verified independently of the production codec:
 
-- Protocol version 8.
+- Protocol version 8 (with protocol v7 pairing compatibility for older peers).
 - LAN link packet: one UTF-8 JSON line terminated by `\n`. Maximum line size
-  1 MiB, or 512 KiB for the plaintext hello and secure identity. The local
-  control channel has its own 4-byte big-endian length codec with a 64 KiB cap;
-  it is not part of the KDE Connect wire protocol.
-- UDP discovery on port 1716. TCP control and payload links use the 1716-1764
-  range.
-- TLS 1.2 and TLS 1.3. Certificates are self-signed, the device ID is the
-  certificate common name, and peers pin the certificate fingerprint learned
-  during pairing. TLS 1.2 is required by the official Android client.
-- Protocol-8 identity re-exchange: the plaintext identity, the certificate CN
-  and the TLS identity must agree on device ID, and every protocol version must
-  be 8. A mismatch aborts the link.
-- Payload transfers use a second TCP connection to the port announced in
-  `payloadTransferInfo.port`.
+  1 MiB, or 512 KiB for plaintext hello and encrypted identity. `Packet.id`
+  stamps strictly monotonic Unix-ms integers on send and accepts both JSON
+  integers (`kdeconnect-android`) and base-10 numeric JSON strings
+  (`kdeconnect-kde` `QString`) on receive.
+- Local control IPC uses a separate 4-byte big-endian length-prefixed JSON
+  codec capped at 4 MiB (`MAX_FRAME`, not part of the KDE Connect wire
+  protocol) to carry status, enriched `GuiSnapshot` telemetry, live plugin
+  toggles, and host configuration updates cleanly.
+- UDP discovery on port 1716 (sending to active non-loopback IPv4 subnet
+  directed broadcast addresses plus `255.255.255.255:1716`).
+- TCP control links in `1716-1764`. Payload transfers use a second TLS
+  connection on `payloadTransferInfo.port` (`1739-1764` in production;
+  configurable via `PayloadLimits::with_ephemeral_ports()` for parallel tests).
+- TLS 1.2 and TLS 1.3 with mutual self-signed certificates, CN == `deviceId`,
+  and SHA-256 certificate pinning. TLS 1.2 is required by official Android.
+- Protocol-8 identity re-exchange: plaintext hello `deviceId`, certificate CN,
+  and post-TLS encrypted identity `deviceId` must all agree (CVE-2025-66270
+  defense).
 
-`handfast-testkit` owns the golden vectors and the independent Rust peer. The
-production codec must not be the only implementation used to test itself.
+`handfast-testkit` owns 44 golden wire vectors and independent Rust wire, TLS
+1.2/1.3 (ECDSA + RSA), and payload peers.
 
 ## Workspace
 
 | Crate | Responsibility | Must not depend on |
 | --- | --- | --- |
-| `handfast-proto` | Packet model, test frame codec, identity, capabilities | networking, desktop |
-| `handfast-net` | UDP discovery, TCP links, pairing state machine | plugins, desktop |
-| `handfast-runtime` | Plugin trait, registry, per-device host, events, supervision | concrete plugins |
-| `handfast-plugins` | 31-plugin roster and plugin implementations | daemon, UI |
-| `handfast-desktop` | Desktop adapter traits, mock backend, Linux backends | protocol |
-| `handfast-store` | redb tables, settings, device and plugin state | runtime |
-| `handfast-testkit` | Independent wire peer, golden vectors, conformance harness | production codec (dev-dependency only) |
-| `handfast-daemon` | `handfast` composition root and control client | UI |
-| `xtask` | Format, lint, test and packaging entry points | runtime |
+| `handfast-proto` | Packet model, framing, identity, capabilities, pairing & share bodies | networking, desktop |
+| `handfast-net` | UDP discovery, TCP/TLS links, link manager, v7/v8 `PairingSession`, `verification_key`, payload TLS | plugins, desktop |
+| `handfast-runtime` | `Plugin` trait, `PluginAction`, `PluginConfig` (`plugins.toml` grammar & `render_toml`), `Registry`, per-device `DeviceHost`, supervision | concrete plugins |
+| `handfast-plugins` | All 31 plugin implementations and roster | daemon, UI |
+| `handfast-desktop` | Desktop adapter traits, `Desktop::detect(DesktopOptions)`, `LocalFiles`, `winacl`, mock backend, Linux & native Windows backends | protocol |
+| `handfast-store` | `redb` tables, settings, device pins, per-device plugin enablement, migrations | runtime |
+| `handfast-testkit` | Independent wire/TLS/payload peers, 44 golden vectors, self-test CLI | production codec (dev-dep only) |
+| `handfast-daemon` | `handfast` binary, `handfast_daemon.dll` C-ABI JSON bridge, daemon composition root, `ControlClient`/`ControlPool` IPC, CLI, service, updater, Linux `egui` GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
+| `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 1.6, `.NET 10`) 8-workspace Fluent desktop studio (`AppController`, `IDaemonBackend`, `IUiDispatcher`, `FluentCardBuilder`) calling `handfast_daemon.dll` | protocol internals |
+| `ui/winui-tests` | Headless `.NET 10` interface test runner exercising `AppController`, `InMemoryDaemonBackend`, `ImmediateUiDispatcher`, and `RevisionGate` | live XAML window / native DLL |
+| `xtask` | Format, lint, test, build, packaging (`.deb`, `.msi`, portable), `SHA256SUMS` | runtime |
+| `fuzz` | Separate `cargo-fuzz` workspace (6 targets) | — |
 
-Planned: `handfast-ipc` (Unix socket frames), `handfast-tui` (ratatui),
-`handfast-gui` (iced).
+## Runtime Model
 
-Dependency direction is enforced by review and by crate boundaries, not by a
-cycle-checking tool.
-
-## Runtime model
-
-```
+```text
                        +-------------------+
  UDP announce  ------> |  handfast-net     |
  TCP + TLS     ------> |  link + pairing   |
@@ -81,342 +84,254 @@ cycle-checking tool.
                 v                                   v
        +-------------------+               +-------------------+
        | handfast-plugins  |               | handfast-desktop  |
-       | 31 plugin modules |               | CLI tools, files  |
+       | 31 plugin modules |               | Linux & Win32/RT  |
        +-------------------+               +-------------------+
 ```
 
 One `handfast daemon` process owns:
 
-- the discovery socket and all device links;
-- one `LinkManager` actor, which owns the TCP listener, admission policy, trust
-  snapshot, duplicate resolution and link lifecycle;
-- one `DeviceHost` per paired connected device;
-- the plugin registry and enabled-plugin set;
-- the redb store;
-- the desktop adapters;
-- the control socket for `handfast share` and the GUI.
+- the UDP discovery task (resilient to transient socket errors with backoff,
+  announcing every 5 s only while `active_links() == 0`; outbound broadcasts
+  pause while a link is active because official KDE Connect Android's
+  `LanLinkProvider` opens a replacement TCP/TLS connection on every received
+  UDP identity broadcast, which would tear down active sessions and in-flight
+  transfers—new peers joining the LAN still announce themselves and are dialed
+  immediately via `discovery.recv()`);
+- one `LinkManager` actor owning the TCP listener, admission policy, trust
+  snapshot, duplicate resolution, and link lifecycle;
+- one cohesive `PeerRegistry` (`PeerSlot` / `PeerLinkState`) in `daemon.rs`
+  keeping pending unpaired links, per-peer `PairingSession` state machines, open
+  pairing prompts, and active paired `DeviceSession` (`DeviceHost` +
+  `TransferRunner`) instances mutually exclusive by construction while honoring
+  persisted global and per-device plugin overrides from `Store`;
+- `pairing::{pin_peer, unpin_peer}` as the sole writer of peer certificate pins
+  across durable `Store` and live `LinkManagerHandle` state (with automatic
+  two-phase rollback if the link manager rejects a pin);
+- the `redb` state store and host-detected `Desktop` adapters
+  (`Desktop::detect(DesktopOptions)` and live `Desktop::reconfigure_opt_in`);
+- the same-user local control server for CLI commands and `handfast gui`.
 
-Each device link is a Tokio task. Each plugin invocation is bounded by a timeout
-and wrapped in `catch_unwind`; a panicking plugin is disabled for that device
-and reported over the event bus. Plugins never own sockets. They receive decoded
-packets and return outbound packets plus typed events.
+### Link & Pairing Layer
 
-### Link layer
+- The daemon binds a TCP listener in `1716-1764` before discovery announces.
+  The dialer sends the plaintext identity hello and acts as TLS server; the
+  listener acts as TLS client, matching official KDE Connect clients.
+- Unpaired links are capped at 42 concurrent links, rate-limited per IP,
+  idle-closed after 60 s, and restricted to `kdeconnect.pair` packets only.
+- `PairingSession` enforces protocol v7 and v8 semantics:
+  - 30-second pairing timeout (`PAIRING_TIMEOUT_SECS`) and 30-minute clock skew
+    bound (`MAX_CLOCK_SKEW_SECS = 1800`, matching upstream KDE Connect).
+  - Authoritative 8-character uppercase hex SAS `verificationKey`:
+    `SHA-256(max(spki_a, spki_b) || min(spki_a, spki_b) [|| ascii_unix_secs])`
+    using DER `SubjectPublicKeyInfo` sorted unsigned-lexicographically
+    descending (matching `kdeconnect-kde` `pairinghandler.cpp` and
+    `kdeconnect-android` `PairingHandler.kt`).
+  - Incoming `pair: false` never opens a prompt; it cancels any pending prompt
+    or unpairs a paired peer.
+  - Outbound pairing (`handfast pair --request <id>` or GUI **Pair**) sends a
+    v8 request, returns the 8-character `verificationKey`, and pins + promotes
+    the link when the peer accepts.
+  - Unpair (`handfast pair --unpair <id>` or GUI **Unpair**) sends
+    `kdeconnect.pair {"pair": false}` on any active link and clears both durable
+    and in-memory pins.
 
-The daemon binds a TCP listener in 1716-1764 before discovery announces. The
-link manager dials a discovered peer or accepts an inbound connection. The
-dialer sends the plaintext identity hello and acts as the TLS server; the
-listener acts as the TLS client, matching the real clients. After the handshake
-both sides parse the peer certificate, check the CN and pin, and exchange the
-full identity over TLS. The link emits a `Connected` event only after all three
-device IDs agree.
+### Share Composition
 
-Unpaired links are admitted under a 42-link cap and a 500 ms inbound per-IP
-window, are idle-closed after 60 s and can send only `kdeconnect.pair`. The
-daemon creates no `DeviceHost` for an unpaired peer. The pairing prompt is the
-only writer of peer trust; it answers from the terminal, the window or
-`handfast pair` and pins the certificate fingerprint on accept.
-A paired link runs one session task with a `DeviceHost` and calls
-`on_disconnect` when the link closes.
+- `handfast daemon` creates `LocalFiles` (incoming root + `.handfast-tmp`,
+  sweeping `.part` files older than 24 h on startup) before building its final
+  identity capabilities.
+- `handfast identity` and `handfast daemon --print-identity` stay on the default
+  desktop and create no incoming directory or control endpoint.
+- One `TlsIdentity` serves both control links and payload transfers.
 
-### Share composition
-
-`handfast daemon` composes the share path before it builds its identity. `LocalFiles`
-creates the incoming root and its private `.handfast-tmp` directory, and the
-startup sweep removes `.part` files older than 24 h from that directory only.
-The root defaults to `$XDG_DOWNLOAD_DIR/Handfast`, else `~/Downloads/Handfast`,
-and `--incoming-dir` overrides it. The desktop is then rebuilt with `files`, and
-the plugin registry recomputes the capabilities, so the announced identity
-advertises `kdeconnect.share.request`. `handfast identity` and `--print-identity`
-return before this step: they keep the default desktop, do not create the
-incoming directory and open no control socket.
-
-One `TlsIdentity` serves both the control links and the payload connections;
-`PayloadService` never generates a second certificate. `ShareLimits` is the one
-owner of the file size, extra-byte, free-space, filename and queue bounds, and
-`files()` and `payloads()` derive both adapters from it. The local control
-channel is an adapter over `SessionHandle::share_file`: it adds the same-user
-check and framing, not a second transfer path. `handfast share` is the control
-client in the same binary.
-
-## Plugin model
+## Plugin Model
 
 ```rust
 #[async_trait]
 pub trait Plugin: Send + Sync {
     fn meta(&self) -> &'static PluginMeta;
-
-    async fn on_connect(&mut self, ctx: &mut PluginContext<'_>) -> PluginResult {
-        Ok(PluginOutput::default())
-    }
-
-    async fn on_packet(
-        &mut self,
-        ctx: &mut PluginContext<'_>,
-        packet: &Packet,
-    ) -> PluginResult;
-
-    async fn on_disconnect(&mut self, ctx: &mut PluginContext<'_>) -> PluginResult {
-        Ok(PluginOutput::default())
-    }
+    async fn on_connect(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError>;
+    async fn on_packet(&mut self, ctx: &mut PluginContext<'_>, packet: &Packet) -> Result<PluginOutput, PluginError>;
+    async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError>;
+    async fn on_action(&mut self, ctx: &mut PluginContext<'_>, action: &PluginAction) -> Result<PluginOutput, PluginError>;
+    async fn on_disconnect(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError>;
 }
 ```
 
-`PluginOutput` contains outbound packets and typed `PluginEvent`s. The host
-forwards packets to the link and events to the daemon/UI.
+- Every plugin invocation (`on_connect`, `on_packet`, `on_tick`, `on_action`,
+  `on_disconnect`) runs under a 5-second timeout and `catch_unwind` panic
+  isolation inside `DeviceHost`.
+- Only unrecoverable faults (`PluginPanicked`, `PluginTimedOut`,
+  `UnsupportedDesktop`) permanently disable a plugin for the session; transient
+  backend errors, malformed packets, and rejected user actions do not disable
+  the plugin.
+- `PluginMeta` is the single source of truth for `incomingCapabilities` and
+  `outgoingCapabilities`, filtered by the host's installed `Desktop` adapters.
+- `handfast_runtime::PluginConfig` is the single module owning `plugins.toml`
+  grammar: escape-aware `toml_lite` parsing, quote-aware comma splitting and
+  wrapping, Windows drive-colon (`C:\...`) and URI-colon (`https://...`)
+  command tokenization (`run_commands`, `tokenized_run_commands`), notification
+  source lists (`send_notifications_apps`), opt-in adapter settings
+  (`contacts_directory`, `mmtelephony_enabled`), and round-trip validated
+  `PluginConfig::render_toml(&PluginConfigSpec)`.
 
-`PluginMeta` is the single source of truth:
+## Desktop Adapters
 
-```rust
-pub struct PluginMeta {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub status: PluginStatus,       // Implemented | Planned
-    pub incoming: &'static [&'static str],
-    pub outgoing: &'static [&'static str],
-    pub desktop: DesktopRequirement, // None | Clipboard | Notifications | ...
-}
-```
+`handfast_desktop::Desktop::detect(DesktopOptions)` and
+`Desktop::reconfigure_opt_in` encapsulate all host adapter probing
+(`WAYLAND_DISPLAY`, Linux `PATH` tool checks, Win32/WinRT native adapters, and
+opt-in `[contacts]` / `[mmtelephony]` wiring) behind `Desktop`'s interface,
+keeping `detect_with_probe` internal to `handfast-desktop` for deterministic
+tests.
 
-Only `Implemented` plugins are advertised in the identity capabilities. A
-`Planned` plugin is visible in the parity matrix and the CLI, but it is never
-announced to a peer and never receives packets.
+| Trait | Used by | Linux backend | Windows backend |
+| --- | --- | --- | --- |
+| `Battery` | `battery` | `/sys/class/power_supply` | Native Win32 `GetSystemPowerStatus` |
+| `Clipboard` | `clipboard`, `share` (text) | `wl-clipboard` (Wayland) / `xclip` (X11) | Native Win32 `CF_UNICODETEXT` |
+| `Notifier` | `notifications`, `sendnotifications`, `findthisdevice`, `telephony` | `notify-send` + `gdbus` | Native WinRT `ToastNotificationManager` |
+| `Shell` | `share` (URL) | `xdg-open` | Native Win32 `ShellExecuteW` (`http`/`https` only) |
+| `Screensaver` | `screensaver-inhibit` | `systemd-inhibit` | Native Win32 `SetThreadExecutionState` (dedicated OS thread) |
+| `Lock` | `lockdevice` | `loginctl` | Native Win32 `LockWorkStation` |
+| `Input` | `mousepad`, `digitizer`, `shareinputdevices` | `xdotool` (X11) | Native Win32 `SendInput` |
+| `Files` | `share`, `sms` attachments | `LocalFiles` (0700/0600) | `LocalFiles` (protected DACL + reparse-point rejection) |
+| `Media` | `mpriscontrol`, `pausemusic` | `playerctl` | Not wired yet |
+| `Volume` | `systemvolume` | `wpctl` | Not wired yet |
+| `Contacts` | `contacts` (server) | Opt-in `[contacts] directory` (rejects symlinks) | Opt-in `[contacts] directory` (rejects symlinks/reparse points) |
+| `Telephony` | `mmtelephony` | Opt-in `[mmtelephony] enabled = true` (`mmcli`) | Not wired (Linux ModemManager only) |
+| `Presenter` | `presenter` | Not wired yet (no GUI overlay) | Not wired yet (no GUI overlay) |
+| `Display` | `virtualmonitor` | Not wired yet | Not wired yet |
 
-## Desktop adapters
+## State Store
 
-`handfast-desktop` defines small traits, not one god object:
+`redb` (pure-Rust ACID embedded key-value store) in `state.db`:
 
-| Trait | Used by | Linux backend |
-| --- | --- | --- |
-| `Clipboard` | clipboard, share text | `wl-clipboard` (`wl-paste`, `wl-copy`) on Wayland, `xclip` on X11 |
-| `Notifier` | notifications, sendnotifications, findthisdevice | `notify-send`, closed with `gdbus` |
-| `Media` | mpriscontrol, mprisremote, pausemusic | `playerctl` |
-| `Volume` | systemvolume, remotesystemvolume | `wpctl` |
-| `Input` | mousepad, presenter, digitizer, remotecontrol, remotekeyboard | none |
-| `Screensaver` | screensaver-inhibit | `systemd-inhibit` |
-| `Lock` | lockdevice | `loginctl` |
-| `Shell` | share URL | `xdg-open` |
-| `Files` | share | `LocalFiles` under the incoming root |
+- `devices_v1`: device records keyed by ID, carrying optional SHA-256
+  `certificate_fingerprint` (the sole trust anchor).
+- `plugin_state_v1`: per-device plugin enable/disable overrides (enforced by
+  `DeviceSession` on session start).
+- `settings_v1`: key/value store including stable `device_id`.
+- `identity_v1`: singleton local device ID, DER certificate, and PKCS#8 DER
+  private key (zeroized in memory on drop).
 
-Traits return `Result` and are `Send + Sync`. The daemon composes a `Desktop`
-from optional adapters. A plugin whose required adapter is missing is not
-advertised on that host. The registry already filters by `Desktop`. `handfast
-daemon` installs the `Files` adapter and, when their CLI tools are present, the
-clipboard, notifications, MPRIS, volume, shell, lock and screensaver adapters.
-Capabilities are recomputed after installation, so the identity advertises only
-the installed adapters. `handfast identity` stays on the default desktop and
-creates nothing.
+## Local Control IPC
 
-`MockDesktop` implements every trait except `Files` with in-memory recording.
-`MockDesktop::with_files` installs a real `LocalFiles` under a temp directory.
-Plugin contract tests use it. Each backend that shells out takes a fake runner in
-its tests, so the suite does not need the tool installed.
+- **Unix**: Domain socket at `$XDG_RUNTIME_DIR/handfast/handfast.sock` (falling
+  back to `<data_dir>/handfast.sock`), mode `0600`, peer-credential verified
+  (UID match).
+- **Windows**: Per-`data_dir` named pipe
+  `\\.\pipe\handfast-<SID>-<sha256_hex16(normalized_data_dir)>` with a protected
+  current-user SDDL DACL (`PIPE_REJECT_REMOTE_CLIENTS` /
+  `first_pipe_instance(true)`).
+- **Protocol**: 4-byte big-endian length + JSON (max 4 MiB) carrying `Share`,
+  `Status`, `GuiSnapshot` (bounded per-device `DeviceTelemetry`, 31-plugin
+  roster slots, global/per-device overrides, and `DaemonConfigSnapshot`),
+  `SetGlobalPluginEnabled`, `SetDevicePluginEnabled`, `SaveConfig`,
+  `GetSftpCredentials` (on-demand only, excluded from periodic polls),
+  `Shutdown`, `PairingDecision`, `PairRequest`, `Unpair`, and `PluginAction`.
+- **Client & Seams**: `control::ControlClient` and `control::ControlPool`
+  consolidate synchronous Tokio runtime ownership, per-`data_dir` warm client
+  pooling, `10s` RPC vs `300s` file-transfer deadlines, and
+  `gui_snapshot_with_fallback()` (`GuiSnapshot` -> legacy `Status` synthesis)
+  across the CLI, C-ABI FFI bridge, Linux GUI worker, and autostart manager.
+  `service::DaemonControl` exposes only the 2-method seam (`status`, `shutdown`)
+  shared by `ControlClient` in production and `FakeControl` in tests.
 
-## State
+## Desktop GUI, System Tray & Native Dialogs
 
-`redb`, a pure-Rust ACID embedded key-value store. No system SQLite, no C
-toolchain, identical behavior on Linux and developer machines.
+- **Platform Split**:
+  - **Windows**: Native **WinUI 3** (`ui/winui/Handfast.WinUI.csproj`, Windows
+    App SDK 1.6 unpackaged self-contained runtime, Mica/Acrylic backdrop, Fluent
+    `NavigationView` across all 8 workspaces). `eframe`/`egui` is gated strictly
+    to `[target.'cfg(not(windows))'.dependencies]` so Windows compiles **zero**
+    `egui`/`eframe`/`winit`/`glow` crates. `handfast.exe gui [--minimized|--tray]`
+    launches `Handfast.WinUI.exe` beside `handfast.exe` (`winui\Handfast.WinUI.exe`),
+    which calls into `handfast_daemon.dll` via two C-ABI functions
+    (`handfast_ffi_call` / `handfast_ffi_free`, zeroizing response buffers on
+    free) reusing 100% of our audited Rust `ControlClient`/`ControlPool` IPC,
+    `GuiPrefs`, `read_log_tail`, `service`, `update` (Authenticode), `icon`, and
+    Win32 tray code. Inside `ui/winui`, `AppController` sits behind narrow
+    `IDaemonBackend` (`HandfastBridgeBackend` / `InMemoryDaemonBackend`) and
+    `IUiDispatcher` (`WinUiDispatcher` / `ImmediateUiDispatcher`) seams—owning
+    31-plugin override resolution, share-URL validation, SMS compose parsing,
+    ephemeral SFTP secret wiping, and dirty `ConfigDraft` latching—while
+    `FluentCardBuilder` and `RevisionGate` centralize dynamic Fluent card
+    construction and theme-aware poll diffing across workspace views.
+  - **Linux**: Native Rust `egui`/`eframe` 8-workspace studio under
+    `#[cfg(all(feature = "gui", not(windows)))]`, sharing the exact same
+    `prefs.rs` (`gui.toml`) and `log_tail.rs` implementations.
+- **Single-Instance Activation**: `GuiSingleInstance` (Win32 named mutex +
+  auto-reset wake event on Windows, called before WinUI XAML startup in
+  `Program.cs`; POSIX `flock` + `0600` Unix socket on Linux) ensures
+  re-launching `handfast gui` raises the running window instead of spawning
+  duplicate tray icons.
+- **Icons & Win32 Resources**: `src/icon_render.rs` procedurally renders the
+  Handfast emblem (shared between runtime Win32 `OwnedHicon` / Linux
+  `egui::IconData`, `ui/winui/Assets/handfast.ico`, and `build.rs`, which embeds
+  a multi-size `16/32/48/256` `.ico` and `VERSIONINFO` resource into
+  `handfast.exe` via `rc.exe`).
+- **System Tray**: On Windows, `src/tray/windows.rs` runs a dedicated Win32
+  `Shell_NotifyIconW` message-loop thread with 4 badge states (`Connected`,
+  `Idle`, `Attention`, `Stopped`), `TaskbarCreated` recovery, native right-click
+  context menus (`SetForegroundWindow` + `WM_NULL`), and guaranteed `NIM_DELETE`
+  on drop (driven by WinUI 3 via `handfast_daemon.dll`). On Linux,
+  `src/tray/unix.rs` provides a zero-C-dependency graceful fallback
+  (`TrayHandle::is_supported() == false`).
+- **Native File & Folder Dialogs**: WinUI 3 uses native WinRT `FileOpenPicker`
+  and `FolderPicker` (`WinRT.Interop.InitializeWithWindow`) plus `StorageFile`
+  window drag-and-drop; Linux uses off-thread `zenity` / `kdialog`.
 
-Tables:
+## Security & Windows ACLs
 
-- `devices_v1`: device records keyed by ID. Each record carries an optional
-  `certificate_fingerprint`, the only cryptographic trust. `paired` is a legacy
-  display flag derived from the pin.
-- `plugin_state_v1`: per-device enable/disable.
-- `settings_v1`: key/value, including the stable `device_id`.
-- `identity_v1`: singleton record with the device ID, DER certificate and
-  PKCS#8 DER private key. The private key is zeroized when the in-memory
-  `TlsIdentity` drops.
-- Later: notifications, contacts and transfers.
+- Workspace denies `unsafe_code` by default; narrow `#[allow(unsafe_code)]`
+  blocks with explicit `// SAFETY:` invariants are confined to `windows-sys`
+  `0.101.0` FFI in `handfast-desktop` (`winacl` and `backends::windows`),
+  `handfast-net` (`discovery` socket options / interface list), and
+  `handfast-daemon` (`control::windows`, `update::windows`, `gui` console hide).
+- Windows state directory, `state.db`, incoming root, and `.handfast-tmp`
+  receive a protected single-ACE DACL granting `FILE_ALL_ACCESS` solely to the
+  current user SID (`SetNamedSecurityInfoW` with
+  `PROTECTED_DACL_SECURITY_INFORMATION`), verified by read-back tests in CI.
+  Reparse points/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) are rejected.
+- Windows firewall setup uses two private-profile port-scoped `netsh` rules
+  (`UDP 1716` and `TCP 1716-1764`).
+- `handfast update` enforces an exact GitHub HTTPS host allowlist on every
+  manual redirect hop (`max_redirects(0)`), verifies `SHA256SUMS`, and runs
+  Authenticode verification with `WTD_REVOKE_WHOLECHAIN` on Windows.
 
-Schemas are versioned by table name and migrated with copy-on-open. The
-database lives at `$XDG_DATA_HOME/handfast/state.db`. On Unix the directory is
-0700 and the file is 0600. On Windows both get a protected DACL for the current
-user; see [Windows state-file and incoming-file ACLs](#windows-state-file-and-incoming-file-acls).
+## CI Design
 
-## IPC
+`.github/workflows/ci.yml` runs required gates on both Linux and Windows:
 
-Planned: a Unix domain socket at `$XDG_RUNTIME_DIR/handfast/handfast.sock`,
-peer-credential checked. Frames are 4-byte length-prefixed JSON with a 64 KiB
-limit. The control channel has its own codec and schema; it does not use the
-wire protocol's newline JSON. Requests are idempotent; events are broadcast.
+1. `fmt` — `cargo fmt --all -- --check`.
+2. `clippy` — `cargo clippy --workspace --all-targets -- -D warnings`.
+3. `test` — `cargo test --workspace --all-targets` and `--doc`.
+4. `msrv (1.95)` — Rust `1.95.0`, checking both `cargo check --locked --workspace`
+   and `cargo check --locked -p handfast-daemon --features gui`.
+5. `deny` — `cargo-deny` for advisories, licenses, bans, and sources.
+6. `docs` — `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+7. `gui` — Linux `clippy` + `test` for `handfast-daemon --features gui`.
+8. `windows` — Full parity on `windows-latest` with `-C target-feature=+crt-static`
+   and `.NET 10 SDK`: `fmt`, `clippy` (workspace + `--features gui`, zero
+   `eframe`), `build --all-features --locked` (producing `handfast.exe` +
+   `handfast_daemon.dll`), full `cargo test --workspace --all-targets`,
+   `dotnet build ui/winui/Handfast.WinUI.csproj -c Release -p:Platform=x64`,
+   `dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64`
+   (7 headless WinUI 3 interface test suites), and all 3 `handfast-testkit`
+   self-tests (`self-test`, `tls-self-test`, `payload-self-test`).
+9. `testkit-self-test` — Linux `handfast-testkit` tests and all 3 self-tests.
+10. `fuzz` — Nightly `cargo-fuzz` smoke over all 6 targets (`frame_decode`,
+    `control_frame`, `identity_json`, `identity_hello_json`,
+    `discovery_announcement_json`, `share_request`).
 
-## Security
+## Release Packaging
 
-- TLS 1.2 and TLS 1.3 with pinned peer certificates. TLS below 1.2 is rejected.
-- The certificate CN must equal the peer device ID. The plaintext hello,
-  certificate CN and encrypted identity must all name the same device. This is
-  the CVE-2025-66270 correlation.
-- Trust is the SHA-256 certificate pin. A record with `paired = true` and no
-  pin is unpaired. A pin mismatch never clears the pin.
-- Pairing requests carry a timestamp and are bound to the TLS certificate.
-  Pairing code derivation lands in P1.
-- Unpaired devices can send only pair packets. Every other packet is dropped
-  before the plugin layer, and no `DeviceHost` exists for an unpaired peer.
-- Line size, payload size and JSON nesting are capped before allocation.
-- The private key is held in `Zeroizing<Vec<u8>>` and zeroized when
-  `TlsIdentity` drops.
-- File transfers reject absolute paths, `..`, symlink escapes and reserved names.
-- Run commands are opt-in, stored as argv arrays, never shell-interpolated.
-- The daemon runs as a per-user service, never as SYSTEM or root: a systemd user
-  unit with `NoNewPrivileges=yes` and
-  `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, or a Task Scheduler logon
-  task at least privilege. The desktop adapters need the user's session bus, the
-  user's state directory and the user's Downloads folder.
+A tag matching `[workspace.package] version` triggers
+`.github/workflows/release.yml`, building `handfast` with `--features gui`:
 
-### Windows state-file and incoming-file ACLs
-
-The Unix path sets the state directory to 0700 and `state.db` to 0600. Windows
-gets an explicit protected DACL instead of the inherited profile ACL. The same
-policy covers the incoming root and its `.handfast-tmp` directory.
-
-The DACL policy:
-
-- One access-allowed ACE for the current user SID from the process token
-  (`OpenProcessToken` plus `GetTokenInformation(TokenUser)`) with
-  `FILE_ALL_ACCESS`.
-- `SetNamedSecurityInfoW` with `SE_FILE_OBJECT` and
-  `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`, so
-  inherited profile ACEs are removed.
-- A directory's ACE carries `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`. A
-  `state.db` or incoming temp file created later starts with the same single
-  user ACE before its own explicit call.
-- No SYSTEM or Administrators ACE. The state holds the device private key and
-  incoming files hold user data. Those principals can already take ownership or
-  use backup privileges, so a permanent read ACE adds exposure without adding a
-  capability.
-
-The implementation is `handfast-desktop::winacl`, the only module with
-`windows-sys` 0.61 calls. The daemon already depends on `handfast-desktop`, so
-the helper is shared without a new crate and the unsafe surface stays one
-reviewed file. `GetNamedSecurityInfoW` reads the DACL back. Applying the same
-ACL twice is idempotent. It runs:
-
-- on the data directory at startup, before the store opens;
-- on `state.db` immediately after the store creates it;
-- on the incoming root and `.handfast-tmp` in `LocalFiles::new`, whether they
-  were created or already existed.
-
-On Windows a failure to set the DACL is fatal, not a warning.
-
-The test is a `#[cfg(windows)]` read-back. It asserts the DACL is protected,
-has exactly one ACE, and that ACE grants `FILE_ALL_ACCESS` to the current user
-SID. It covers the state directory, the state file, the incoming root and
-`.handfast-tmp`. The `windows` CI job runs it. The second local user rejection
-is a manual step because CI has no second interactive account:
-
-1. Create a standard local user.
-2. As an administrator, create `C:\acl-test` and grant the second user read
-   access to that folder only. Do not let the grant inherit.
-3. As the primary user, run `handfast daemon --data-dir C:\acl-test\data` and
-   stop it after `state.db` exists.
-4. As the second user, `type C:\acl-test\data\state.db` and
-   `dir C:\acl-test\data` must both be denied. The second user can read
-   `C:\acl-test`, so the denial comes from the state DACL.
-
-The incoming root and `.handfast-tmp` get the same DACL from
-`LocalFiles::new`; the read-back test covers them.
-
-## CI design
-
-Required jobs:
-
-1. `fmt` - `cargo fmt --all -- --check`.
-2. `clippy` - `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
-3. `test` - `cargo test --workspace --all-features --all-targets`, plus doc tests.
-4. `msrv` - Rust 1.90.0, `cargo check --locked --workspace --all-features`.
-5. `deny` - `cargo-deny` for advisories, licenses, bans and sources. One
-   security gate, not two overlapping ones.
-6. `docs` - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
-7. `testkit-self-test` - `cargo test -p handfast-testkit` and the self-test
-   and TLS self-test binaries. This proves the independent peer and the
-   production codec agree and that TLS 1.2 and 1.3 complete with ECDSA and RSA
-   certificates.
-8. `fuzz` - nightly `cargo-fuzz` smoke for the frame, strict identity,
-   plaintext hello and discovery announcement parsers.
-9. `windows` - `cargo build --workspace --all-features --locked` plus
-   `cargo test -p handfast-net --all-features` on `windows-latest` with the
-   static CRT used by the MSI. The test step covers the Windows keepalive
-   socket-option read-back.
-
-Later phases add, only when the code exists:
-
-10. `wayland` - headless compositor smoke for desktop adapters.
-
-No `continue-on-error`. A lane that is not ready is not a CI job; it is a task
-in the roadmap.
-
-## Release packaging
-
-A tag matching the workspace version runs `.github/workflows/release.yml`.
-The tag must match `[workspace.package] version`, for example `v0.3.0`. Every
-job builds the same `handfast` binary with `cargo run -p xtask -- build`, which
-is `cargo build --release --locked -p handfast-daemon --features gui`. The
-workflow builds native packages in the target environment:
-
-- Debian 12 amd64 `handfast_<version>_debian12_amd64.deb` in
-  `rust:1.90-bookworm`.
-- Ubuntu 24.04 amd64 `handfast_<version>_ubuntu24.04_amd64.deb` on
-  `ubuntu-24.04`.
-- Arch Linux x86_64 `handfast-bin-<version>-1-x86_64.pkg.tar.zst` in
-  `archlinux:latest`.
-- Windows 11 x64 `handfast-<version>-x64.msi` with WiX, built with the static
-  CRT.
-- Portable `handfast-x86_64-unknown-linux-gnu` and
-  `handfast-x86_64-pc-windows-msvc.exe` for `handfast update`.
-
-The Linux packages install `/usr/bin/handfast`, the systemd user unit at
-`/usr/lib/systemd/user/handfast.service`, and the license and third-party
-notices under `/usr/share/doc/handfast` or `/usr/share/licenses/handfast-bin`.
-They conflict with, replace and provide the retired `handfastd` package names.
-The MSI installs per user under `%LOCALAPPDATA%\Handfast`, adds a Start Menu
-shortcut that runs `handfast gui`, and carries the 0.2.0 `UpgradeCode`. It runs
-`handfast.exe service install` after the files land and `service uninstall`
-before removal, as deferred impersonated actions that log a failure and do not
-fail the install. It cannot add the firewall rule, which needs an administrator,
-so the user runs `handfast service install` once to print the `netsh` command.
-
-The Windows job signs `handfast.exe` and the MSI when the signing secrets are
-configured, verifies both signatures and otherwise publishes an unsigned MSI.
-The 0.3.0 Windows updater refuses an unsigned asset, so a signed release is
-required for self-update. The `checksums` job writes `SHA256SUMS` over every
-asset, and the `publish` job attaches all of them to the GitHub release. The
-required secrets and the install commands are in [RELEASING.md](RELEASING.md).
-
-## Migration
-
-- v1 remains at tag `v1-archive`.
-- v2 replaced `main` as the P0 foundation. It is alpha and not a usable client
-  until the P1 exit criteria pass: discovery, TLS, pairing, ping, battery, share
-  and file transfer against a real KDE Connect client.
-- A v0.2.0 state file has `settings_v1`, `devices_v1` and `plugin_state_v1` and
-  no `identity_v1`. On the first P1 start the daemon creates and persists a
-  certificate for the existing device ID before binding the listener. Device
-  records deserialize with no pin. A record with `paired = true` and no pin is
-  treated as unpaired; no pin is invented. A restart reuses the stored
-  certificate and fingerprint.
-- A stored identity is never regenerated. A corrupt record, a CN mismatch or a
-  device ID that disagrees with `settings_v1` is a fatal startup error.
-- 0.3.0 replaces `handfastd` and `hfctl` with one `handfast` binary and renames
-  the control endpoint. The store schema, the data directory and the device
-  identity do not change, so a 0.3.0 daemon opens a 0.2.0 `state.db` and keeps
-  its pairings. The deb and Arch packages conflict with, replace and provide the
-  old names. The MSI is per user from 0.3.0 and keeps the 0.2.0 `UpgradeCode`,
-  but Windows Installer cannot upgrade a per-machine product from a per-user
-  package without elevation, so the 0.2.0 MSI is uninstalled once by hand.
-- No v1 source is copied into v2. Protocol behavior is re-derived from the KDE
-  protocol reference and the official client behavior.
-
-## Roadmap
-
-- **P0 Foundation** - workspace, protocol codec, identity, runtime contract,
-  31-plugin roster, desktop traits, store, Rust peer, CI.
-- **P1 Link and core transfer** - discovery, TLS, pairing, capabilities,
-  daemon, share and file transfer.
-- **P2 Desktop sync** - clipboard, notifications both ways, MPRIS both ways,
-  volume both ways, contacts, connectivity, telephony, SMS, find and lock,
-  screensaver inhibit.
-- **P3 Input and files** - mousepad, remote keyboard/control, presenter,
-  digitizer, run commands, SFTP.
-- **P4 Display and advanced** - virtual monitor, input sharing, ModemManager
-  telephony, TUI and GUI parity.
+- Debian 12 amd64 (`rust:1.95-bookworm`) `.deb`
+- Ubuntu 24.04 amd64 `.deb`
+- Arch Linux x86_64 `.pkg.tar.zst`
+- Windows 11 x64 per-user `.msi` (WiX, static CRT; stops running service before
+  file removal, removes task only on full uninstall, registers task on install/upgrade)
+- Portable Linux (`rust:1.95-bookworm`) and signed Windows binaries +
+  `THIRD-PARTY-NOTICES.md` + `SHA256SUMS`.

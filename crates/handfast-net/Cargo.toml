@@ -28,3 +28,6 @@ test-support = []
 
 [dev-dependencies]
 handfast-testkit = { path = "../handfast-testkit", version = "0.3.0" }
+
+[lints]
+workspace = true

@@ -1,12 +1,25 @@
 {
-  "id": 0,
+  "id": 1731691234571,
   "type": "kdeconnect.sms.messages",
   "body": {
-    "conversations": [
-      {"thread_id": 7, "last_message_id": 42, "snippet": "see you", "unread": 2}
-    ],
+    "version": 2,
     "messages": [
-      {"_id": 42, "thread_id": 7, "address": "+15551234", "body": "see you", "date": 1700000000000, "type": 1, "attachments": ""}
+      {
+        "_id": 42,
+        "thread_id": 7,
+        "addresses": [{"address": "+15551234"}],
+        "body": "see you",
+        "date": 1700000000000,
+        "type": 1,
+        "read": 0,
+        "attachments": [
+          {
+            "part_id": 9,
+            "mime_type": "image/jpeg",
+            "unique_identifier": "cat.jpg"
+          }
+        ]
+      }
     ]
   }
 }

@@ -4,6 +4,8 @@
 //! test job runs this handshake, so the provider, the certificate generator and
 //! the async TLS adapter are proven on a real handshake and built for Windows.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::sync::Arc;
 
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};

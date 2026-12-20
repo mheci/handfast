@@ -4,6 +4,8 @@
 //! test reaches into the manager's state; every assertion is an event, a
 //! closed socket or a policy rejection.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;

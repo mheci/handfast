@@ -1,0 +1,733 @@
+using Handfast.WinUI.Controls;
+using Handfast.WinUI.Interop;
+using Handfast.WinUI.State;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Navigation;
+
+namespace Handfast.WinUI.Views;
+
+public sealed partial class MediaPage : Page
+{
+    private readonly AppController _controller = App.Controller;
+    private readonly RevisionGate _playerPillsGate = new();
+    private readonly RevisionGate _sinksGate = new();
+    private readonly RevisionGate _commandsGate = new();
+    private readonly RevisionGate _sftpPathsGate = new();
+    private readonly RevisionGate _contactsGate = new();
+    private bool _syncingInputs;
+    private bool _draggingMprisSlider;
+    private int _draggingSinkSliders;
+
+    public MediaPage()
+    {
+        InitializeComponent();
+        ActualThemeChanged += (_, _) => Render();
+
+        MprisVolumeSlider.AddHandler(
+            UIElement.PointerPressedEvent,
+            new PointerEventHandler(OnMprisSliderPointerPressed),
+            handledEventsToo: true);
+        MprisVolumeSlider.AddHandler(
+            UIElement.PointerReleasedEvent,
+            new PointerEventHandler(OnMprisSliderPointerReleased),
+            handledEventsToo: true);
+        MprisVolumeSlider.ValueChanged += (_, ve) =>
+        {
+            if (!_syncingInputs)
+            {
+                MprisVolumeLabel.Text = $"{(int)Math.Round(ve.NewValue)}%";
+            }
+        };
+    }
+
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        _syncingInputs = true;
+        ContactsSearchBox.Text = _controller.ContactsSearch;
+        _syncingInputs = false;
+
+        _controller.StateChanged += Render;
+        Render();
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        _controller.StateChanged -= Render;
+        base.OnNavigatedFrom(e);
+    }
+
+    private void Render()
+    {
+        GuiSnapshot? snap = _controller.Snapshot;
+        if (_controller.ConnectionKind != DaemonConnectionKind.Running || snap is null)
+        {
+            _controller.ClearCachedSftpSecret(notify: false);
+            WorkspaceContainer.Visibility = Visibility.Collapsed;
+            EmptyGuardCard.Title = "Daemon Not Running";
+            EmptyGuardCard.Description = "Start the daemon to control remote media players, audio sinks, commands, SFTP storage, and contacts.";
+            EmptyGuardCard.ActionText = "Start Daemon";
+            EmptyGuardCard.Visibility = Visibility.Visible;
+            return;
+        }
+
+        PairedDevice? device = _controller.ConnectedActiveDevice;
+        if (device is null)
+        {
+            _controller.ClearCachedSftpSecret(notify: false);
+            WorkspaceContainer.Visibility = Visibility.Collapsed;
+            EmptyGuardCard.Title = "No Connected Peer Selected";
+            EmptyGuardCard.Description = "Connect a paired device to access remote media playback, volume sinks, commands, SFTP, and contacts.";
+            EmptyGuardCard.ActionText = string.Empty;
+            EmptyGuardCard.Visibility = Visibility.Visible;
+            return;
+        }
+
+        EmptyGuardCard.Visibility = Visibility.Collapsed;
+        WorkspaceContainer.Visibility = Visibility.Visible;
+
+        DeviceTelemetry? tel = snap.TelemetryFor(device.DeviceId);
+        _controller.PruneStaleSftpCredentials();
+
+        MediaSection sec = _controller.ActiveMediaSection;
+        SecAllBtn.IsChecked = sec == MediaSection.All;
+        SecMprisBtn.IsChecked = sec == MediaSection.Mpris;
+        SecVolumeBtn.IsChecked = sec == MediaSection.Volume;
+        SecCommandsBtn.IsChecked = sec == MediaSection.Commands;
+        SecSftpBtn.IsChecked = sec == MediaSection.Sftp;
+        SecContactsBtn.IsChecked = sec == MediaSection.Contacts;
+
+        bool showMpris = sec is MediaSection.All or MediaSection.Mpris;
+        bool showVolume = sec is MediaSection.All or MediaSection.Volume;
+        bool showCommands = sec is MediaSection.All or MediaSection.Commands;
+        bool showSftp = sec is MediaSection.All or MediaSection.Sftp;
+        bool showContacts = sec is MediaSection.All or MediaSection.Contacts;
+
+        MprisCard.Visibility = showMpris ? Visibility.Visible : Visibility.Collapsed;
+        VolumeCard.Visibility = showVolume ? Visibility.Visible : Visibility.Collapsed;
+        CommandsCard.Visibility = showCommands ? Visibility.Visible : Visibility.Collapsed;
+        SftpCard.Visibility = showSftp ? Visibility.Visible : Visibility.Collapsed;
+        ContactsCard.Visibility = showContacts ? Visibility.Visible : Visibility.Collapsed;
+
+        if (showMpris)
+        {
+            RenderMprisCard(device.DeviceId, tel?.Players ?? []);
+        }
+        if (showVolume)
+        {
+            RenderVolumeCard(device.DeviceId, tel?.Sinks ?? []);
+        }
+        if (showCommands)
+        {
+            RenderCommandsCard(device.DeviceId, tel?.Commands ?? []);
+        }
+        if (showSftp)
+        {
+            RenderSftpCard(device.DeviceId, tel?.Sftp);
+        }
+        if (showContacts)
+        {
+            RenderContactsCard(device.DeviceId, tel?.Contacts);
+        }
+    }
+
+    private void RenderMprisCard(string deviceId, List<RemotePlayerTelemetry> players)
+    {
+        if (players.Count == 0)
+        {
+            NoPlayersText.Visibility = Visibility.Visible;
+            MprisDeckPanel.Visibility = Visibility.Collapsed;
+            _playerPillsGate.Reset();
+            return;
+        }
+
+        NoPlayersText.Visibility = Visibility.Collapsed;
+        MprisDeckPanel.Visibility = Visibility.Visible;
+
+        if (string.IsNullOrEmpty(_controller.SelectedMprisPlayer)
+            || !players.Any(p => string.Equals(p.Player, _controller.SelectedMprisPlayer, StringComparison.Ordinal)))
+        {
+            _controller.SelectedMprisPlayer = players[0].Player;
+        }
+
+        string pillsKey = $"{deviceId}#sel={_controller.SelectedMprisPlayer}||"
+            + string.Join("|", players.Select(p => p.Player));
+        if (_playerPillsGate.TryAdvance(ActualTheme, pillsKey))
+        {
+            PlayerPillsPanel.Children.Clear();
+            foreach (RemotePlayerTelemetry p in players)
+            {
+                string playerName = p.Player;
+                var pillBtn = new ToggleButton
+                {
+                    Content = playerName,
+                    IsChecked = string.Equals(playerName, _controller.SelectedMprisPlayer, StringComparison.Ordinal),
+                };
+                pillBtn.Click += (_, _) =>
+                {
+                    _controller.SelectedMprisPlayer = playerName;
+                    foreach (ToggleButton tb in PlayerPillsPanel.Children.OfType<ToggleButton>())
+                    {
+                        tb.IsChecked = string.Equals(tb.Content as string, playerName, StringComparison.Ordinal);
+                    }
+                    Render();
+                    _ = _controller.ExecutePluginActionAsync(
+                        deviceId,
+                        PluginActions.MprisRequestNowPlaying(playerName));
+                };
+                PlayerPillsPanel.Children.Add(pillBtn);
+            }
+        }
+
+        RemotePlayerTelemetry active = players.FirstOrDefault(
+            p => string.Equals(p.Player, _controller.SelectedMprisPlayer, StringComparison.Ordinal)) ?? players[0];
+
+        MprisPlayStatePill.Text = active.IsPlaying ? "Playing" : "Paused";
+        MprisPlayStatePill.Tone = active.IsPlaying ? StatusTone.Success : StatusTone.Neutral;
+        MprisTitleText.Text = string.IsNullOrWhiteSpace(active.Title) ? "Unknown Track" : active.Title;
+
+        string artist = active.Artist ?? string.Empty;
+        string album = active.Album ?? string.Empty;
+        MprisArtistAlbumText.Text = (!string.IsNullOrWhiteSpace(artist), !string.IsNullOrWhiteSpace(album)) switch
+        {
+            (true, true) => $"{artist}  •  {album}",
+            (true, false) => artist,
+            (false, true) => album,
+            _ => active.Player,
+        };
+
+        if (active.LengthMs > 0)
+        {
+            MprisTimelinePanel.Visibility = Visibility.Visible;
+            double pct = Math.Clamp((double)active.PosMs / active.LengthMs * 100.0, 0.0, 100.0);
+            MprisProgressBar.Value = pct;
+            MprisTimeText.Text = $"{FormattingHelpers.FormatDurationMs(active.PosMs)} / {FormattingHelpers.FormatDurationMs(active.LengthMs)}";
+        }
+        else
+        {
+            MprisTimelinePanel.Visibility = Visibility.Collapsed;
+        }
+
+        MprisPrevBtn.IsEnabled = active.CanGoPrevious;
+        MprisRewBtn.IsEnabled = active.CanSeek;
+        MprisPlayPauseBtn.Content = active.IsPlaying ? "Pause" : "Play";
+        MprisFwdBtn.IsEnabled = active.CanSeek;
+        MprisNextBtn.IsEnabled = active.CanGoNext;
+
+        if (!_draggingMprisSlider)
+        {
+            byte vol = active.Volume ?? 80;
+            _syncingInputs = true;
+            MprisVolumeSlider.Value = vol;
+            _syncingInputs = false;
+            MprisVolumeLabel.Text = $"{vol}%";
+        }
+    }
+
+    private void RenderVolumeCard(string deviceId, List<RemoteSinkTelemetry> sinks)
+    {
+        if (sinks.Count == 0)
+        {
+            NoSinksText.Visibility = Visibility.Visible;
+            SinksListPanel.Children.Clear();
+            _sinksGate.Reset();
+            return;
+        }
+
+        if (_draggingSinkSliders > 0)
+        {
+            return;
+        }
+
+        NoSinksText.Visibility = Visibility.Collapsed;
+        string key = $"{deviceId}||" + string.Join("|", sinks.Select(
+            s => $"{s.Name}:{s.Description}:{s.Volume}:{s.Muted}:{s.Enabled}"));
+
+        if (!_sinksGate.TryAdvance(ActualTheme, key))
+        {
+            return;
+        }
+
+        SinksListPanel.Children.Clear();
+        foreach (RemoteSinkTelemetry sink in sinks)
+        {
+            string sinkName = sink.Name;
+            var grid = new Grid { ColumnSpacing = 14 };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+
+            TextBlock titleText = FluentCardBuilder.BodyStrongText(
+                string.IsNullOrWhiteSpace(sink.Description) ? sink.Name : sink.Description);
+            titleText.VerticalAlignment = VerticalAlignment.Center;
+            grid.Children.Add(titleText);
+
+            var muteCheck = new CheckBox
+            {
+                Content = "Mute",
+                IsChecked = sink.Muted,
+                MinWidth = 0,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            muteCheck.Click += (_, _) => _ = _controller.ExecutePluginActionAsync(
+                deviceId,
+                PluginActions.RemoteVolumeMute(sinkName, muteCheck.IsChecked == true));
+            Grid.SetColumn(muteCheck, 1);
+            grid.Children.Add(muteCheck);
+
+            byte currentVol = sink.Volume ?? 50;
+            TextBlock volLabel = FluentCardBuilder.MonoText($"{currentVol}%");
+            volLabel.VerticalAlignment = VerticalAlignment.Center;
+
+            var slider = new Slider
+            {
+                Minimum = 0,
+                Maximum = 100,
+                StepFrequency = 1,
+                Value = currentVol,
+                IsEnabled = sink.Enabled,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            bool sinkDragging = false;
+            slider.ValueChanged += (_, ve) => volLabel.Text = $"{(int)Math.Round(ve.NewValue)}%";
+            slider.AddHandler(
+                UIElement.PointerPressedEvent,
+                new PointerEventHandler((_, _) =>
+                {
+                    if (!sinkDragging)
+                    {
+                        sinkDragging = true;
+                        _draggingSinkSliders++;
+                    }
+                }),
+                handledEventsToo: true);
+            slider.AddHandler(
+                UIElement.PointerCaptureLostEvent,
+                new PointerEventHandler((_, _) =>
+                {
+                    if (sinkDragging)
+                    {
+                        sinkDragging = false;
+                        _draggingSinkSliders = Math.Max(0, _draggingSinkSliders - 1);
+                    }
+                }),
+                handledEventsToo: true);
+            slider.AddHandler(
+                UIElement.PointerReleasedEvent,
+                new PointerEventHandler((_, _) =>
+                {
+                    if (sinkDragging)
+                    {
+                        sinkDragging = false;
+                        _draggingSinkSliders = Math.Max(0, _draggingSinkSliders - 1);
+                    }
+                    byte v = (byte)Math.Clamp((int)Math.Round(slider.Value), 0, 100);
+                    _ = _controller.ExecutePluginActionAsync(
+                        deviceId,
+                        PluginActions.RemoteVolumeSet(sinkName, v));
+                }),
+                handledEventsToo: true);
+
+            Grid.SetColumn(slider, 2);
+            grid.Children.Add(slider);
+            Grid.SetColumn(volLabel, 3);
+            grid.Children.Add(volLabel);
+
+            SinksListPanel.Children.Add(FluentCardBuilder.SubtleCard(grid));
+        }
+    }
+
+    private void RenderCommandsCard(string deviceId, List<RemoteCommandItem> commands)
+    {
+        if (commands.Count == 0)
+        {
+            NoCommandsText.Visibility = Visibility.Visible;
+            CommandsListPanel.Children.Clear();
+            _commandsGate.Reset();
+            return;
+        }
+
+        NoCommandsText.Visibility = Visibility.Collapsed;
+        string key = $"{deviceId}||" + string.Join("|", commands.Select(c => $"{c.Key}:{c.Name}:{c.Command}"));
+        if (!_commandsGate.TryAdvance(ActualTheme, key))
+        {
+            return;
+        }
+
+        CommandsListPanel.Children.Clear();
+        foreach (RemoteCommandItem item in commands)
+        {
+            string cmdKey = item.Key;
+            string cmdName = item.Name;
+
+            var stack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            stack.Children.Add(FluentCardBuilder.BodyStrongText(cmdName));
+            if (!string.IsNullOrWhiteSpace(item.Command))
+            {
+                stack.Children.Add(FluentCardBuilder.MonoText(item.Command));
+            }
+
+            Button runBtn = FluentCardBuilder.AccentButton(
+                "Run",
+                (_, _) => _ = _controller.ExecutePluginActionAsync(
+                    deviceId,
+                    PluginActions.RemoteCommandRun(cmdKey),
+                    $"Triggered remote command '{cmdName}'."));
+            runBtn.VerticalAlignment = VerticalAlignment.Center;
+
+            CommandsListPanel.Children.Add(FluentCardBuilder.SubtleCard(
+                FluentCardBuilder.HeaderRow(stack, runBtn),
+                new Thickness(14, 10, 14, 10)));
+        }
+    }
+
+    private void RenderSftpCard(string deviceId, SftpTelemetry? sftp)
+    {
+        bool running = sftp?.Running == true;
+        SftpStatusPill.Text = running ? "SFTP Server Active" : "Inactive";
+        SftpStatusPill.Tone = running ? StatusTone.Success : StatusTone.Neutral;
+
+        if (sftp is { Host: not null, Port: not null, User: not null })
+        {
+            SftpEndpointText.Text = $"sftp://{sftp.User}@{sftp.Host}:{sftp.Port}";
+        }
+        else
+        {
+            SftpEndpointText.Text = string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(sftp?.LastError))
+        {
+            SftpErrorText.Text = $"Peer SFTP error: {sftp.LastError}";
+            SftpErrorText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SftpErrorText.Visibility = Visibility.Collapsed;
+        }
+
+        List<Pair<string, string>> paths = sftp?.Paths ?? [];
+        if (paths.Count == 0)
+        {
+            SftpPathsPanel.Visibility = Visibility.Collapsed;
+            SftpPathsPanel.Children.Clear();
+            _sftpPathsGate.Reset();
+        }
+        else
+        {
+            SftpPathsPanel.Visibility = Visibility.Visible;
+            string pKey = string.Join("|", paths.Select(p => $"{p.First}:{p.Second}"));
+            if (_sftpPathsGate.TryAdvance(ActualTheme, pKey))
+            {
+                SftpPathsPanel.Children.Clear();
+                foreach (Pair<string, string> pair in paths)
+                {
+                    var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                    line.Children.Add(FluentCardBuilder.CaptionText($"{pair.First}:"));
+                    line.Children.Add(FluentCardBuilder.MonoText(pair.Second));
+                    SftpPathsPanel.Children.Add(line);
+                }
+            }
+        }
+
+        SftpCredentials? creds = string.Equals(_controller.CachedSftpDeviceId, deviceId, StringComparison.Ordinal)
+            ? _controller.CachedSftpCredentials
+            : null;
+
+        Visibility secretVis = creds is not null ? Visibility.Visible : Visibility.Collapsed;
+        CopySftpUriBtn.Visibility = secretVis;
+        CopySftpPasswordBtn.Visibility = secretVis;
+        RevealSftpPasswordBtn.Visibility = secretVis;
+        SftpSecretBox.Visibility = secretVis;
+
+        if (creds is not null)
+        {
+            RevealSftpPasswordBtn.Content = _controller.RevealSftpPassword ? "Hide Password" : "Reveal Password";
+            SftpSecretValueText.Text = _controller.RevealSftpPassword
+                ? creds.Password
+                : "••••••••••••••••";
+        }
+        else
+        {
+            SftpSecretValueText.Text = string.Empty;
+        }
+    }
+
+    private void RenderContactsCard(string deviceId, ContactsTelemetry? contactsTel)
+    {
+        List<ContactSummary> contacts = contactsTel?.Contacts ?? [];
+        int totalReported = contactsTel?.TotalReported ?? 0;
+        ContactsSubtitleText.Text = $"{contacts.Count} parsed contact cards ({totalReported} UIDs reported by peer)";
+
+        string needle = _controller.ContactsSearch.Trim();
+        List<ContactSummary> filtered = contacts
+            .Where(c => string.IsNullOrEmpty(needle)
+                || c.FullName.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || c.Phones.Any(p => p.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                || c.Emails.Any(em => em.Contains(needle, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        if (filtered.Count == 0)
+        {
+            NoContactsText.Text = contacts.Count == 0
+                ? "No contacts synchronized yet. Click 'Sync Contacts' to pull vCards from the peer."
+                : "No contacts match your search query.";
+            NoContactsText.Visibility = Visibility.Visible;
+            ContactsListPanel.Children.Clear();
+            _contactsGate.Reset();
+            return;
+        }
+
+        NoContactsText.Visibility = Visibility.Collapsed;
+        string key = $"{deviceId}||" + string.Join("|", filtered.Select(
+            c => $"{c.Uid}:{c.FullName}:{string.Join(",", c.Phones)}:{string.Join(",", c.Emails)}"));
+
+        if (!_contactsGate.TryAdvance(ActualTheme, key))
+        {
+            return;
+        }
+
+        ContactsListPanel.Children.Clear();
+        foreach (ContactSummary contact in filtered)
+        {
+            var stack = new StackPanel { Spacing = 6 };
+            stack.Children.Add(FluentCardBuilder.BodyStrongText(contact.FullName));
+
+            foreach (string phone in contact.Phones)
+            {
+                string capturedPhone = phone;
+                var phoneRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                TextBlock phoneText = FluentCardBuilder.MonoText(capturedPhone);
+                phoneText.VerticalAlignment = VerticalAlignment.Center;
+                phoneRow.Children.Add(phoneText);
+
+                var copyBtn = new Button { Content = "Copy", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+                copyBtn.Click += (_, _) => _controller.CopyToClipboard(capturedPhone, $"Copied {capturedPhone}.");
+                phoneRow.Children.Add(copyBtn);
+
+                var smsBtn = new Button { Content = "Message in SMS", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+                smsBtn.Click += (_, _) => _controller.JumpToComposeSms(deviceId, capturedPhone);
+                phoneRow.Children.Add(smsBtn);
+
+                stack.Children.Add(phoneRow);
+            }
+
+            foreach (string email in contact.Emails)
+            {
+                string capturedEmail = email;
+                var emailRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                TextBlock emailText = FluentCardBuilder.CaptionText(capturedEmail);
+                emailText.VerticalAlignment = VerticalAlignment.Center;
+                emailRow.Children.Add(emailText);
+
+                var copyEmBtn = new Button { Content = "Copy Email", Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5 };
+                copyEmBtn.Click += (_, _) => _controller.CopyToClipboard(capturedEmail, $"Copied {capturedEmail}.");
+                emailRow.Children.Add(copyEmBtn);
+                stack.Children.Add(emailRow);
+            }
+
+            ContactsListPanel.Children.Add(FluentCardBuilder.SubtleCard(stack, new Thickness(14, 10, 14, 10)));
+        }
+    }
+
+    private RemotePlayerTelemetry? CurrentMprisPlayer()
+    {
+        List<RemotePlayerTelemetry> players = _controller.ActiveTelemetry?.Players ?? [];
+        if (players.Count == 0)
+        {
+            return null;
+        }
+        return players.FirstOrDefault(
+            p => string.Equals(p.Player, _controller.SelectedMprisPlayer, StringComparison.Ordinal)) ?? players[0];
+    }
+
+    private void OnStartDaemonClicked(object sender, RoutedEventArgs e) =>
+        _ = _controller.StartDaemonAsync();
+
+    private void OnSectionFilterClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string tag }
+            && Enum.TryParse(tag, out MediaSection section))
+        {
+            _controller.ActiveMediaSection = section;
+            Render();
+        }
+    }
+
+    private void OnRefreshPlayersClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisListPlayers(),
+                "Requested remote MPRIS player list.");
+        }
+    }
+
+    private void OnSyncTrackClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisRequestNowPlaying(p.Player));
+        }
+    }
+
+    private void OnMprisPrevClicked(object sender, RoutedEventArgs e) => SendMprisControl("Previous");
+    private void OnMprisStopClicked(object sender, RoutedEventArgs e) => SendMprisControl("Stop");
+    private void OnMprisNextClicked(object sender, RoutedEventArgs e) => SendMprisControl("Next");
+
+    private void OnMprisPlayPauseClicked(object sender, RoutedEventArgs e)
+    {
+        if (CurrentMprisPlayer() is not { } p)
+        {
+            return;
+        }
+        string wire = (p.IsPlaying && p.CanPause)
+            ? "Pause"
+            : (!p.IsPlaying && p.CanPlay ? "Play" : "PlayPause");
+        SendMprisControl(wire);
+    }
+
+    private void SendMprisControl(string actionName)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisControl(p.Player, actionName));
+        }
+    }
+
+    private void OnMprisRewClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSeek(p.Player, -10_000));
+        }
+    }
+
+    private void OnMprisFwdClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSeek(p.Player, 10_000));
+        }
+    }
+
+    private void OnMprisSliderPointerPressed(object sender, PointerRoutedEventArgs e) =>
+        _draggingMprisSlider = true;
+
+    private void OnMprisSliderPointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        _draggingMprisSlider = false;
+
+    private void OnMprisSliderPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingMprisSlider = false;
+        byte vol = (byte)Math.Clamp((int)Math.Round(MprisVolumeSlider.Value), 0, 100);
+        MprisVolumeLabel.Text = $"{vol}%";
+        if (_controller.ConnectedActiveDevice is { } dev && CurrentMprisPlayer() is { } p)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.MprisSetVolume(p.Player, vol));
+        }
+    }
+
+    private void OnRequestSinksClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.RemoteVolumeRequestSinks(),
+                "Requested remote system volume sinks.");
+        }
+    }
+
+    private void OnRefreshCommandsClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.RemoteCommandsList(),
+                "Requested peer RunCommand list.");
+        }
+    }
+
+    private void OnStartSftpClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.SftpStartBrowsing(),
+                "Requested peer to start SFTP server.");
+        }
+    }
+
+    private void OnLoadSftpCredsClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.LoadSftpCredentialsAsync(dev.DeviceId);
+        }
+    }
+
+    private void OnCopySftpUriClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.CachedSftpCredentials is { } creds)
+        {
+            _controller.CopyToClipboard(creds.BuildSftpUri(), "Copied SFTP URI to clipboard.");
+        }
+    }
+
+    private void OnCopySftpPasswordClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.CachedSftpCredentials is { } creds)
+        {
+            _controller.CopyToClipboard(creds.Password, "Copied ephemeral SFTP password to clipboard.");
+        }
+    }
+
+    private void OnToggleRevealSftpPasswordClicked(object sender, RoutedEventArgs e)
+    {
+        _controller.RevealSftpPassword = !_controller.RevealSftpPassword;
+        Render();
+    }
+
+    private void OnClearSftpSecretClicked(object sender, RoutedEventArgs e) =>
+        _controller.ClearCachedSftpSecret();
+
+    private void OnSyncContactsClicked(object sender, RoutedEventArgs e)
+    {
+        if (_controller.ConnectedActiveDevice is { } dev)
+        {
+            _ = _controller.ExecutePluginActionAsync(
+                dev.DeviceId,
+                PluginActions.ContactsSync(),
+                "Requested vCard contact synchronization.");
+        }
+    }
+
+    private void OnContactsSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingInputs)
+        {
+            return;
+        }
+        _controller.ContactsSearch = ContactsSearchBox.Text ?? string.Empty;
+        Render();
+    }
+}

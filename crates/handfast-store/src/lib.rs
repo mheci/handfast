@@ -437,6 +437,27 @@ impl Store {
         format!("{device_id}\u{1f}{plugin}")
     }
 
+    fn global_plugin_key(plugin: &str) -> String {
+        format!("*\u{1f}{plugin}")
+    }
+
+    /// List all stored device records sorted by device ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails or a stored record cannot be decoded.
+    pub fn devices(&self) -> Result<Vec<DeviceRecord>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(DEVICES)?;
+        let mut records = Vec::new();
+        for entry in table.iter()? {
+            let (_key, value) = entry?;
+            let device: DeviceRecord = serde_json::from_slice(value.value())?;
+            records.push(device);
+        }
+        Ok(records)
+    }
+
     /// Set per-device plugin enablement.
     ///
     /// # Errors
@@ -456,6 +477,24 @@ impl Store {
         Ok(())
     }
 
+    /// Clear a per-device plugin enablement override so it falls back to global
+    /// or registry defaults.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn clear_plugin_enabled(&self, device_id: &str, plugin: &str) -> Result<bool> {
+        let key = Self::plugin_key(device_id, plugin);
+        let write = self.database.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(PLUGIN_STATE)?;
+            let existed = table.remove(key.as_str())?.is_some();
+            existed
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
     /// Read per-device plugin enablement.
     ///
     /// # Errors
@@ -466,6 +505,110 @@ impl Store {
         let read = self.database.begin_read()?;
         let table = read.open_table(PLUGIN_STATE)?;
         let enabled = table.get(key.as_str())?.map(|value| value.value() != 0);
+        Ok(enabled)
+    }
+
+    /// List all per-device plugin overrides for `device_id`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn device_plugin_overrides(&self, device_id: &str) -> Result<Vec<(String, bool)>> {
+        let prefix = format!("{device_id}\u{1f}");
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let mut overrides = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix(&prefix) {
+                overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Read global default enablement for `plugin`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn global_plugin_enabled(&self, plugin: &str) -> Result<Option<bool>> {
+        let key = Self::global_plugin_key(plugin);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let enabled = table.get(key.as_str())?.map(|value| value.value() != 0);
+        Ok(enabled)
+    }
+
+    /// Set or clear global default enablement for `plugin`.
+    ///
+    /// Accepts `true`/`false` directly as well as `Some(bool)` or `None` (which
+    /// clears the global override).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn set_global_plugin_enabled(
+        &self,
+        plugin: &str,
+        enabled: impl Into<Option<bool>>,
+    ) -> Result<()> {
+        if plugin.is_empty() || plugin.chars().any(char::is_control) {
+            return Err(StoreError::Data("invalid plugin name".to_string()));
+        }
+        let key = Self::global_plugin_key(plugin);
+        let write = self.database.begin_write()?;
+        {
+            let mut table = write.open_table(PLUGIN_STATE)?;
+            match enabled.into() {
+                Some(flag) => {
+                    table.insert(key.as_str(), u8::from(flag))?;
+                }
+                None => {
+                    let _ = table.remove(key.as_str())?;
+                }
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// List all global plugin enablement overrides.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn global_plugin_overrides(&self) -> Result<Vec<(String, bool)>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        let mut overrides = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            if let Some(plugin) = key.value().strip_prefix("*\u{1f}") {
+                overrides.push((plugin.to_string(), value.value() != 0));
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Resolve effective persisted enablement for `(device_id, plugin)`:
+    /// per-device override wins over global default, returning `None` when
+    /// neither is set.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn effective_plugin_enabled(&self, device_id: &str, plugin: &str) -> Result<Option<bool>> {
+        let device_key = Self::plugin_key(device_id, plugin);
+        let global_key = Self::global_plugin_key(plugin);
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PLUGIN_STATE)?;
+        if let Some(value) = table.get(device_key.as_str())? {
+            return Ok(Some(value.value() != 0));
+        }
+        let enabled = table
+            .get(global_key.as_str())?
+            .map(|value| value.value() != 0);
         Ok(enabled)
     }
 
@@ -481,19 +624,60 @@ impl Store {
         Ok(setting)
     }
 
-    /// Write a setting.
+    /// Write or clear a setting.
+    ///
+    /// Accepts `"value"`, `Some("value")`, or `None` (which removes `key`).
     ///
     /// # Errors
     ///
     /// Fails when the write fails.
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+    pub fn set_setting<'a>(&self, key: &str, value: impl Into<Option<&'a str>>) -> Result<()> {
         let write = self.database.begin_write()?;
         {
             let mut table = write.open_table(SETTINGS)?;
-            table.insert(key, value)?;
+            match value.into() {
+                Some(val) => {
+                    table.insert(key, val)?;
+                }
+                None => {
+                    let _ = table.remove(key)?;
+                }
+            }
         }
         write.commit()?;
         Ok(())
+    }
+
+    /// Remove a setting by key, returning whether an entry existed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the write fails.
+    pub fn remove_setting(&self, key: &str) -> Result<bool> {
+        let write = self.database.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(SETTINGS)?;
+            let existed = table.remove(key)?.is_some();
+            existed
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// List all stored `(key, value)` settings in sorted key order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the read fails.
+    pub fn settings(&self) -> Result<Vec<(String, String)>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(SETTINGS)?;
+        let mut entries = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            entries.push((key.value().to_string(), value.value().to_string()));
+        }
+        Ok(entries)
     }
 
     /// Run a blocking store operation on the blocking pool.
@@ -960,13 +1144,79 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip() {
+    fn settings_round_trip_and_removal() {
         let (_directory, store) = test_store();
         assert_eq!(store.setting("device_id").unwrap(), None);
         store.set_setting("device_id", "abc").unwrap();
         assert_eq!(store.setting("device_id").unwrap().as_deref(), Some("abc"));
-        store.set_setting("device_id", "def").unwrap();
+        store.set_setting("device_id", Some("def")).unwrap();
         assert_eq!(store.setting("device_id").unwrap().as_deref(), Some("def"));
+        store.set_setting("device_name", "Workstation").unwrap();
+        assert_eq!(
+            store.settings().unwrap(),
+            vec![
+                ("device_id".to_string(), "def".to_string()),
+                ("device_name".to_string(), "Workstation".to_string()),
+            ]
+        );
+        store.set_setting("device_id", None).unwrap();
+        assert_eq!(store.setting("device_id").unwrap(), None);
+        assert!(store.remove_setting("device_name").unwrap());
+        assert!(!store.remove_setting("device_name").unwrap());
+        assert!(store.settings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn global_and_per_device_plugin_defaults_precedence() {
+        let (_directory, store) = test_store();
+        store.upsert_device(&device("dev1", "Phone")).unwrap();
+
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), None);
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            None
+        );
+
+        store.set_global_plugin_enabled("ping", false).unwrap();
+        store
+            .set_global_plugin_enabled("share", Some(true))
+            .unwrap();
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), Some(false));
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            store.global_plugin_overrides().unwrap(),
+            vec![("ping".to_string(), false), ("share".to_string(), true)]
+        );
+
+        // Per-device override takes precedence over global default.
+        store.set_plugin_enabled("dev1", "ping", true).unwrap();
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.device_plugin_overrides("dev1").unwrap(),
+            vec![("ping".to_string(), true)]
+        );
+
+        // Clearing per-device override falls back to global default.
+        assert!(store.clear_plugin_enabled("dev1", "ping").unwrap());
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            Some(false)
+        );
+
+        // Clearing global override returns None.
+        store.set_global_plugin_enabled("ping", None).unwrap();
+        assert_eq!(store.global_plugin_enabled("ping").unwrap(), None);
+        assert_eq!(
+            store.effective_plugin_enabled("dev1", "ping").unwrap(),
+            None
+        );
+        assert!(store.set_global_plugin_enabled("", true).is_err());
     }
 
     #[tokio::test]

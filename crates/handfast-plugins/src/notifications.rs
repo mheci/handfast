@@ -1,13 +1,13 @@
 //! Notifications plugin.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use handfast_desktop::Notification;
 use handfast_proto::{types, DeviceId, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, NotificationTelemetry, Plugin, PluginAction, PluginContext,
+    PluginError, PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
 use serde_json::{json, Value};
 
@@ -15,13 +15,19 @@ use crate::roster;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
+const MAX_ACTIONS: usize = 8;
 // Bound memory and disconnect work even if a paired peer sends unbounded ids.
 const MAX_POSTED: usize = 256;
 
 /// A parsed `kdeconnect.notification` body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Incoming {
-    Post(Notification),
+    Post {
+        notification: Notification,
+        dismissable: bool,
+        actions: Vec<String>,
+        silent: bool,
+    },
     Cancel(String),
 }
 
@@ -93,7 +99,40 @@ fn parse(packet: &Packet, device_id: &DeviceId) -> Result<Incoming, String> {
     let mut notification = Notification::new(app_name, title, text);
     notification.id = Some(id);
     notification.reply_id = reply_id.map(ToString::to_string);
-    Ok(Incoming::Post(notification))
+    let dismissable = packet
+        .body
+        .get("isClearable")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let silent = packet
+        .body
+        .get("silent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let actions = packet
+        .body
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|label| {
+                    !label.is_empty()
+                        && label.len() <= MAX_ID_BYTES
+                        && !label.chars().any(char::is_control)
+                })
+                .take(MAX_ACTIONS)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Incoming::Post {
+        notification,
+        dismissable,
+        actions,
+        silent,
+    })
 }
 
 /// Largest action/reply id accepted, matching the inbound id cap.
@@ -117,6 +156,7 @@ fn raw_id(id: &str) -> &str {
 #[derive(Debug, Default)]
 pub struct NotificationsPlugin {
     posted: HashSet<String>,
+    mirrored: BTreeMap<String, NotificationTelemetry>,
     pending: Vec<Packet>,
 }
 
@@ -152,6 +192,7 @@ impl NotificationsPlugin {
     pub fn new() -> Self {
         Self {
             posted: HashSet::new(),
+            mirrored: BTreeMap::new(),
             pending: Vec::new(),
         }
     }
@@ -263,18 +304,35 @@ impl NotificationsPlugin {
             .ok_or(PluginError::UnsupportedDesktop("notifications"))?;
         let mut accepted_replies: Vec<String> = Vec::new();
         match incoming {
-            Incoming::Post(notification) => {
+            Incoming::Post {
+                notification,
+                dismissable,
+                actions,
+                silent,
+            } => {
                 if let Some(id) = notification.id.as_ref() {
                     if !self.posted.contains(id) && self.posted.len() >= MAX_POSTED {
                         return Ok(warn(format!("notification limit of {MAX_POSTED} reached")));
                     }
                 }
-                notifier
-                    .notify(&notification)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                if let Err(error) = notifier.notify(&notification).await {
+                    return Ok(warn(format!("notification display failed: {error}")));
+                }
                 if let Some(id) = notification.id.clone() {
-                    self.posted.insert(id);
+                    self.posted.insert(id.clone());
+                    self.mirrored.insert(
+                        id.clone(),
+                        NotificationTelemetry {
+                            id,
+                            app_name: notification.app_name.clone(),
+                            title: notification.title.clone(),
+                            text: notification.text.clone(),
+                            dismissable,
+                            reply_id: notification.reply_id.clone(),
+                            actions,
+                            silent,
+                        },
+                    );
                 }
                 if notification.reply_id.is_some() {
                     // The notifier shows a reply prompt for this notification;
@@ -283,10 +341,11 @@ impl NotificationsPlugin {
                 }
             }
             Incoming::Cancel(id) => {
-                notifier
-                    .close(&id)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                self.mirrored.remove(&id);
+                if let Err(error) = notifier.close(&id).await {
+                    self.posted.remove(&id);
+                    return Ok(warn(format!("notification close failed: {error}")));
+                }
                 self.posted.remove(&id);
             }
         }
@@ -336,6 +395,8 @@ impl Plugin for NotificationsPlugin {
         &mut self,
         ctx: &mut PluginContext<'_>,
     ) -> Result<PluginOutput, PluginError> {
+        self.mirrored.clear();
+        self.pending.clear();
         let posted = std::mem::take(&mut self.posted);
         if posted.is_empty() {
             return Ok(PluginOutput::new());
@@ -353,6 +414,80 @@ impl Plugin for NotificationsPlugin {
             }
         }
         Ok(output)
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::NotificationDismiss { id } => {
+                if !valid_key(id) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                let raw = raw_id(id).to_string();
+                self.mirrored
+                    .retain(|key, _| key != id && raw_id(key) != raw);
+                let packet = Packet::new(types::NOTIFICATION_REQUEST, json!({ "cancel": raw }))
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationReply {
+                request_reply_id,
+                message,
+            } => {
+                if !valid_key(request_reply_id) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                if message.is_empty() || message.len() > MAX_TEXT_BYTES {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidMessage.to_string(),
+                    ));
+                }
+                let packet = Packet::new(
+                    types::NOTIFICATION_REPLY,
+                    json!({
+                        "requestReplyId": raw_id(request_reply_id),
+                        "message": message,
+                    }),
+                )
+                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationAction { key, action } => {
+                if !valid_key(key) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                if action.is_empty() || action.len() > MAX_TEXT_BYTES {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidMessage.to_string(),
+                    ));
+                }
+                let packet = Packet::new(
+                    types::NOTIFICATION_ACTION,
+                    json!({ "key": raw_id(key), "action": action }),
+                )
+                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationRequestActive => {
+                let packet = Packet::new(types::NOTIFICATION_REQUEST, json!({ "request": true }))
+                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.notifications = self.mirrored.values().cloned().collect();
     }
 }
 
@@ -569,5 +704,62 @@ mod tests {
         assert_eq!(plugin.pending(), 0);
         let again = plugin.on_tick(&mut ctx).await.unwrap();
         assert!(again.packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_action_emits_notification_controls_immediately() {
+        let mock = MockDesktop::new();
+        let device = device();
+        let desktop = mock.desktop();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = NotificationsPlugin::new();
+
+        let active = plugin
+            .on_action(&mut ctx, &PluginAction::NotificationRequestActive)
+            .await
+            .unwrap();
+        assert_eq!(active.packets[0].ptype, types::NOTIFICATION_REQUEST);
+        assert_eq!(active.packets[0].body["request"], json!(true));
+
+        let dismiss = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::NotificationDismiss {
+                    id: "dev|raw-1".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(dismiss.packets[0].body["cancel"], json!("raw-1"));
+
+        let reply = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::NotificationReply {
+                    request_reply_id: "dev|rep-1".to_string(),
+                    message: "ok".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.packets[0].ptype, types::NOTIFICATION_REPLY);
+        assert_eq!(reply.packets[0].body["requestReplyId"], json!("rep-1"));
+
+        let act = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::NotificationAction {
+                    key: "dev|key-1".to_string(),
+                    action: "Open".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(act.packets[0].ptype, types::NOTIFICATION_ACTION);
+        assert_eq!(act.packets[0].body["key"], json!("key-1"));
     }
 }

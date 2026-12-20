@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use handfast_desktop::traits::BatteryStatus;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    BatteryState, LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory,
-    PluginMeta, PluginOutput,
+    BatteryState, BatteryTelemetry, DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError,
+    PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
 use serde_json::{json, Value};
 
@@ -30,20 +30,18 @@ pub const LOW_CHARGE: i32 = 15;
 /// official clients send and expect.
 #[must_use]
 pub fn battery_packet(status: BatteryStatus) -> Packet {
-    let mut body = serde_json::Map::new();
-    body.insert("currentCharge".to_string(), json!(status.charge));
-    body.insert("isCharging".to_string(), json!(status.charging));
-    body.insert(
-        "thresholdEvent".to_string(),
-        json!(i64::from(status.threshold.min(1))),
-    );
-    Packet {
+    let body = json!({
+        "currentCharge": status.charge,
+        "isCharging": status.charging,
+        "thresholdEvent": i64::from(status.threshold.min(1)),
+    });
+    Packet::new(types::BATTERY, body).unwrap_or_else(|_| Packet {
         id: 0,
         ptype: types::BATTERY.to_string(),
-        body,
+        body: serde_json::Map::new(),
         payload_size: None,
         payload_transfer_info: None,
-    }
+    })
 }
 
 fn parse(packet: &Packet) -> Option<BatteryState> {
@@ -73,6 +71,7 @@ fn parse(packet: &Packet) -> Option<BatteryState> {
 #[derive(Debug, Default)]
 pub struct BatteryPlugin {
     last_reported: Option<BatteryStatus>,
+    peer_battery: Option<BatteryTelemetry>,
 }
 
 impl BatteryPlugin {
@@ -81,6 +80,7 @@ impl BatteryPlugin {
     pub const fn new() -> Self {
         Self {
             last_reported: None,
+            peer_battery: None,
         }
     }
 
@@ -101,6 +101,14 @@ impl BatteryPlugin {
             return Ok(None);
         }
         self.last_reported = Some(status);
+        // Official KDE Connect Android (e.g. 1.37.6) renders any received
+        // `kdeconnect.battery` packet literally, displaying `Battery: -1%` when
+        // `currentCharge` is -1. Match `kdeconnect-kde` on battery-less desktop
+        // hosts by omitting outbound battery packets when no physical battery
+        // is present, while keeping the plugin active for inbound peer reports.
+        if status.charge < 0 {
+            return Ok(None);
+        }
         Ok(Some(battery_packet(status)))
     }
 }
@@ -124,9 +132,13 @@ impl Plugin for BatteryPlugin {
         // The desktop client pushes its state on connect and never asks; a
         // connected peer does the same, so both sides learn each other's
         // charge without an extra round trip.
-        match self.report(ctx, true).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.report(ctx, true).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            Err(error) => Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("battery query failed: {error}"),
+            })),
         }
     }
 
@@ -134,9 +146,13 @@ impl Plugin for BatteryPlugin {
         if ctx.desktop.battery.is_none() {
             return Ok(PluginOutput::new());
         }
-        match self.report(ctx, false).await? {
-            Some(packet) => Ok(PluginOutput::new().with_packet(packet)),
-            None => Ok(PluginOutput::new()),
+        match self.report(ctx, false).await {
+            Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
+            Ok(None) => Ok(PluginOutput::new()),
+            Err(error) => Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("battery query failed: {error}"),
+            })),
         }
     }
 
@@ -149,12 +165,31 @@ impl Plugin for BatteryPlugin {
             return Ok(PluginOutput::new());
         }
         match parse(packet) {
-            Some(state) => Ok(PluginOutput::new().with_event(PluginEvent::Battery(state))),
+            Some(state) => {
+                self.peer_battery = Some(BatteryTelemetry {
+                    charge: state.charge.map(i32::from),
+                    charging: state.charging,
+                    threshold_event: i32::from(state.threshold.unwrap_or(0)),
+                });
+                Ok(PluginOutput::new().with_event(PluginEvent::Battery(state)))
+            }
             None => Ok(PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "discarding malformed battery report".to_string(),
             })),
         }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.peer_battery = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.battery.clone_from(&self.peer_battery);
     }
 }
 
@@ -281,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_reports_without_asking() {
+    async fn connect_reports_without_asking_when_battery_present_and_omits_minus_one() {
         let mock = MockDesktop::new();
         mock.set_battery(BatteryStatus::default());
         let desktop = mock.desktop();
@@ -291,10 +326,27 @@ mod tests {
             desktop: &desktop,
             config: PluginConfig::empty(),
         };
+        let no_battery = BatteryPlugin::new().on_connect(&mut ctx).await.unwrap();
+        assert!(
+            no_battery.packets.is_empty(),
+            "a battery-less desktop omits currentCharge: -1 so Android does not show Battery: -1%"
+        );
+
+        mock.set_battery(BatteryStatus {
+            charge: 82,
+            charging: true,
+            threshold: 0,
+        });
+        let desktop = mock.desktop();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
         let output = BatteryPlugin::new().on_connect(&mut ctx).await.unwrap();
         assert_eq!(output.packets.len(), 1, "one state push, no request");
         assert_eq!(output.packets[0].ptype, types::BATTERY);
-        assert_eq!(output.packets[0].body["currentCharge"], json!(-1));
+        assert_eq!(output.packets[0].body["currentCharge"], json!(82));
     }
 
     #[tokio::test]

@@ -3,16 +3,15 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
-use handfast_daemon::control::{
-    send_request, ControlError, ControlRequest, ControlResponse, DaemonStatus, PairingSummary,
-};
-use handfast_daemon::service::{LocalControl, Service, SystemCommands};
+use handfast_daemon::control::{ControlClient, ControlError, DaemonStatus, PairingSummary};
+use handfast_daemon::service::{Service, SystemCommands};
 use handfast_daemon::update::{Authenticode, GitHub, Updater};
 use handfast_daemon::{
     default_data_dir, no_subcommand, parse_tcp_port, run, DaemonArgs, NoSubcommand,
     DEFAULT_TCP_PORT, SHUTDOWN_GRACE,
 };
 use handfast_proto::DeviceId;
+use handfast_runtime::PluginAction;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -34,10 +33,17 @@ struct Cli {
 enum Command {
     /// Run the daemon.
     Daemon(DaemonArgs),
-    /// Send a file to a connected device.
+    /// Send a file, text snippet, or URL to a connected device.
     Share(ShareArgs),
-    /// Accept or reject a pending pairing request.
+    /// Accept, reject, initiate, or remove device pairing.
     Pair(PairArgs),
+    /// Send a ping to a connected paired device.
+    Ping(PingArgs),
+    /// Ring a connected paired device (Find My Phone).
+    #[command(alias = "findmyphone")]
+    Ring(RingArgs),
+    /// Send a remote plugin action (MPRIS, RunCommand, Volume, SFTP, Contacts).
+    Remote(RemoteArgs),
     /// Print the running daemon's status.
     Status(StatusArgs),
     /// Install and control the per-user autostart service.
@@ -45,7 +51,7 @@ enum Command {
     /// Check for and install a newer release.
     Update(UpdateArgs),
     /// Open the Handfast window.
-    Gui,
+    Gui(GuiArgs),
     /// Print this device's identity packet and exit.
     Identity(IdentityArgs),
     /// Print the version.
@@ -53,13 +59,23 @@ enum Command {
 }
 
 #[derive(Debug, Parser)]
+#[command(group(ArgGroup::new("payload").required(true)))]
 struct ShareArgs {
     /// Device ID of the connected peer.
     #[arg(long, value_parser = parse_device_id)]
     device: DeviceId,
 
     /// Local file to send.
-    path: PathBuf,
+    #[arg(group = "payload")]
+    path: Option<PathBuf>,
+
+    /// Plain text to share to the peer's clipboard.
+    #[arg(long, group = "payload")]
+    text: Option<String>,
+
+    /// Safe http/https/mailto URL to open on the peer.
+    #[arg(long, group = "payload")]
+    url: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -72,6 +88,116 @@ struct PairArgs {
     /// Reject the pairing request from this device ID.
     #[arg(long, value_name = "DEVICE_ID", group = "answer")]
     reject: Option<String>,
+
+    /// Initiate an outbound pairing request to this connected device ID.
+    #[arg(long, value_name = "DEVICE_ID", group = "answer")]
+    request: Option<String>,
+
+    /// Unpair this device ID (or cancel a pending pairing request).
+    #[arg(long, value_name = "DEVICE_ID", group = "answer")]
+    unpair: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct PingArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+
+    /// Optional message body to include in the ping.
+    #[arg(long)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct RingArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+}
+
+#[derive(Debug, Parser, Default)]
+struct GuiArgs {
+    /// Start hidden in the system tray instead of opening the main window immediately.
+    #[arg(long, alias = "tray")]
+    minimized: bool,
+}
+
+#[derive(Debug, Parser)]
+struct RemoteArgs {
+    /// Device ID of the connected paired peer.
+    #[arg(long, value_parser = parse_device_id)]
+    device: DeviceId,
+
+    #[command(subcommand)]
+    action: RemoteCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    /// Request the peer's MPRIS player list.
+    MprisList,
+    /// Request now-playing metadata and volume for one remote MPRIS player.
+    MprisState {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+    },
+    /// Send a transport action (Play, Pause, PlayPause, Stop, Next, Previous, FastForward, Rewind).
+    MprisControl {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Wire action name.
+        #[arg(long)]
+        action: String,
+    },
+    /// Set volume (0-100) on a remote MPRIS player.
+    MprisVolume {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Volume percentage 0..=100.
+        #[arg(long)]
+        volume: u8,
+    },
+    /// Seek a remote MPRIS player by signed milliseconds.
+    MprisSeek {
+        /// Remote player name.
+        #[arg(long)]
+        player: String,
+        /// Signed seek offset in milliseconds.
+        #[arg(long, allow_hyphen_values = true)]
+        offset_ms: i64,
+    },
+    /// Run a remote command advertised by the peer.
+    Command {
+        /// Remote command key.
+        #[arg(long)]
+        key: String,
+    },
+    /// Set volume (0-100) on a remote audio sink.
+    Volume {
+        /// Remote sink name.
+        #[arg(long)]
+        sink: String,
+        /// Volume percentage 0..=100.
+        #[arg(long)]
+        volume: u8,
+    },
+    /// Mute or unmute a remote audio sink.
+    Mute {
+        /// Remote sink name.
+        #[arg(long)]
+        sink: String,
+        /// Unmute instead of mutating to muted.
+        #[arg(long)]
+        unmute: bool,
+    },
+    /// Ask the peer to start its SFTP server for browsing.
+    Sftp,
+    /// Request contact UIDs and timestamps from the peer.
+    ContactsSync,
 }
 
 #[derive(Debug, Parser)]
@@ -133,7 +259,7 @@ fn main() -> ExitCode {
     }
     let Some(command) = cli.command else {
         return match no_subcommand() {
-            NoSubcommand::Gui => run_gui(cli.data_dir, true),
+            NoSubcommand::Gui => run_gui(cli.data_dir, true, false),
             NoSubcommand::Help => print_help(),
         };
     };
@@ -157,6 +283,9 @@ fn main() -> ExitCode {
         }
         Command::Daemon(mut args) => {
             args.data_dir = cli.data_dir;
+            if args.log_file.is_some() && !args.print_identity {
+                handfast_daemon::service::hide_console_when_alone();
+            }
             if let Err(error) = init_tracing(args.log_file.as_deref()) {
                 return fail(error);
             }
@@ -170,6 +299,55 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_pair(args, data_dir)
         }
+        Command::Ping(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_plugin_action(
+                args.device,
+                PluginAction::Ping {
+                    message: args.message,
+                },
+                "ping sent",
+                data_dir,
+            )
+        }
+        Command::Ring(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            run_plugin_action(
+                args.device,
+                PluginAction::FindMyPhone,
+                "ring request sent",
+                data_dir,
+            )
+        }
+        Command::Remote(args) => {
+            let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+            let action = match args.action {
+                RemoteCommand::MprisList => PluginAction::MprisListPlayers,
+                RemoteCommand::MprisState { player } => {
+                    PluginAction::MprisRequestNowPlaying { player }
+                }
+                RemoteCommand::MprisControl { player, action } => {
+                    PluginAction::MprisControl { player, action }
+                }
+                RemoteCommand::MprisVolume { player, volume } => {
+                    PluginAction::MprisSetVolume { player, volume }
+                }
+                RemoteCommand::MprisSeek { player, offset_ms } => {
+                    PluginAction::MprisSeek { player, offset_ms }
+                }
+                RemoteCommand::Command { key } => PluginAction::RemoteCommandRun { key },
+                RemoteCommand::Volume { sink, volume } => {
+                    PluginAction::RemoteVolumeSet { name: sink, volume }
+                }
+                RemoteCommand::Mute { sink, unmute } => PluginAction::RemoteVolumeMute {
+                    name: sink,
+                    muted: !unmute,
+                },
+                RemoteCommand::Sftp => PluginAction::SftpStartBrowsing,
+                RemoteCommand::ContactsSync => PluginAction::ContactsSync,
+            };
+            run_plugin_action(args.device, action, "remote action sent", data_dir)
+        }
         Command::Status(args) => {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_status(args, data_dir)
@@ -182,18 +360,24 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
             run_update(args, data_dir)
         }
-        Command::Gui => run_gui(cli.data_dir, false),
+        Command::Gui(args) => run_gui(cli.data_dir, false, args.minimized),
     }
 }
 
-#[cfg(feature = "gui")]
-fn run_gui(data_dir: Option<PathBuf>, hide_console: bool) -> ExitCode {
+#[cfg(all(feature = "gui", not(windows)))]
+fn run_gui(data_dir: Option<PathBuf>, hide_console: bool, minimized: bool) -> ExitCode {
     let data_dir = data_dir.unwrap_or_else(default_data_dir);
-    handfast_daemon::gui::run(data_dir, hide_console)
+    handfast_daemon::gui::run_with_options(data_dir, hide_console, minimized)
+}
+
+#[cfg(all(feature = "gui", windows))]
+fn run_gui(data_dir: Option<PathBuf>, hide_console: bool, minimized: bool) -> ExitCode {
+    let data_dir = data_dir.unwrap_or_else(default_data_dir);
+    handfast_daemon::winui::launch(data_dir, hide_console, minimized)
 }
 
 #[cfg(not(feature = "gui"))]
-fn run_gui(_data_dir: Option<PathBuf>, _hide_console: bool) -> ExitCode {
+fn run_gui(_data_dir: Option<PathBuf>, _hide_console: bool, _minimized: bool) -> ExitCode {
     eprintln!("handfast: this build has no GUI; build with --features gui");
     ExitCode::from(2)
 }
@@ -249,55 +433,75 @@ async fn shutdown_signal() {
 }
 
 fn run_share(args: ShareArgs, data_dir: PathBuf) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(send_share(args, data_dir)) {
+    let device = args.device;
+    let result = if let Some(path) = args.path {
+        client
+            .share_file(&device, path)
+            .map(|bytes| println!("sent {bytes} bytes to {device}"))
+    } else if let Some(text) = args.text {
+        client
+            .plugin_action(&device, PluginAction::ShareText { text })
+            .map(|()| println!("shared text to {device}"))
+    } else if let Some(url) = args.url {
+        client
+            .plugin_action(&device, PluginAction::ShareUrl { url })
+            .map(|()| println!("shared url to {device}"))
+    } else {
+        Err(ControlError::Remote(
+            "share needs a file path, --text, or --url".to_string(),
+        ))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }
 }
 
-async fn send_share(args: ShareArgs, data_dir: PathBuf) -> Result<(), ControlError> {
-    let device = args.device;
-    let request = ControlRequest::Share {
-        device_id: device.clone(),
-        path: args.path,
+fn run_plugin_action(
+    device: DeviceId,
+    action: PluginAction,
+    label: &str,
+    data_dir: PathBuf,
+) -> ExitCode {
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
+        Err(error) => return fail(error),
     };
-    match send_request(&data_dir, &request).await? {
-        ControlResponse::Ok { bytes } => {
-            println!("sent {bytes} bytes to {device}");
-            Ok(())
+    match client.plugin_action(&device, action) {
+        Ok(()) => {
+            println!("{label} to {device}");
+            ExitCode::SUCCESS
         }
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Status { .. }
-        | ControlResponse::ShuttingDown
-        | ControlResponse::Decided => Err(ControlError::Remote(
-            "unexpected control response".to_string(),
-        )),
+        Err(error) => fail(error),
     }
 }
 
 fn run_pair(args: PairArgs, data_dir: PathBuf) -> ExitCode {
-    let (device_id, accept) = match (args.accept, args.reject) {
-        (Some(device_id), _) => (device_id, true),
-        (None, Some(device_id)) => (device_id, false),
-        (None, None) => {
-            return fail("pair needs --accept <device-id> or --reject <device-id>");
-        }
-    };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(send_pair(device_id, accept, data_dir)) {
+    let result = if let Some(device_id) = args.accept {
+        send_pair(&client, &device_id, true)
+    } else if let Some(device_id) = args.reject {
+        send_pair(&client, &device_id, false)
+    } else if let Some(device_id) = args.request {
+        parse_pair_device_id(&device_id).and_then(|id| {
+            client.pair_request(&id).map(|verification_key| {
+                format!("pairing requested for {device_id} (verification key: {verification_key})")
+            })
+        })
+    } else if let Some(device_id) = args.unpair {
+        parse_pair_device_id(&device_id)
+            .and_then(|id| client.unpair(&id).map(|()| format!("unpaired {device_id}")))
+    } else {
+        return fail("pair needs --accept, --reject, --request, or --unpair <device-id>");
+    };
+    match result {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
@@ -306,24 +510,25 @@ fn run_pair(args: PairArgs, data_dir: PathBuf) -> ExitCode {
     }
 }
 
-async fn send_pair(
-    device_id: String,
+fn parse_pair_device_id(raw: &str) -> Result<DeviceId, ControlError> {
+    DeviceId::new(raw).map_err(|_| ControlError::Remote(format!("{raw} is not a device ID")))
+}
+
+fn send_pair(
+    client: &ControlClient,
+    device_id: &str,
     accept: bool,
-    data_dir: PathBuf,
 ) -> Result<String, ControlError> {
-    let status = request_status(&data_dir).await?;
-    let Some(fingerprint) = pending_fingerprint(&status.pending_pairings, &device_id) else {
+    let id = parse_pair_device_id(device_id)?;
+    let status = client.status()?;
+    let Some(fingerprint) = pending_fingerprint(&status.pending_pairings, id.as_str()) else {
         return Err(ControlError::Remote(format!(
             "no pairing request from {device_id}"
         )));
     };
-    let request = ControlRequest::PairingDecision {
-        device_id: device_id.clone(),
-        accept,
-        fingerprint: fingerprint.to_string(),
-    };
-    let response = send_request(&data_dir, &request).await?;
-    decision_message(&device_id, accept, response)
+    client.pairing_decision(&id, accept, fingerprint)?;
+    let answer = if accept { "accepted" } else { "rejected" };
+    Ok(format!("pairing {answer} for {device_id}"))
 }
 
 /// The fingerprint of the pending row for `device_id`, so a stale command
@@ -335,57 +540,24 @@ fn pending_fingerprint<'a>(pending: &'a [PairingSummary], device_id: &str) -> Op
         .map(|pairing| pairing.fingerprint.as_str())
 }
 
-fn decision_message(
-    device_id: &str,
-    accept: bool,
-    response: ControlResponse,
-) -> Result<String, ControlError> {
-    let answer = if accept { "accepted" } else { "rejected" };
-    match response {
-        ControlResponse::Decided => Ok(format!("pairing {answer} for {device_id}")),
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Ok { .. }
-        | ControlResponse::Status { .. }
-        | ControlResponse::ShuttingDown => Err(ControlError::Remote(
-            "unexpected control response".to_string(),
-        )),
-    }
-}
-
 fn run_status(args: StatusArgs, data_dir: PathBuf) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    let client = match ControlClient::new(data_dir) {
+        Ok(client) => client,
         Err(error) => return fail(error),
     };
-    match runtime.block_on(fetch_status(args.json, data_dir)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(error),
-    }
-}
-
-async fn fetch_status(json: bool, data_dir: PathBuf) -> Result<(), ControlError> {
-    let status = request_status(&data_dir).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+    let status = match client.status() {
+        Ok(status) => status,
+        Err(error) => return fail(error),
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&status) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(error) => return fail(error),
+        }
     } else {
         print_status(&status);
     }
-    Ok(())
-}
-
-async fn request_status(data_dir: &Path) -> Result<DaemonStatus, ControlError> {
-    match send_request(data_dir, &ControlRequest::Status).await? {
-        ControlResponse::Status { status } => Ok(*status),
-        ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-        ControlResponse::Ok { .. } | ControlResponse::ShuttingDown | ControlResponse::Decided => {
-            Err(ControlError::Remote(
-                "unexpected control response".to_string(),
-            ))
-        }
-    }
+    ExitCode::SUCCESS
 }
 
 fn print_status(status: &DaemonStatus) {
@@ -419,10 +591,16 @@ fn print_status(status: &DaemonStatus) {
     }
     println!("pairing requests: {}", status.pending_pairings.len());
     for pairing in &status.pending_pairings {
-        println!(
-            "  {}  {}  {}",
-            pairing.device_id, pairing.device_name, pairing.fingerprint
-        );
+        match pairing.verification_key.as_deref() {
+            Some(key) => println!(
+                "  {}  {}  {}  key={}",
+                pairing.device_id, pairing.device_name, pairing.fingerprint, key
+            ),
+            None => println!(
+                "  {}  {}  {}",
+                pairing.device_id, pairing.device_name, pairing.fingerprint
+            ),
+        }
     }
     println!("transfers: {}", status.transfers.len());
     for transfer in &status.transfers {
@@ -450,7 +628,7 @@ fn run_service(args: ServiceArgs, data_dir: PathBuf) -> ExitCode {
         Ok(service) => service,
         Err(error) => return fail(error),
     };
-    let control = match LocalControl::new(data_dir) {
+    let control = match ControlClient::new(data_dir) {
         Ok(control) => control,
         Err(error) => return fail(error),
     };
@@ -491,7 +669,7 @@ fn run_update(args: UpdateArgs, data_dir: PathBuf) -> ExitCode {
         Ok(service) => service,
         Err(error) => return fail(error),
     };
-    let control = match LocalControl::new(data_dir) {
+    let control = match ControlClient::new(data_dir) {
         Ok(control) => control,
         Err(error) => return fail(error),
     };
@@ -608,6 +786,18 @@ mod tests {
         assert_eq!(args.reject.as_deref(), Some(DEVICE));
         assert!(args.accept.is_none());
 
+        let cli = parse(&["pair", "--request", DEVICE]).expect("--request parses");
+        let Some(Command::Pair(args)) = cli.command else {
+            panic!("expected the pair subcommand");
+        };
+        assert_eq!(args.request.as_deref(), Some(DEVICE));
+
+        let cli = parse(&["pair", "--unpair", DEVICE]).expect("--unpair parses");
+        let Some(Command::Pair(args)) = cli.command else {
+            panic!("expected the pair subcommand");
+        };
+        assert_eq!(args.unpair.as_deref(), Some(DEVICE));
+
         assert!(parse(&["pair"]).is_err(), "an answer is required");
         assert!(
             parse(&["pair", "--accept", DEVICE, "--reject", DEVICE]).is_err(),
@@ -616,17 +806,48 @@ mod tests {
     }
 
     #[test]
-    fn a_decided_response_prints_the_answer() {
-        assert_eq!(
-            decision_message(DEVICE, true, ControlResponse::Decided)
-                .expect("a decided response is a success"),
-            format!("pairing accepted for {DEVICE}")
-        );
-        assert_eq!(
-            decision_message(DEVICE, false, ControlResponse::Decided)
-                .expect("a decided response is a success"),
-            format!("pairing rejected for {DEVICE}")
-        );
+    fn share_ping_ring_and_remote_parse() {
+        let cli = parse(&["share", "--device", DEVICE, "--text", "hello"]).expect("share --text");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Share(ShareArgs {
+                text: Some(_),
+                path: None,
+                url: None,
+                ..
+            }))
+        ));
+        let cli = parse(&["share", "--device", DEVICE, "--url", "https://example.com"])
+            .expect("share --url");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Share(ShareArgs {
+                url: Some(_),
+                path: None,
+                text: None,
+                ..
+            }))
+        ));
+        assert!(parse(&["share", "--device", DEVICE]).is_err());
+
+        let cli = parse(&["ping", "--device", DEVICE, "--message", "hi"]).expect("ping");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Ping(PingArgs {
+                message: Some(_),
+                ..
+            }))
+        ));
+        let cli = parse(&["ring", "--device", DEVICE]).expect("ring");
+        assert!(matches!(cli.command, Some(Command::Ring(_))));
+        let cli = parse(&["remote", "--device", DEVICE, "mpris-list"]).expect("remote mpris-list");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Remote(RemoteArgs {
+                action: RemoteCommand::MprisList,
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -637,6 +858,7 @@ mod tests {
             device_id: device,
             device_name: "Tablet".to_string(),
             fingerprint: fingerprint.clone(),
+            verification_key: Some("1A2B3C4D".to_string()),
         }];
         assert_eq!(
             pending_fingerprint(&rows, DEVICE),
@@ -651,22 +873,23 @@ mod tests {
     }
 
     #[test]
-    fn a_pairing_error_is_relayed() {
-        let error = decision_message(
-            DEVICE,
-            true,
-            ControlResponse::Err {
-                message: format!("no pairing request from {DEVICE}"),
-            },
-        )
-        .expect_err("an error response fails");
-        assert!(error.to_string().contains("no pairing request"), "{error}");
+    fn gui_minimized_and_tray_flags_parse() {
+        let plain = parse(&["gui"]).expect("gui");
+        assert!(matches!(
+            plain.command,
+            Some(Command::Gui(GuiArgs { minimized: false }))
+        ));
 
-        let error = decision_message(DEVICE, true, ControlResponse::ShuttingDown)
-            .expect_err("an unexpected response fails");
-        assert!(
-            error.to_string().contains("unexpected control response"),
-            "{error}"
-        );
+        let min = parse(&["gui", "--minimized"]).expect("gui --minimized");
+        assert!(matches!(
+            min.command,
+            Some(Command::Gui(GuiArgs { minimized: true }))
+        ));
+
+        let tray = parse(&["gui", "--tray"]).expect("gui --tray");
+        assert!(matches!(
+            tray.command,
+            Some(Command::Gui(GuiArgs { minimized: true }))
+        ));
     }
 }

@@ -17,6 +17,14 @@ pub enum PluginError {
     /// A desktop or storage backend failed.
     #[error("backend error: {0}")]
     Backend(String),
+
+    /// The plugin does not handle this outbound action.
+    #[error("unsupported action for plugin {0}")]
+    UnsupportedAction(&'static str),
+
+    /// An outbound action carried invalid parameters.
+    #[error("invalid action: {0}")]
+    InvalidAction(String),
 }
 
 /// Errors produced by the device host.

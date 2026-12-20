@@ -517,8 +517,8 @@ async fn run_payload_case(
     let address = SocketAddr::from(([127, 0, 0, 1], sender.port()));
     let mut buffer = Vec::new();
     let (send_result, receive_result) = tokio::join!(
-        sender.accept_and_send(&payload),
-        receiver.receive(address, size as u64, &mut buffer),
+        Box::pin(sender.accept_and_send(&payload)),
+        Box::pin(receiver.receive(address, size as u64, &mut buffer)),
     );
     let send = send_result?;
     let receive = receive_result?;
@@ -640,7 +640,7 @@ async fn write_extra<W: AsyncWrite + Unpin>(
     extra: u64,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let zeros = [0u8; BUFFER_SIZE];
+    let zeros = vec![0u8; BUFFER_SIZE];
     let mut remaining = extra;
     while remaining > 0 {
         let chunk = remaining.min(BUFFER_SIZE as u64) as usize;

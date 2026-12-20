@@ -1,75 +1,136 @@
-# P1 real-client interop
+# Real-Client KDE Connect Interoperability Test Plan
 
-This is the manual exit gate for the P1 link layer. The automated tests use the
-independent testkit peer. They cannot prove that the official Android client
-and the KDE Connect desktop client accept Handfast's hello, TLS roles,
-certificate and pairing behavior. Run this checklist against real clients and
-attach the evidence to the P1 exit record.
+This document defines the manual interoperability test plan between Handfast
+(Linux and Windows hosts) and official KDE Connect peers (**KDE Connect
+Android** and **`kdeconnect-kde` Desktop**).
 
-The run is manual and is not replaced by CI. A green CI proves the testkit and
-the production code; it does not prove real-client interop.
+## Verification Boundary: Automated CI vs. Live Hardware
+
+Be explicit about what CI proves and what requires real hardware:
+
+| Layer | Automated in CI (`handfast-testkit` + workspace tests) | Live Official Clients (Android / `kdeconnect-kde`) |
+| --- | --- | --- |
+| Wire framing & `Packet.id` (integer + string) | Verified (`handfast-proto`, `handfast-testkit self-test`) | **Windows 11 x64 <-> KDE Connect Android 1.37.6 verified** (integer IDs); Linux & `kdeconnect-kde` string IDs **unverified** |
+| TLS 1.2 / 1.3, ECDSA & RSA certs, CN & pin checks | Verified (`handfast-net`, `handfast-testkit tls-self-test`) | **Windows 11 x64 <-> KDE Connect Android 1.37.6 verified** (TLS 1.2 ECDSA, cert pinning & restart reconnect); TLS 1.3 / RSA & Linux **unverified** |
+| Pairing state machine, timeout, rollback, 8-char SAS key | Verified (`handfast-net`, `handfast-daemon`) | **Windows 11 x64 <-> KDE Connect Android 1.37.6 verified** (v8 pairing & exact 8-char SAS match); Linux & `kdeconnect-kde` **unverified** |
+| Payload TLS 1.2 / 1.3, atomic save, queue cap, outbound share | Verified (`handfast-testkit payload-self-test`, `handfast-daemon` tests) | **Windows 11 x64 <-> KDE Connect Android 1.37.6 verified** (bidirectional SHA-256 file share, text & URL share); >100 MiB / multi-file batch / Linux **unverified** |
+| Plugin packet encoding/decoding & desktop adapters | Verified with mock/unit/OS tests (`handfast-plugins`, `handfast-desktop`) | **Partially verified on Windows 11 x64 <-> KDE Connect Android 1.37.6** (see [Recorded Live Hardware Runs](#recorded-live-hardware-runs) and [docs/PARITY.md](PARITY.md)); Linux & `kdeconnect-kde` **unverified** |
+
+A green CI run proves Handfast's codec, TLS roles, pairing state machine,
+payload mover, and local desktop adapters against the independent
+`handfast-testkit` peer. It does **not** prove end-to-end interoperability with
+real Android or `kdeconnect-kde` binaries. Run the checklists below on physical
+hardware before declaring full release interoperability across all platforms.
+
+## Recorded Live Hardware Runs
+
+### Windows 11 x64 <-> Official KDE Connect Android `1.37.6`
+
+Verified live over LAN (including with a simultaneous VPN virtual interface
+active alongside private Ethernet):
+
+- **Discovery & stable TLS 1.2 session**: Directed subnet UDP broadcast reached
+  Android within <1 s; TLS 1.2 (`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`)
+  completed and persisted cleanly across daemon restart via `state.db` with
+  zero re-pairing prompt. Suppressing outbound UDP broadcasts while
+  `active_links() > 0` eliminated 65-second replacement reconnects from Android's
+  `LanLinkProvider` and sustained uninterrupted multi-minute uptime on a single
+  socket.
+- **Protocol v8 Pairing & 8-char SAS**: Outbound pairing produced a
+  character-for-character matching 8-character uppercase hex `verificationKey`
+  on both Windows and Android.
+- **Bidirectional Ping & FindMyPhone / FindThisDevice**: Windows -> Android ping
+  notification and alarm ring (`handfast ring`), plus Android -> Windows ping
+  and ring delivering native Windows 11 Action Center Toasts via WinRT
+  `ToastNotificationManager`.
+- **Bidirectional File, Text & URL Share**: Windows -> Android (46 B & 256 KiB)
+  and Android -> Windows (66 B) TLS payload transfers (`1739..1764`) matched
+  bit-for-bit on SHA-256; Windows -> Android URL share opened in the Android
+  browser; Android -> Windows text share applied to the Win32 clipboard with
+  bodies redacted from logs.
+- **Clipboard, Battery, Connectivity, Mousepad & Remote Actions**: Phone ->
+  Windows clipboard sync (log-redacted), phone battery updates (with
+  battery-less desktop omitting outbound `-1%`), dual-SIM cellular connectivity
+  reports, live touchpad cursor movement via Win32 `SendInput`,
+  `remote mpris-list` round-trip, and `remote sftp` (Android SFTP server started
+  on port 1739 with verified `SSH-2.0-APACHE-SSHD` banner and redacted
+  credentials).
+- **Still unverified on live hardware**: Linux host adapters, `kdeconnect-kde`
+  desktop (TLS 1.3 & string `Packet.id`), >100 MiB and multi-file batch share,
+  reject/unpair/changed-cert flows on hardware, notifications reply/dismiss,
+  SMS, RunCommand, Lock trigger (intentionally skipped to preserve desktop
+  session), and remaining desktop-to-desktop plugins.
 
 ## Prerequisites
 
-- A Linux host for `handfast` and, optionally, the KDE Connect desktop client.
-  The Windows build has the same link code but no desktop backend.
-- An Android phone with the official KDE Connect app on the same LAN.
-- A firewall that allows UDP 1716 and TCP 1716-1764 between the peers.
-- A disposable state directory. Do not test against a real profile.
-- `tcpdump` or Wireshark on the Handfast host for failure capture.
+- **Handfast host**: Linux (Wayland or X11) and/or Windows 11.
+  - Linux desktop adapters use standard desktop tools (`wl-copy`/`wl-paste` or
+    `xclip`, `notify-send`/`gdbus`, `xdg-open`, `systemd-inhibit`, `loginctl`,
+    `ydotool`/`xdotool`, `playerctl`, `pactl`, `/sys/class/power_supply`).
+  - Windows desktop adapters use native Win32/WinRT APIs for battery,
+    clipboard, toast notifications, `http`/`https` URL opening, screensaver
+    inhibit, workstation lock, and pointer/keyboard input (`SendInput`). Media
+    (MPRIS) and system volume control are Linux-only.
+- **Official peers on the same LAN / VLAN**:
+  - An Android device running the official **KDE Connect** app.
+  - A Linux desktop running official **`kdeconnect-kde`** (`kdeconnectd` and
+    KDE Connect Settings / `kdeconnect-cli`).
+  - Optionally a second peer to exercise multi-device discovery while one link
+    is already active.
+- **Disposable state and incoming directories** (never test against a real user
+  profile or real `Downloads` folder).
+- **Packet capture** (`tcpdump` on Linux or Wireshark/Npcap on Windows) for
+  failure diagnostics.
 
-Open the ports on the Handfast host. For `ufw`:
+### Firewall Rules
+
+Allow UDP 1716 (discovery) and TCP 1716-1764 (control link 1716-1764, payload
+transfers 1739-1764) on private/LAN networks:
+
+Linux (`ufw`):
 
 ```sh
 sudo ufw allow 1716/udp
 sudo ufw allow 1716:1764/tcp
 ```
 
-On Windows, allow `handfast.exe` on private networks for UDP 1716 and TCP
-1716-1764.
+Windows (elevated PowerShell, private network profile only):
 
-## Installed build
-
-A package installs the same binary, so the run below works without a build step.
-Use the installed path in place of `./target/release/handfast`:
-
-- Debian 12: `sudo apt install ./handfast_<version>_debian12_amd64.deb` installs
-  `/usr/bin/handfast` and the unit at
-  `/usr/lib/systemd/user/handfast.service`.
-- Ubuntu 24.04: `sudo apt install ./handfast_<version>_ubuntu24.04_amd64.deb`
-  installs the same files.
-- Arch Linux: `sudo pacman -U handfast-bin-<version>-1-x86_64.pkg.tar.zst`
-  installs the same two files.
-- Windows 11: the MSI installs `%LOCALAPPDATA%\Handfast\handfast.exe` and keeps
-  state in `%LOCALAPPDATA%\handfast`.
-
-`handfast service install` registers the unit or logon task for the installed
-binary. On Windows, uninstall a 0.2.0 MSI once before installing 0.3.0; the two
-scopes share an `UpgradeCode` and Windows Installer cannot replace a per-machine
-product from a per-user package. See [RELEASING.md](RELEASING.md).
-
-## Build and start
-
-```sh
-cargo build --release -p handfast-daemon
-mkdir -p /tmp/handfast-interop
-RUST_LOG=debug ./target/release/handfast daemon --data-dir /tmp/handfast-interop
+```powershell
+netsh advfirewall firewall add rule name="Handfast (UDP 1716)" dir=in action=allow program="C:\Users\<you>\AppData\Local\Handfast\handfast.exe" protocol=UDP localport=1716 profile=private enable=yes
+netsh advfirewall firewall add rule name="Handfast (TCP 1716-1764)" dir=in action=allow program="C:\Users\<you>\AppData\Local\Handfast\handfast.exe" protocol=TCP localport=1716-1764 profile=private enable=yes
 ```
 
-`RUST_LOG=debug` shows the link handshake, the negotiated TLS version and the
-pairing outcome. The daemon writes logs to stderr and the state to
-`/tmp/handfast-interop/state.db`.
+## Build and Start
 
-Read the local identity before starting, or in a second terminal:
+Linux:
+
+```sh
+cargo build --release -p handfast-daemon --features gui
+mkdir -p /tmp/handfast-interop /tmp/handfast-interop-incoming
+RUST_LOG=debug ./target/release/handfast daemon \
+  --data-dir /tmp/handfast-interop \
+  --incoming-dir /tmp/handfast-interop-incoming
+```
+
+Windows (PowerShell):
+
+```powershell
+cargo build --release -p handfast-daemon --features gui
+New-Item -ItemType Directory -Force "$env:TEMP\handfast-interop", "$env:TEMP\handfast-interop-incoming" | Out-Null
+$env:RUST_LOG = "debug"
+.\target\release\handfast.exe daemon `
+  --data-dir "$env:TEMP\handfast-interop" `
+  --incoming-dir "$env:TEMP\handfast-interop-incoming"
+```
+
+Inspect the local identity in a second terminal:
 
 ```sh
 ./target/release/handfast identity --data-dir /tmp/handfast-interop
 ```
 
-The printed packet has the device ID in `body.deviceId` and the advertised TCP
-port in `body.tcpPort`. The certificate CN equals that device ID.
-
-The startup log prints the local certificate fingerprint:
+Confirm startup logs show:
 
 ```text
 INFO TLS identity loaded fingerprint=<64 lowercase hex characters>
@@ -77,250 +138,167 @@ INFO TCP listener bound tcp_port=1716
 INFO discovery listening address=0.0.0.0:1716
 ```
 
-The fingerprint is public. The private key never appears in a log.
+The fingerprint is public. Private keys must never appear in logs.
 
-## Expected identity, certificate and pairing behavior
+## 1. Discovery, Wire Framing, TLS, and Pairing
 
-| Step | Expected Handfast behavior | Expected peer behavior |
+### Expected Behavior Matrix
+
+| Check | Expected Handfast behavior | Expected official peer behavior |
 | --- | --- | --- |
-| Discovery | Logs `discovered device` and persists a `devices_v1` record with the announced name and type. | The peer lists the Handfast device within one announce interval. |
-| Android link | Accepts or dials, completes the plaintext hello and TLS. The debug log shows `TLS handshake complete version=Some(TLSv1_2)`. | The official Android app caps TLS at 1.2 through `SSLContext("TLSv1.2")`. |
-| Desktop link | The same handshake with `version=Some(TLSv1_3)` when the desktop client offers 1.3. | KDE Connect desktop shows the device as reachable. |
-| Certificate CN | Parses one peer certificate, requires exactly one CN and requires CN equal to the peer device ID. | The peer validates the Handfast certificate against its stored or first-seen pin. |
-| Pairing request | Prints `Pairing request from <name> (<device ID>)` and the 64-character fingerprint, then waits up to 30 s for an answer from the terminal, the window or `handfast pair`. | The peer shows its own pairing request or waits for Handfast. |
-| Accept | On `y`, the window's Accept button or `handfast pair --accept <id>`, writes the pin, sends `kdeconnect.pair` with `pair: true`, creates the session and runs `on_connect`. The log shows `pairing pin written` and `pairing accepted`. | The peer marks Handfast as paired. A ping from either side arrives. |
-| Reject | On `n`, Enter, the window's Reject button, `handfast pair --reject <id>` or the timeout, sends `kdeconnect.pair` with `pair: false` and writes no pin. | The peer shows the pairing as rejected. |
-| Restart | Reuses the same certificate and fingerprint. The log shows the same `TLS identity loaded` fingerprint. | The paired peer reconnects without a new pairing prompt. |
-| Unpair from the peer | Receives `pair: false`, clears the stored pin and the manager pin, stops the session and runs `on_disconnect`. | The peer shows Handfast as unpaired. |
-| Changed certificate | A pinned peer with a different certificate is rejected before any packet, and the pin stays. | The peer cannot force an unpair by reconnecting with a new certificate. |
-| Unpaired traffic | A ping or plugin packet from an unpaired peer is dropped before the daemon. Only `kdeconnect.pair` is accepted. | The peer cannot reach a plugin before pairing. |
+| Single-device discovery | Sends UDP identity announcements to subnet directed broadcasts + `255.255.255.255:1716`; logs `discovered device` and persists `devices_v1`. | Peer lists Handfast within one announce interval. |
+| Multi-device discovery while connected | Pauses outbound UDP broadcasts while `active_links() > 0` because KDE Connect Android's `LanLinkProvider` dials a replacement TLS link on every received UDP broadcast (which would tear down active sessions and in-flight transfers). Still listens on UDP `1716` (`discovery.recv()`) and dials newly announcing peers immediately. | A second phone/desktop joining the LAN broadcasts its own UDP identity announcement, which Handfast receives and dials while keeping the first peer's session intact. |
+| `Packet.id` interop | Stamps positive monotonic Unix-ms integer IDs; accepts both integer IDs (`kdeconnect-android`) and numeric string IDs (`kdeconnect-kde` `QString`). | Both Android and `kdeconnect-kde` parse every Handfast packet without JSON errors. |
+| Android TLS link | Completes plaintext identity hello + TLS with `version=Some(TLSv1_2)`. | Official Android app caps TLS at 1.2. |
+| Desktop TLS link | Completes plaintext identity hello + TLS with `version=Some(TLSv1_3)` (or 1.2 if configured) for both ECDSA and RSA certificates. | `kdeconnectd` shows Handfast as reachable. |
+| Certificate CN validation | Requires exactly one CN matching `body.deviceId`. | Peer validates Handfast's certificate CN and pin. |
+| Pairing & 8-char SAS `verificationKey` | Displays peer name, device ID, 64-hex certificate fingerprint, and the 8-character uppercase hex `verificationKey` (`SHA-256(max(spkiA, spkiB) || min(spkiA, spkiB) || timestamp)` in v8; timestamp omitted in v7). Waits up to 30 s. | Official Android and `kdeconnect-kde` show the **exact same** 8-character verification key. |
+| Accept | Writes durable pin, sends `kdeconnect.pair` (`pair: true`), starts plugin session, runs `on_connect`. | Peer marks Handfast paired. |
+| Reject | Sends `kdeconnect.pair` (`pair: false`), writes no pin. | Peer reports pairing rejected. |
+| Restart | Reuses the persisted certificate (`TLS identity loaded` fingerprint unchanged). | Paired peer reconnects automatically without re-pairing. |
+| Unpair (from either side) | Clears stored pin and manager pin, sends `pair: false`, stops session, runs `on_disconnect`. | Peer marks Handfast unpaired; subsequent traffic is blocked until re-paired. |
+| Changed certificate | Rejects connection from a pinned device presenting a different cert and **retains** the existing pin. | Attacker/reinstalled peer cannot silently replace a pin. |
+| Unpaired traffic | Drops all non-`kdeconnect.pair` packets before plugin dispatch. | Unpaired peer cannot trigger any plugin. |
 
-## Android checklist
+### Step-by-Step Link & Pairing Checklist
 
-1. Start `handfast daemon` with `RUST_LOG=debug` and a fresh `--data-dir`.
-2. Open KDE Connect on the phone. Confirm the Handfast device appears.
-3. Confirm the Handfast log shows `discovered device` for the phone and the
-   `devices_v1` record is created.
-4. On the phone, open the Handfast device and request pairing.
-5. Confirm the Handfast prompt shows the phone name, the phone device ID and a
-   64-character fingerprint.
-6. Confirm the phone certificate CN equals the phone device ID. The phone
-   device ID is in its KDE Connect settings.
-7. Answer the prompt. Type `y` and press Enter in the daemon's terminal, click
-   Accept in `handfast gui`, or run
-   `handfast pair --accept <phone device ID>`. A daemon started by the logon
-   task or the systemd unit has no terminal, so use the window or the command.
-   `handfast status` lists the pending request with the name, device ID and
-   fingerprint.
-8. Confirm the phone shows Handfast as paired and a ping from the phone reaches
-   the Handfast log as `plugin events` with `Ping`.
-9. Confirm the Handfast debug log shows `version=Some(TLSv1_2)` for this link.
-10. Stop and restart `handfast daemon` with the same `--data-dir`. Confirm the
-    fingerprint is unchanged and the phone reconnects without a new prompt.
-11. Send a ping from Handfast by using a paired peer action if the peer UI
-    offers one, or confirm the phone receives the session's `on_connect`
-    packets if the plugin emits any.
+1. **Android discovery & pairing**:
+   - Start `handfast daemon` with `RUST_LOG=debug` and a fresh `--data-dir`.
+   - Open KDE Connect on Android and verify Handfast appears.
+   - Request pairing from Android.
+   - Verify the Handfast prompt (`handfast status`, `handfast gui`, or daemon
+     terminal) shows the Android name, device ID, 64-hex fingerprint, and an
+     8-character `verificationKey` matching the key displayed on Android.
+   - Accept via `y`, `handfast gui`, or `handfast pair --accept <device-id>`.
+   - Verify debug log shows `version=Some(TLSv1_2)` and `pairing accepted`.
+2. **`kdeconnect-kde` Desktop discovery & pairing**:
+   - Keep Android connected and start `kdeconnectd` on a Linux peer (or test in
+     a separate run).
+   - Verify `kdeconnect-cli -l` / KDE Connect Settings discovers Handfast (either
+     via its own startup broadcast, which Handfast dials immediately while
+     keeping Android connected, or in a separate run).
+   - Request pairing from `kdeconnect-kde` (or initiate from Handfast via
+     `handfast pair --request <device-id>` or the **Pair** button in
+     `handfast gui`), compare the 8-character verification key, and accept.
+   - Verify debug log shows `version=Some(TLSv1_3)` (when offered) and no
+     `Packet.id` parse warnings on `kdeconnect-kde`'s string-encoded packet IDs.
+3. **Restart persistence**:
+   - Stop `handfast daemon` (`handfast service stop` or `Ctrl+C`) and restart
+     with the same `--data-dir`.
+   - Confirm `TLS identity loaded` prints the exact same fingerprint and both
+     peers reconnect without a new pairing prompt.
+4. **Reject, unpair, and pin protection**:
+   - With a fresh `--data-dir`, request pairing from a peer and reject it;
+     confirm no pin is stored.
+   - Pair again, then unpair from the peer (and repeat initiating unpair from
+     Handfast with `handfast pair --unpair <device-id>` or GUI **Unpair**);
+     confirm both sides clear the pin and stop the session.
+   - Re-pair, reset the peer's app data (new cert, same device ID if possible)
+     and reconnect; confirm Handfast refuses the link without clearing the pin.
 
-## Desktop checklist
+## 2. Share and File Transfer
 
-1. Start `handfast daemon` with `RUST_LOG=debug`.
-2. Start `kdeconnectd` on the desktop, or open the KDE Connect settings app.
-3. Confirm each client sees the other.
-4. Request pairing from the KDE Connect desktop device page.
-5. Confirm the Handfast prompt shows the desktop name, device ID and
-   fingerprint, and that the desktop certificate CN equals its device ID.
-6. Accept on Handfast from the terminal, the window or
-   `handfast pair --accept <device ID>`. Confirm the desktop shows Handfast as
-   paired and that `version=Some(TLSv1_3)` appears when the desktop offers TLS
-   1.3.
-7. Restart Handfast and confirm the desktop reconnects with the same
-   fingerprint and no new prompt.
-8. If the desktop presents an RSA certificate, confirm the handshake still
-   completes. The testkit proves the RSA path; this step checks a real peer.
+Run with explicit `--data-dir` and disposable `--incoming-dir` (or use
+`scripts/interop-share.sh` / `scripts/interop-share.ps1`).
 
-## Reject and unpair checks
+### Inbound from Android & `kdeconnect-kde`
 
-1. Start with a fresh state directory. Request pairing from the peer.
-2. Answer `n` in the terminal or run `handfast pair --reject <device ID>`.
-   Confirm the peer shows rejection and the Handfast log shows `pairing
-   rejected`. There is no pin in the state file.
-3. Pair again and accept. Confirm the peer is paired.
-4. Unpair from the peer. Confirm the Handfast log shows the link close and the
-   session stop, and that a later pairing request prompts again.
-5. Reconnect with the old pin and a changed certificate if the peer allows it.
-   Confirm Handfast rejects the link and keeps the pin.
+1. **Single file**: Share a photo/document to Handfast. Confirm it appears in
+   `--incoming-dir` with its original name, exact SHA-256 checksum, and no
+   `.part` file remaining in `.handfast-tmp`.
+2. **Duplicate filename**: Share a file with the same name again. Confirm the
+   second file gets a ` (1)` suffix without overwriting the first.
+3. **Empty file**: Share a 0-byte file. Confirm a 0-byte file is committed with
+   no payload TCP connection.
+4. **Large file (>100 MiB)**: Share a >100 MiB file. Confirm periodic
+   `ShareProgress` events, completion within timeouts (Handfast's 8 s payload
+   handshake/I/O timeouts stay inside Android's 10 s payload socket timeout),
+   and matching checksum.
+5. **Multi-file batch**: Share 3+ files in one batch (testing same-millisecond
+   packet arrival and eager queued connects). Confirm all files arrive in order
+   with no dropped files and no `.part` leftovers.
+6. **Cancelled transfer**: Start a large file transfer and cancel it mid-flight
+   on the sender. Confirm `.handfast-tmp` is cleaned up and `ShareFailed` is
+   logged.
+7. **Text share**: Share plain text. Confirm it lands on the local clipboard
+   (Linux Wayland/X11 or Windows Win32 clipboard) and that **the text body never
+   appears in `RUST_LOG=debug` logs** (length only).
+8. **URL share**: Share an `https://` URL. Confirm the default browser opens it
+   (Linux `xdg-open` or Windows `ShellExecuteW`) and the URL body is redacted
+   from logs.
+9. **Unsafe URL rejection**: Attempt to share a `file://` or `javascript:` URL
+   (or send via testkit). Confirm Handfast drops it and launches nothing.
 
-## Failure capture
+### Outbound from Handfast
 
-Capture all of the following for a failed step:
+1. Run `handfast share --device <peer-id> --data-dir <dir> <path>` with a
+   regular file. Confirm exit code `0`, `sent <n> bytes to <peer-id>`, and
+   exact byte match on Android / `kdeconnect-kde`.
+2. Run `handfast share --device <peer-id> --data-dir <dir> --text "hello"` and
+   `--url "https://example.com"`. Confirm clipboard/browser receives them on
+   the peer and unsafe `file://` URLs are rejected.
+3. Run `handfast share` with a 0-byte file. Confirm peer creates an empty file
+   and Handfast binds no payload listener.
+4. Run `handfast share` with a directory or missing path. Confirm exit code `1`
+   and no `kdeconnect.share.request` packet sent.
+5. On Unix, run `handfast share` as a different local user. Confirm peer
+   credential check rejects the control connection.
 
-- The full `handfast daemon` stderr with `RUST_LOG=debug`. Do not truncate the first
-  handshake lines.
-- The peer logs. Android: `adb logcat -d | grep -i kdeconnect > android.log`.
-  Desktop: `journalctl --user -u kdeconnectd -b > kdeconnectd.log` or run
-  `kdeconnectd` in a terminal with
-  `QT_LOGGING_RULES="kdeconnect.*=true"`.
-- A packet capture. On the Handfast host:
-  `sudo tcpdump -i any -s 0 -w handfast-p1.pcap 'udp port 1716 or tcp portrange 1716-1764'`.
-- The local identity packet from `handfast identity`.
-- The peer device ID, peer certificate CN and the fingerprint shown in the
-  Handfast prompt.
-- The Handfast version or commit SHA, the peer app version and the OS versions.
+## 3. Plugin Interoperability Matrix (Linux & Windows)
 
-The state file contains the private key. Do not attach `state.db` to an issue.
-The identity packet, fingerprints and packet capture are enough for the link
-diagnosis. If the state file is needed, copy it to a private location and
-redact the `identity_v1` key material.
+Test each plugin against official Android and/or `kdeconnect-kde` peers. Verify
+expected platform availability:
 
-## Exit criteria
+| Plugin | Packet Types | Linux Check | Windows Check |
+| --- | --- | --- | --- |
+| **Ping** | `kdeconnect.ping` | Send ping from phone -> Handfast logs `Ping` event and displays a desktop notification (`notify-send`). Send outbound ping via `handfast ping --device <id> --message hi` or GUI **Ping** -> phone notifies. | Same as Linux (inbound ping displays a native Windows 11 Toast notification). |
+| **Battery** | `kdeconnect.battery` | Connect on laptop -> phone shows Linux battery % and charging state; phone battery updates appear in Handfast (battery-less desktops omit outbound `kdeconnect.battery` so Android does not show `-1%`). | Connect on Windows laptop -> `GetSystemPowerStatus` reports % and charging state; desktops without a battery omit outbound `kdeconnect.battery` while still receiving phone battery updates. |
+| **Clipboard** | `kdeconnect.clipboard`, `kdeconnect.clipboard.connect` | Copy text on phone -> appears in `wl-paste`/`xclip`; copy on Linux -> syncs to phone. Verify log redacts content. | Copy text on phone -> appears in Windows clipboard (`CF_UNICODETEXT`); copy on Windows -> syncs to phone. Verify log redacts content. |
+| **Notifications** | `kdeconnect.notification`, `kdeconnect.notification.request` | Trigger notification on phone -> desktop notification shown (`notify-send`); dismiss on phone -> closed via `gdbus`. | Trigger notification on phone -> Windows toast appears; dismiss on phone -> removed from Action Center (`ToastNotificationManager.History.Remove`). |
+| **Remote Input / Mousepad** | `kdeconnect.mousepad.request`, `kdeconnect.mousepad.keyboardstate`, `kdeconnect.mousepad.echo` | Use Android Remote Input: move cursor, single/double/right/middle click, drag, vertical/horizontal scroll, type Unicode text, press Enter/Backspace/Arrows/Ctrl+C (`ydotool`/`xdotool`). | Same gestures using native Win32 `SendInput`. Confirm mouse movement, clicks, scroll, special keys, and Unicode text work without UAC elevation on standard desktop windows. |
+| **Lock Device** | `kdeconnect.lock`, `kdeconnect.lock.request` | Trigger Lock from phone -> locks session via `loginctl`. | Trigger Lock from phone -> locks workstation via `LockWorkStation`. |
+| **Screensaver Inhibit** | Connection state (no packet type) | While paired/connected, verify `systemd-inhibit` holds idle inhibitor and releases cleanly on disconnect. | While paired/connected, verify `SetThreadExecutionState` prevents display/system sleep and restores `ES_CONTINUOUS` on disconnect. |
+| **MPRIS / Media Control** | `kdeconnect.mpris`, `kdeconnect.mpris.request` | Start a media player supporting MPRIS (`playerctl`). Control play/pause, next/prev, seek, and volume from Android. | N/A on Windows (not advertised; no native SMTC backend yet). |
+| **System Volume** | `kdeconnect.systemvolume`, `kdeconnect.systemvolume.request` | Adjust volume and mute sinks from Android (`pactl` on PulseAudio/PipeWire). | N/A on Windows (not advertised; no native WASAPI backend yet). |
+| **RunCommand** | `kdeconnect.runcommand`, `kdeconnect.runcommand.request` | Configure an explicit command entry in `plugins.toml` (`[runcommand]`). Verify Android lists it with `canAddCommand: false` and executing it runs the allowlisted command only. | Same as Linux (configure Windows executable in `plugins.toml`). |
+| **Contacts** | `kdeconnect.contacts.request_all_uids_timestamps`, `kdeconnect.contacts.request_vcards_by_uid`, `kdeconnect.contacts.response_*` | Run `handfast remote --device <id> contacts-sync` to pull contacts from Android (works out of the box with no local directory). Optionally configure `[contacts] directory = "/path/to/vcards"` in `plugins.toml` to serve local vCards (symlinks rejected). | Same as Linux (phone->desktop sync built-in; optional `[contacts] directory` for serving local vCards). |
+| **Telephony / SMS** | `kdeconnect.telephony`, `kdeconnect.sms.*` | Receive call event from Android -> Handfast logs call state; request SMS conversations/messages from Android -> verify responses decode cleanly. Optional local ModemManager backend only when `[mmtelephony] enabled = true` in `plugins.toml`. | Receive call/SMS events from Android (no local ModemManager backend on Windows). |
+| **SFTP (Client)** | `kdeconnect.sftp`, `kdeconnect.sftp.request` | Run `handfast remote --device <id> sftp` (with Android SFTP plugin enabled) -> verify Handfast receives host/port/user/password/path (`kdeconnect.sftp`, password redacted in logs). Inbound `sftp.request` from a peer is answered honestly with `serverRunning: false` (no local desktop SFTP server wired). | Same as Linux (client request only). |
+| **Find My Phone** | `kdeconnect.findmyphone.request` | Run `handfast ring --device <id>` or click **Ring** in `handfast gui` -> phone rings. | Same as Linux. |
 
-The P1 real-client gate passes when:
+## Failure Capture
 
-- The Android client completes discovery, TLS 1.2, pairing acceptance, ping and
-  restart reuse.
-- The desktop client completes discovery, TLS 1.3, pairing acceptance, ping and
-  restart reuse.
-- Reject writes no pin and unpair clears it.
-- A changed certificate is rejected without clearing the pin.
-- The captured logs show the negotiated TLS version and the three-way device ID
-  correlation for each link.
+Attach all of the following to any interoperability bug report:
 
-Until this run passes, P1 is not done even when every CI check is green.
+1. Full `handfast daemon` stderr with `RUST_LOG=debug` (do not truncate startup
+   or handshake lines).
+2. Peer logs:
+   - Android: `adb logcat -d | grep -i kdeconnect > android.log`
+   - `kdeconnect-kde`: `journalctl --user -u kdeconnectd -b > kdeconnectd.log`
+     (or run `QT_LOGGING_RULES="kdeconnect.*=true" kdeconnectd`).
+3. Packet capture covering UDP 1716 and TCP 1716-1764:
+   `sudo tcpdump -i any -s 0 -w handfast-interop.pcap 'udp port 1716 or tcp portrange 1716-1764'`.
+4. Output of `handfast identity --data-dir <dir>` and `handfast status --json --data-dir <dir>`.
+5. Peer device ID, peer certificate CN, displayed 8-character `verificationKey`,
+   and 64-character certificate fingerprint.
+6. Handfast version/commit SHA, Android KDE Connect app version, `kdeconnect-kde`
+   version, and host OS version.
 
-## Share and file transfer
+**Never attach `state.db`** — it contains the device TLS private key.
 
-This is the P1 share exit gate. CI proves the parser, the save policy and the
-independent testkit payload peer. It cannot prove that the official clients
-accept Handfast's share packets and payload TLS. The run is manual and is not
-replaced by CI.
+## Release Interop Exit Criteria
 
-### Prerequisites
+Manual interoperability verification passes only when **all** of the following
+are recorded against live official clients on Linux and Windows:
 
-- A paired Android phone and a paired KDE Connect desktop client. The link
-  checklist above must pass first.
-- TCP 1716-1764 open on the Handfast host. The control link uses 1716-1764 and
-  the payload uses 1739-1764 inside that range. The firewall rules above cover
-  it.
-- A fresh `--data-dir` and a disposable `--incoming-dir`. Do not point
-  `--incoming-dir` at a real download directory.
-- `tcpdump` on the Handfast host for failure capture:
-
-```sh
-sudo tcpdump -i any -s 0 -w share.pcap 'tcp portrange 1716-1764'
-```
-
-Start the daemon with both directories set:
-
-```sh
-RUST_LOG=debug ./target/release/handfast daemon \
-  --data-dir /tmp/handfast-share \
-  --incoming-dir /tmp/handfast-share-incoming
-```
-
-The incoming directory defaults to `$XDG_DOWNLOAD_DIR/Handfast`, falling back to
-`~/Downloads/Handfast`, on Unix, and to `%USERPROFILE%\Downloads\Handfast` on
-Windows. The daemon creates `<incoming-dir>/.handfast-tmp` for partial files and
-sweeps only that directory.
-
-### Android to Handfast
-
-1. Share a photo to Handfast. Confirm the log shows `share.request`, the
-   filename, the declared size and the payload port. Confirm the file appears in
-   the incoming directory with the original name and no `.part` file remains.
-2. Share text. When the daemon composes a clipboard adapter, confirm the text is
-   on the desktop clipboard. Without one, confirm the warning and the `ShareText`
-   event. Confirm the log line does not contain the text body.
-3. Share an `https` URL. When the daemon composes a shell adapter, confirm the
-   browser opens it. Without one, confirm the warning and the `ShareUrl` event.
-   Confirm the log line does not contain the URL body.
-4. Share a `file://` URL if the app allows it. Confirm Handfast drops it with a
-   log line and opens nothing.
-5. Share an empty file. Confirm a zero-byte file appears and no payload
-   connection is made.
-6. Share a file larger than 100 MiB. Confirm progress and a complete file.
-7. Cancel a transfer from the phone. Confirm the `.part` file is deleted and a
-   `ShareFailed` event is logged.
-8. Share two files at once. Confirm both arrive, the second gets a suffix if the
-   names collide, and no file is partial.
-9. Confirm the payload TLS version in the log is TLS 1.2 for Android. Confirm
-   Handfast's payload handshake and idle timeouts are 8 s, inside Android's 10 s
-   payload socket timeout.
-
-### Desktop to Handfast
-
-1. Share a file from the KDE Connect desktop client. Confirm the same behavior
-   as the Android photo step.
-2. Share text and an `https` URL. Confirm the same behavior as the Android text
-   and URL steps, including the adapter fallback.
-3. Confirm the payload TLS version is TLS 1.3 when the desktop offers it.
-4. Send a large first file and a second file queued behind it. Confirm the
-   second payload connection is established early, both files arrive in order,
-   and no file is partial.
-
-### Handfast to a real client
-
-1. Start `handfast daemon` with the same `--data-dir`.
-2. Run
-   `handfast share --device <peer-id> --data-dir /tmp/handfast-share /path/to/file`.
-3. Confirm the phone or desktop receives the file and `handfast share` exits
-   zero.
-4. Run `handfast share --data-dir /tmp/handfast-share` with a zero-byte file.
-   Confirm the peer creates an empty file and Handfast binds no payload port.
-5. Run `handfast share --data-dir /tmp/handfast-share` with a directory or a
-   special file. Confirm it exits non-zero and sends no packet.
-6. Run `handfast share --data-dir /tmp/handfast-share` as a different local user
-   on Unix. Confirm the peer credential check rejects it.
-
-### Expected logs and events
-
-| Action | Expected Handfast log | Expected event |
-| --- | --- | --- |
-| File share | `share.request` with the filename, declared size and payload port | `ShareProgress`, then `ShareCompleted` with the final path and byte count |
-| Text share | The text length, never the body | `ShareText` |
-| URL share | The URL length, never the body | `ShareUrl` |
-| Unsupported URL scheme | The scheme and a drop reason | None |
-| Empty file | `share.request` with the filename and no payload port | `ShareCompleted` with 0 bytes |
-| Cancelled or truncated transfer | The payload error and its reason | `ShareFailed`, no file left |
-| Batch | The file count and total declared size | `ShareBatch` |
-
-The daemon logs every text-bearing event, including `Clipboard`, `ShareText` and
-`ShareUrl`, by type and length. A log line that contains the text or the URL
-body fails the step. Progress events are best effort and may be dropped.
-Completion and failure events are not.
-
-### Failure capture
-
-Capture all of the following for a failed step:
-
-- The full `handfast daemon` stderr with `RUST_LOG=debug`.
-- Android: `adb logcat -d | grep -i kdeconnect > android.log`.
-- Desktop: `journalctl --user -u kdeconnectd -b > kdeconnectd.log` or a
-  `kdeconnectd` terminal with `QT_LOGGING_RULES="kdeconnect.*=true"`.
-- The packet capture from the prerequisite command.
-- The peer device ID and the payload certificate fingerprint.
-- The Handfast commit SHA, the peer app version and the OS versions.
-
-Do not attach `state.db`. It contains the private key.
-
-### Exit criteria
-
-The P1 share gate passes when:
-
-- Android and the desktop complete file and empty-file inbound shares.
-- Text and URL inbound shares reach the clipboard and the browser when those
-  adapters are present, and log the warning plus `ShareText` or `ShareUrl` when
-  an adapter is absent.
-- A large file completes with no partial file.
-- A cancelled or truncated transfer leaves no file.
-- An unpaired peer cannot share.
-- A payload connection with a wrong certificate is rejected.
-- The payload TLS version is 1.2 for Android and 1.3 for the desktop when
-  offered.
-- `handfast share` completes the outbound file, empty-file and invalid-path checks
-  against both clients.
-- A full share channel or session queue closes the link and reports a failure
-  rather than hanging the peer.
-- The Windows incoming and state-file ACLs are verified or recorded as the
-  remaining P1 release blocker.
-
-Until this run passes, P1 is not done even when every CI check is green.
+- Official Android app completes discovery, TLS 1.2 handshake, 8-character SAS
+  pairing, restart reconnect, bidirectional unpair, ping, battery, clipboard,
+  notifications, file/empty-file/>100 MiB/multi-file batch/text/URL share,
+  remote input, lock, screensaver inhibit, and outbound `handfast share`.
+- Official `kdeconnect-kde` desktop completes discovery (including while a first
+  peer is connected), TLS 1.3 handshake, `Packet.id` string interop, 8-character
+  SAS pairing, restart reconnect, and bidirectional file/text/URL share.
+- Sensitive payloads (`Clipboard`, `ShareText`, `ShareUrl`) never appear in
+  `RUST_LOG=debug` logs.
+- Unsafe URL schemes (`file://`, `javascript:`), unpaired plugin packets, and
+  changed certificates on pinned devices are all rejected.

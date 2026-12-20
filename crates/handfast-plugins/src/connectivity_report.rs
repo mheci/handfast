@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    ConnectivityTelemetry, DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError,
+    PluginEvent, PluginFactory, PluginMeta, PluginOutput, SignalSubscription,
 };
 
 use crate::roster;
@@ -66,13 +66,15 @@ fn parse(packet: &Packet) -> Option<ConnectivityReport> {
 
 /// Parses connectivity reports and logs a summary.
 #[derive(Debug, Default)]
-pub struct ConnectivityReportPlugin;
+pub struct ConnectivityReportPlugin {
+    last_report: Option<ConnectivityTelemetry>,
+}
 
 impl ConnectivityReportPlugin {
     /// Create a connectivity report plugin.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { last_report: None }
     }
 }
 
@@ -80,15 +82,6 @@ impl ConnectivityReportPlugin {
 impl Plugin for ConnectivityReportPlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::CONNECTIVITY_REPORT
-    }
-
-    async fn on_connect(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-    ) -> Result<PluginOutput, PluginError> {
-        let request = Packet::empty(types::CONNECTIVITY_REPORT_REQUEST)
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-        Ok(PluginOutput::new().with_packet(request))
     }
 
     async fn on_packet(
@@ -100,15 +93,40 @@ impl Plugin for ConnectivityReportPlugin {
             return Ok(PluginOutput::new());
         }
         match parse(packet) {
-            Some(report) => Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Info,
-                message: report.summary(),
-            })),
+            Some(report) => {
+                let summary = report.summary();
+                let subscriptions = report
+                    .subscriptions
+                    .into_iter()
+                    .map(|(slot_id, sub)| SignalSubscription {
+                        slot_id,
+                        network_type: sub.network_type,
+                        signal_strength: sub.strength,
+                    })
+                    .collect();
+                self.last_report = Some(ConnectivityTelemetry { subscriptions });
+                Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: summary,
+                }))
+            }
             None => Ok(PluginOutput::new().with_event(PluginEvent::Log {
                 level: LogLevel::Warn,
                 message: "discarding malformed connectivity report".to_string(),
             })),
         }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.last_report = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.connectivity.clone_from(&self.last_report);
     }
 }
 
@@ -221,7 +239,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_connect_requests_a_report() {
+    async fn on_connect_emits_no_packet_because_peer_pushes_report() {
         let mock = MockDesktop::new();
         let desktop = mock.desktop();
         let device = device();
@@ -234,9 +252,7 @@ mod tests {
             .on_connect(&mut ctx)
             .await
             .unwrap();
-        assert_eq!(output.packets.len(), 1);
-        assert_eq!(output.packets[0].ptype, types::CONNECTIVITY_REPORT_REQUEST);
-        assert!(output.packets[0].body.is_empty());
+        assert!(output.packets.is_empty());
         assert!(output.events.is_empty());
     }
 

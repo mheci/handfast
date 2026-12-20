@@ -1,0 +1,1097 @@
+//! C-ABI JSON-RPC bridge for the native Windows WinUI 3 desktop client.
+//!
+//! Exports [`handfast_ffi_call`] and [`handfast_ffi_free`] from
+//! `handfast_daemon.dll` so `Handfast.WinUI.exe` reuses 100% of our audited
+//! Rust control-plane client ([`ControlClient`]), `gui.toml` preferences
+//! ([`GuiPrefs`]), bounded `handfast.log` tailer ([`read_log_tail`]), background
+//! autostart/firewall manager ([`Service`]), SHA-256 + Authenticode updater
+//! ([`Updater`]),procedural `.ico` encoder, and Win32 system tray /
+//! single-instance wakeup ([`TrayHandle`], [`GuiSingleInstance`]).
+//!
+//! Safety invariants:
+//! - Panics are caught at the C-ABI boundary via [`std::panic::catch_unwind`]
+//!   and converted into `{ "ok": false, "error": "..." }` JSON envelopes.
+//! - Response buffers are allocated as `Box<[u8]>` inside Rust and freed
+//!   exclusively by [`handfast_ffi_free`], avoiding any cross-DLL CRT heap
+//!   mismatch under `+crt-static`.
+//! - [`handfast_ffi_free`] volatile-zeroizes every response buffer before
+//!   deallocation so ephemeral `SftpCredentials` bytes never linger in heap
+//!   pages.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use handfast_proto::DeviceId;
+use handfast_runtime::PluginAction;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::control::{ControlClient, ControlError, ControlPool, SaveConfigRequest};
+use crate::default_data_dir;
+use crate::icon::{self, ICO_SIZES};
+use crate::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
+use crate::prefs::GuiPrefs;
+use crate::service::{
+    default_log_path, firewall_instructions, firewall_rules_present, Service, SystemCommands,
+};
+use crate::tray::{GuiSingleInstance, SingleInstanceStatus, TrayEvent, TrayHandle, TraySnapshot};
+use crate::update::{Authenticode, GitHub, Updater};
+
+/// Execute a UTF-8 JSON bridge request (`req_ptr..req_ptr + req_len`) and
+/// return a Rust-allocated UTF-8 JSON response buffer of length `*out_len`.
+///
+/// # Safety
+///
+/// - When `req_len > 0`, `req_ptr` must reference `req_len` readable bytes.
+/// - `out_len` must be a valid writable pointer to a `usize`.
+/// - Any non-null pointer returned MUST be released by passing it with
+///   `*out_len` to [`handfast_ffi_free`].
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn handfast_ffi_call(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Checked `out_len` is non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if req_len > 0 && req_ptr.is_null() {
+            return serialize_error("null request pointer with non-zero length");
+        }
+        // SAFETY: When `req_len == 0`, use `&[]` without dereferencing `req_ptr`;
+        // otherwise `req_ptr` is non-null and valid for `req_len` bytes per contract.
+        let req_bytes: &[u8] = if req_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(req_ptr, req_len) }
+        };
+        bridge_call_json(req_bytes)
+    }));
+
+    let bytes = match outcome {
+        Ok(resp) => resp,
+        Err(_) => serialize_error("internal panic caught at handfast_ffi_call boundary"),
+    };
+
+    into_ffi_buffer(bytes, out_len)
+}
+
+/// Volatile-zeroize and release a buffer previously returned by [`handfast_ffi_call`].
+///
+/// # Safety
+///
+/// `ptr` and `len` must either be `(null, _)` / `(_, 0)` or match a single
+/// live allocation returned by [`handfast_ffi_call`] that has not yet been freed.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn handfast_ffi_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Volatile-zeroize before deallocating so any serialized secret
+    // (such as on-demand SFTP credentials) is scrubbed from memory.
+    for offset in 0..len {
+        unsafe {
+            std::ptr::write_volatile(ptr.add(offset), 0u8);
+        }
+    }
+    // SAFETY: Reconstructs the exact `Box<[u8]>` produced by `into_ffi_buffer`.
+    unsafe {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice_ptr));
+    }
+}
+
+#[allow(unsafe_code)]
+fn into_ffi_buffer(bytes: Vec<u8>, out_len: *mut usize) -> *mut u8 {
+    let boxed: Box<[u8]> = if bytes.is_empty() {
+        b"{\"ok\":false,\"error\":\"empty bridge response\"}"
+            .to_vec()
+            .into_boxed_slice()
+    } else {
+        bytes.into_boxed_slice()
+    };
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8;
+    // SAFETY: Caller verified `out_len` is non-null.
+    unsafe {
+        *out_len = len;
+    }
+    raw
+}
+
+// ---------------------------------------------------------------------------
+// JSON Request / Response Schema
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct DataDirHeader {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+}
+
+/// Tagged bridge operation dispatched from `Handfast.WinUI.exe` (or Rust tests).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BridgeOp {
+    /// Poll enriched [`crate::control::GuiSnapshot`] (with automatic fallback to legacy `Status`).
+    GuiSnapshot,
+    /// Start the local daemon (via installed autostart service or detached portable spawn).
+    StartDaemon,
+    /// Gracefully stop the running daemon.
+    StopDaemon,
+    /// Stop the running daemon and immediately start a fresh instance.
+    RestartDaemon,
+    /// Send an outbound protocol v8 pairing request and return the 8-char SAS key.
+    PairRequest {
+        /// Target connected unpaired device ID.
+        device_id: String,
+    },
+    /// Accept or reject an incoming pairing prompt.
+    PairingDecision {
+        /// Peer device ID.
+        device_id: String,
+        /// `true` to accept and pin certificate, `false` to reject.
+        accept: bool,
+        /// Observed 64-hex SHA-256 certificate fingerprint.
+        fingerprint: String,
+    },
+    /// Unpair a paired device or cancel an open pairing prompt.
+    Unpair {
+        /// Target device ID.
+        device_id: String,
+    },
+    /// Dispatch a typed [`PluginAction`] to a connected paired device.
+    PluginAction {
+        /// Target device ID.
+        device_id: String,
+        /// Typed action payload.
+        action: PluginAction,
+    },
+    /// Stream a local file to a connected paired device (`300s` timeout).
+    ShareFile {
+        /// Target device ID.
+        device_id: String,
+        /// Local file path.
+        path: PathBuf,
+    },
+    /// Set or clear (`None`) a global default plugin inclusion override.
+    SetGlobalPluginEnabled {
+        /// Canonical plugin name.
+        plugin: String,
+        /// `Some(true)`, `Some(false)`, or `None` to reset to host default.
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Set or clear (`None`) a per-device plugin inclusion override.
+    SetDevicePluginEnabled {
+        /// Target paired device ID.
+        device_id: String,
+        /// Canonical plugin name.
+        plugin: String,
+        /// `Some(true)`, `Some(false)`, or `None` to inherit global default.
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    /// Atomically validate and persist `plugins.toml` + `state.db` settings.
+    SaveConfig {
+        /// Configuration payload.
+        config: SaveConfigRequest,
+    },
+    /// Fetch on-demand ephemeral SFTP session credentials for an active device.
+    GetSftpCredentials {
+        /// Target connected device ID.
+        device_id: String,
+    },
+    /// Load `<data_dir>/gui.toml` preferences (falling back to defaults if absent/corrupt).
+    LoadGuiPrefs,
+    /// Atomically save `<data_dir>/gui.toml` preferences.
+    SaveGuiPrefs {
+        /// Preferences payload.
+        prefs: GuiPrefs,
+    },
+    /// Read the bounded trailing window of `<data_dir>/handfast.log`.
+    ReadLogTail {
+        /// Maximum trailing bytes to inspect (`65536` default).
+        #[serde(default)]
+        max_bytes: Option<u64>,
+        /// Maximum trailing lines to return (`400` default).
+        #[serde(default)]
+        max_lines: Option<usize>,
+    },
+    /// Query logon autostart installation, daemon state, and firewall rule presence.
+    QueryService,
+    /// Install and start the per-user logon autostart task/unit.
+    InstallService,
+    /// Uninstall the per-user logon autostart task/unit.
+    UninstallService,
+    /// Check GitHub Releases for a newer Handfast version.
+    CheckUpdates,
+    /// Download, verify (SHA-256 + Authenticode), and install the latest release.
+    ApplyUpdate,
+    /// Acquire the per-`data_dir` single-instance GUI lock, or signal the primary window.
+    SingleInstanceAcquire,
+    /// Start the native Win32 system tray icon and popup menu thread.
+    TrayStart {
+        /// Initial tray state snapshot.
+        snapshot: TraySnapshot,
+    },
+    /// Push an updated [`TraySnapshot`] to the active system tray thread.
+    TrayUpdate {
+        /// Updated tray state snapshot.
+        snapshot: TraySnapshot,
+    },
+    /// Drain all queued system-tray and single-instance wakeup events without blocking.
+    TrayDrainEvents,
+    /// Shut down the system-tray thread and remove the notification-area icon (`NIM_DELETE`).
+    TrayShutdown,
+    /// Write the multi-size (`16`, `32`, `48`, `256`) Handfast brand `.ico` file to `path`.
+    WriteBrandIco {
+        /// Destination `.ico` file path.
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct FfiLogEntry {
+    timestamp: String,
+    level: &'static str,
+    target: String,
+    message: String,
+    raw: String,
+}
+
+/// Safe Rust entrypoint underlying [`handfast_ffi_call`].
+///
+/// Accepts raw UTF-8 JSON bytes and always returns a valid UTF-8 JSON object:
+/// `{ "ok": true, "data": { ... } }` or `{ "ok": false, "error": "..." }`.
+#[must_use]
+pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
+    let header: DataDirHeader = match serde_json::from_slice(req_bytes) {
+        Ok(h) => h,
+        Err(error) => return serialize_error(&format!("invalid JSON request: {error}")),
+    };
+    let op: BridgeOp = match serde_json::from_slice(req_bytes) {
+        Ok(op) => op,
+        Err(error) => return serialize_error(&format!("invalid bridge operation: {error}")),
+    };
+    let data_dir = header
+        .data_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_data_dir);
+
+    match execute_op(&data_dir, op) {
+        Ok(data) => serde_json::to_vec(&json!({
+            "ok": true,
+            "data": data,
+        }))
+        .unwrap_or_else(|e| serialize_error(&format!("response serialization failed: {e}"))),
+        Err(message) => serialize_error(&message),
+    }
+}
+
+fn serialize_error(message: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "ok": false,
+        "error": message,
+    }))
+    .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"bridge serialization error\"}".to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Tray / Single-Instance registry
+// ---------------------------------------------------------------------------
+
+struct TrayBridgeState {
+    single_instance: Option<GuiSingleInstance>,
+    wake_tx: mpsc::Sender<TrayEvent>,
+    wake_rx: mpsc::Receiver<TrayEvent>,
+    tray: Option<TrayHandle>,
+    tray_rx: Option<mpsc::Receiver<TrayEvent>>,
+}
+
+impl TrayBridgeState {
+    fn new() -> Self {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        Self {
+            single_instance: None,
+            wake_tx,
+            wake_rx,
+            tray: None,
+            tray_rx: None,
+        }
+    }
+}
+
+fn tray_registry() -> &'static Mutex<HashMap<PathBuf, TrayBridgeState>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, TrayBridgeState>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_dir_key(data_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(data_dir).unwrap_or_else(|_| {
+        std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    })
+}
+
+/// Resolve the path to the Rust `handfast(.exe)` daemon/CLI executable even when
+/// `handfast_daemon.dll` is loaded inside `Handfast.WinUI.exe`.
+fn resolve_daemon_exe() -> io::Result<PathBuf> {
+    if let Some(override_exe) = std::env::var_os("HANDFAST_DAEMON_EXE") {
+        let candidate = PathBuf::from(override_exe);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    let current = std::env::current_exe()?;
+    let bin_name = format!("handfast{}", std::env::consts::EXE_SUFFIX);
+    if current
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&bin_name))
+    {
+        return Ok(current);
+    }
+
+    if let Some(dir) = current.parent() {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if let Some(parent) = dir.parent() {
+            let parent_bin = parent.join(&bin_name);
+            if parent_bin.is_file() {
+                return Ok(parent_bin);
+            }
+        }
+        for ancestor in dir.ancestors().take(8) {
+            let rel = ancestor.join("target").join("release").join(&bin_name);
+            if rel.is_file() {
+                return Ok(rel);
+            }
+            let dbg = ancestor.join("target").join("debug").join(&bin_name);
+            if dbg.is_file() {
+                return Ok(dbg);
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+fn parse_device_id(raw: &str) -> Result<DeviceId, String> {
+    DeviceId::new(raw.trim()).map_err(|e| format!("invalid device ID '{raw}': {e}"))
+}
+
+fn checkout_control(data_dir: &Path) -> Result<crate::control::PooledControl, String> {
+    ControlPool::checkout(data_dir)
+        .map_err(|e| format!("cannot initialize local control client: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Operation Dispatcher
+// ---------------------------------------------------------------------------
+
+fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Value, String> {
+    match op {
+        BridgeOp::GuiSnapshot => {
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            match control.gui_snapshot_with_fallback() {
+                Ok(result) => Ok(json!({
+                    "daemon_state": "running",
+                    "error": null,
+                    "snapshot": result.snapshot,
+                    "legacy_fallback": result.legacy_fallback,
+                })),
+                Err(ControlError::NotRunning) => Ok(json!({
+                    "daemon_state": "stopped",
+                    "error": null,
+                    "snapshot": null,
+                    "legacy_fallback": false,
+                })),
+                Err(error) => Ok(json!({
+                    "daemon_state": "unreachable",
+                    "error": error.to_string(),
+                    "snapshot": null,
+                    "legacy_fallback": false,
+                })),
+            }
+        }
+
+        BridgeOp::StartDaemon => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            service
+                .start_or_spawn_detached(control)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "started": true }))
+        }
+
+        BridgeOp::StopDaemon => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            service.stop(control).map_err(|e| e.to_string())?;
+            Ok(json!({ "stopped": true }))
+        }
+
+        BridgeOp::RestartDaemon => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let _ = service.stop(control);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(control.status(), Err(ControlError::NotRunning)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            service
+                .start_or_spawn_detached(control)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "restarted": true }))
+        }
+
+        BridgeOp::PairRequest { device_id } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            let key = pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .pair_request(&id)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "verification_key": key }))
+        }
+
+        BridgeOp::PairingDecision {
+            device_id,
+            accept,
+            fingerprint,
+        } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .pairing_decision(&id, accept, &fingerprint)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "decided": true }))
+        }
+
+        BridgeOp::Unpair { device_id } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .unpair(&id)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "unpaired": true }))
+        }
+
+        BridgeOp::PluginAction { device_id, action } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .plugin_action(&id, action)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "dispatched": true }))
+        }
+
+        BridgeOp::ShareFile { device_id, path } => {
+            let id = parse_device_id(&device_id)?;
+            // Dedicated client so large file transfers never contend with pooled RPCs.
+            let client = ControlClient::new(data_dir.to_path_buf())
+                .map_err(|e| format!("cannot initialize share client: {e}"))?;
+            let bytes = client.share_file(&id, path).map_err(|e| e.to_string())?;
+            Ok(json!({ "bytes": bytes }))
+        }
+
+        BridgeOp::SetGlobalPluginEnabled { plugin, enabled } => {
+            let pooled = checkout_control(data_dir)?;
+            pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .set_global_plugin_enabled(&plugin, enabled)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "updated": true }))
+        }
+
+        BridgeOp::SetDevicePluginEnabled {
+            device_id,
+            plugin,
+            enabled,
+        } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .set_device_plugin_enabled(&id, &plugin, enabled)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "updated": true }))
+        }
+
+        BridgeOp::SaveConfig { config } => {
+            let pooled = checkout_control(data_dir)?;
+            let restart_required = pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .save_config(config)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "restart_required": restart_required }))
+        }
+
+        BridgeOp::GetSftpCredentials { device_id } => {
+            let id = parse_device_id(&device_id)?;
+            let pooled = checkout_control(data_dir)?;
+            let credentials = pooled
+                .client()
+                .map_err(|e| e.to_string())?
+                .get_sftp_credentials(&id)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "credentials": credentials }))
+        }
+
+        BridgeOp::LoadGuiPrefs => {
+            let (prefs, warning) = GuiPrefs::load_or_default(data_dir);
+            Ok(json!({
+                "prefs": prefs,
+                "warning": warning,
+            }))
+        }
+
+        BridgeOp::SaveGuiPrefs { prefs } => {
+            prefs.save(data_dir).map_err(|e| e.to_string())?;
+            Ok(json!({ "saved": true }))
+        }
+
+        BridgeOp::ReadLogTail {
+            max_bytes,
+            max_lines,
+        } => {
+            let log_path = default_log_path(data_dir);
+            let bytes_cap = max_bytes
+                .unwrap_or(MAX_TAIL_BYTES)
+                .clamp(1024, 4 * 1024 * 1024);
+            let lines_cap = max_lines.unwrap_or(MAX_TAIL_LINES).clamp(1, 5000);
+            let snap = read_log_tail(&log_path, bytes_cap, lines_cap).map_err(|e| e.to_string())?;
+            let entries: Vec<FfiLogEntry> = snap
+                .entries
+                .into_iter()
+                .map(|e| FfiLogEntry {
+                    timestamp: e.timestamp.unwrap_or_default(),
+                    level: match e.level {
+                        Some(LogEntryLevel::Error) => "ERROR",
+                        Some(LogEntryLevel::Warn) => "WARN",
+                        Some(LogEntryLevel::Info) => "INFO",
+                        Some(LogEntryLevel::Debug) => "DEBUG",
+                        Some(LogEntryLevel::Trace) => "TRACE",
+                        None => "OTHER",
+                    },
+                    target: String::new(),
+                    message: e.message,
+                    raw: e.raw,
+                })
+                .collect();
+            Ok(json!({
+                "exists": snap.exists,
+                "file_size": snap.file_len,
+                "file_len": snap.file_len,
+                "path": log_path.display().to_string(),
+                "truncated": snap.truncated_bytes || snap.truncated_lines,
+                "truncated_bytes": snap.truncated_bytes,
+                "truncated_lines": snap.truncated_lines,
+                "entries": entries,
+                "read_error": snap.read_error,
+            }))
+        }
+
+        BridgeOp::QueryService => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe.clone(), data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let status = service.status(control);
+            let firewall_ok = firewall_rules_present(&SystemCommands);
+            let firewall_cmds = firewall_instructions(&exe);
+            let summary = status.to_string();
+            Ok(json!({
+                "installed": status.installed,
+                "running": status.running,
+                "pid": status.pid,
+                "uptime_secs": status.uptime_secs,
+                "summary": summary,
+                "firewall_ok": firewall_ok,
+                "firewall_commands": firewall_cmds,
+            }))
+        }
+
+        BridgeOp::InstallService => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let notes = service.install(control).map_err(|e| e.to_string())?;
+            Ok(json!({ "notes": notes }))
+        }
+
+        BridgeOp::UninstallService => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            service.uninstall().map_err(|e| e.to_string())?;
+            Ok(json!({ "removed": true }))
+        }
+
+        BridgeOp::CheckUpdates => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let source = GitHub::new();
+            let verifier = Authenticode;
+            let updater = Updater::new(&source, &verifier, control, &service);
+            let check = updater.check().map_err(|e| e.to_string())?;
+            Ok(json!({
+                "current": check.current.to_string(),
+                "latest": check.latest.to_string(),
+                "asset": check.asset.clone(),
+                "update_available": check.update_available(),
+                "summary": check.to_string(),
+            }))
+        }
+
+        BridgeOp::ApplyUpdate => {
+            let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
+            let log = default_log_path(data_dir);
+            let service = Service::new(exe.clone(), data_dir.to_path_buf(), log, &SystemCommands)
+                .map_err(|e| e.to_string())?;
+            let pooled = checkout_control(data_dir)?;
+            let control = pooled.client().map_err(|e| e.to_string())?;
+            let source = GitHub::new();
+            let verifier = Authenticode;
+            let updater = Updater::new(&source, &verifier, control, &service);
+            let applied = updater.apply(&exe).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "version": applied.version.to_string(),
+                "asset": applied.asset.clone(),
+                "restarted": applied.restarted,
+                "summary": applied.to_string(),
+            }))
+        }
+
+        BridgeOp::SingleInstanceAcquire => {
+            let key = normalize_dir_key(data_dir);
+            let mut reg = tray_registry()
+                .lock()
+                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+            let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
+            if entry.single_instance.is_some() {
+                return Ok(json!({ "is_primary": true }));
+            }
+            match GuiSingleInstance::acquire_or_signal(data_dir).map_err(|e| e.to_string())? {
+                SingleInstanceStatus::Primary(guard) => {
+                    let _ = guard.spawn_wake_listener(entry.wake_tx.clone(), Arc::new(|| {}));
+                    entry.single_instance = Some(guard);
+                    Ok(json!({ "is_primary": true }))
+                }
+                SingleInstanceStatus::SignaledExisting => Ok(json!({ "is_primary": false })),
+            }
+        }
+
+        BridgeOp::TrayStart { snapshot } => {
+            if !TrayHandle::is_supported() {
+                return Ok(json!({ "supported": false }));
+            }
+            let key = normalize_dir_key(data_dir);
+            let mut reg = tray_registry()
+                .lock()
+                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+            let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
+            if let Some(existing) = &entry.tray {
+                existing.update(snapshot);
+                return Ok(json!({ "supported": true }));
+            }
+            let (handle, rx) =
+                TrayHandle::spawn(snapshot, Arc::new(|| {})).map_err(|e| e.to_string())?;
+            entry.tray = Some(handle);
+            entry.tray_rx = Some(rx);
+            Ok(json!({ "supported": true }))
+        }
+
+        BridgeOp::TrayUpdate { snapshot } => {
+            let key = normalize_dir_key(data_dir);
+            let reg = tray_registry()
+                .lock()
+                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+            let updated = if let Some(entry) = reg.get(&key) {
+                if let Some(tray) = &entry.tray {
+                    tray.update(snapshot);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(json!({ "updated": updated }))
+        }
+
+        BridgeOp::TrayDrainEvents => {
+            let key = normalize_dir_key(data_dir);
+            let reg = tray_registry()
+                .lock()
+                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+            let mut events = Vec::new();
+            if let Some(entry) = reg.get(&key) {
+                while let Ok(ev) = entry.wake_rx.try_recv() {
+                    events.push(ev);
+                }
+                if let Some(rx) = &entry.tray_rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        events.push(ev);
+                    }
+                }
+            }
+            Ok(json!({ "events": events }))
+        }
+
+        BridgeOp::TrayShutdown => {
+            let key = normalize_dir_key(data_dir);
+            let mut reg = tray_registry()
+                .lock()
+                .map_err(|_| "tray registry mutex poisoned".to_string())?;
+            if let Some(mut entry) = reg.remove(&key) {
+                if let Some(mut tray) = entry.tray.take() {
+                    tray.shutdown();
+                }
+                drop(entry.single_instance.take());
+            }
+            Ok(json!({ "stopped": true }))
+        }
+
+        BridgeOp::WriteBrandIco { path } => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let bytes = icon::encode_ico(ICO_SIZES);
+            let len = bytes.len();
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            Ok(json!({ "bytes": len }))
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+mod tests {
+    use super::*;
+
+    fn call_c_abi(req: &Value) -> Value {
+        let input = serde_json::to_vec(req).expect("serialize req");
+        let mut out_len: usize = 0;
+        let ptr = unsafe { handfast_ffi_call(input.as_ptr(), input.len(), &mut out_len) };
+        assert!(!ptr.is_null());
+        assert!(out_len > 0);
+        let slice = unsafe { std::slice::from_raw_parts(ptr, out_len) };
+        let parsed: Value = serde_json::from_slice(slice).expect("valid JSON response");
+        unsafe {
+            handfast_ffi_free(ptr, out_len);
+        }
+        parsed
+    }
+
+    #[test]
+    fn c_abi_prefs_logs_ico_and_stopped_snapshot_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+
+        // 1. Default GUI prefs load & custom prefs save
+        let loaded = call_c_abi(&json!({
+            "op": "load_gui_prefs",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["data"]["prefs"]["theme"], "dark");
+        assert_eq!(loaded["data"]["prefs"]["close_to_tray"], true);
+
+        let saved = call_c_abi(&json!({
+            "op": "save_gui_prefs",
+            "data_dir": data_dir,
+            "prefs": {
+                "theme": "light",
+                "close_to_tray": false,
+                "start_minimized": true,
+                "auto_start_daemon": true,
+                "desktop_alerts": false,
+                "poll_ms_visible": 750,
+                "poll_ms_hidden": 4000,
+                "touchpad_sensitivity": 2.5
+            }
+        }));
+        assert_eq!(saved["ok"], true);
+
+        let reloaded = call_c_abi(&json!({
+            "op": "load_gui_prefs",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(reloaded["data"]["prefs"]["theme"], "light");
+        assert_eq!(reloaded["data"]["prefs"]["start_minimized"], true);
+
+        // 2. Log tail read with uppercase C#-compatible level tags
+        std::fs::write(
+            dir.path().join("handfast.log"),
+            b"2026-12-19T22:00:00.000Z  INFO listening on 1716\n2026-12-19T22:00:01.000Z  WARN retry\nuntagged\n",
+        )
+        .expect("write log");
+        let tail = call_c_abi(&json!({
+            "op": "read_log_tail",
+            "data_dir": data_dir,
+            "max_bytes": 65536,
+            "max_lines": 400
+        }));
+        assert_eq!(tail["ok"], true);
+        assert_eq!(tail["data"]["entries"][0]["level"], "INFO");
+        assert_eq!(tail["data"]["entries"][1]["level"], "WARN");
+        assert_eq!(tail["data"]["entries"][2]["level"], "OTHER");
+
+        // 3. Stopped daemon snapshot reports `"stopped"` cleanly without error
+        let snap = call_c_abi(&json!({
+            "op": "gui_snapshot",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["data"]["daemon_state"], "stopped");
+
+        // 4. Brand `.ico` export
+        let ico_path = dir.path().join("assets").join("handfast.ico");
+        let ico_res = call_c_abi(&json!({
+            "op": "write_brand_ico",
+            "data_dir": data_dir,
+            "path": ico_path,
+        }));
+        assert_eq!(ico_res["ok"], true);
+        assert!(ico_path.is_file());
+        assert!(ico_res["data"]["bytes"].as_u64().unwrap() > 1024);
+    }
+
+    #[test]
+    fn c_abi_single_instance_and_malformed_requests_are_handled_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().display().to_string();
+
+        let acq = call_c_abi(&json!({
+            "op": "single_instance_acquire",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(acq["ok"], true);
+        assert_eq!(acq["data"]["is_primary"], true);
+
+        let drained = call_c_abi(&json!({
+            "op": "tray_drain_events",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(drained["ok"], true);
+        assert_eq!(drained["data"]["events"], json!([]));
+
+        let shut = call_c_abi(&json!({
+            "op": "tray_shutdown",
+            "data_dir": data_dir,
+        }));
+        assert_eq!(shut["ok"], true);
+
+        // Malformed JSON or unknown op returns `{ "ok": false, "error": "..." }` cleanly.
+        let bad = call_c_abi(&json!({ "op": "non_existent_operation" }));
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Null/empty guard checks.
+        let mut len = 99usize;
+        let null_out = unsafe { handfast_ffi_call(std::ptr::null(), 0, std::ptr::null_mut()) };
+        assert!(null_out.is_null());
+        let empty_in = unsafe { handfast_ffi_call(std::ptr::null(), 0, &mut len) };
+        assert!(!empty_in.is_null());
+        unsafe {
+            handfast_ffi_free(empty_in, len);
+            handfast_ffi_free(std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
+    fn tray_event_json_matches_winui_kind_schema() {
+        let ev = TrayEvent::AcceptPairing {
+            device_id: "0123456789abcdef0123456789abcdef".to_string(),
+            fingerprint: "ab".repeat(32),
+        };
+        let v = serde_json::to_value(&ev).expect("serialize TrayEvent");
+        assert_eq!(v["kind"], "accept_pairing");
+        assert_eq!(v["device_id"], "0123456789abcdef0123456789abcdef");
+
+        let show = serde_json::to_value(TrayEvent::ShowWindow).expect("serialize ShowWindow");
+        assert_eq!(show["kind"], "show_window");
+    }
+
+    #[test]
+    fn all_winui_csharp_plugin_actions_and_dtos_deserialize_identically() {
+        let dev = "0123456789abcdef0123456789abcdef";
+        let actions = vec![
+            json!({ "Ping": { "message": null } }),
+            json!({ "Ping": { "message": "hello" } }),
+            json!("FindMyPhone"),
+            json!({ "ShareText": { "text": "clip" } }),
+            json!({ "ShareUrl": { "url": "https://kde.org" } }),
+            json!("MprisListPlayers"),
+            json!({ "MprisRequestNowPlaying": { "player": "Spotify" } }),
+            json!({ "MprisControl": { "player": "Spotify", "action": "PlayPause" } }),
+            json!({ "MprisSetVolume": { "player": "Spotify", "volume": 75 } }),
+            json!({ "MprisSeek": { "player": "Spotify", "offset_ms": -10000 } }),
+            json!({ "RemoteCommandRun": { "key": "lock" } }),
+            json!("RemoteCommandsList"),
+            json!("RemoteVolumeRequestSinks"),
+            json!({ "RemoteVolumeSet": { "name": "Speaker", "volume": 60 } }),
+            json!({ "RemoteVolumeMute": { "name": "Speaker", "muted": true } }),
+            json!("SmsRequestConversations"),
+            json!({
+                "SmsRequestConversation": {
+                    "thread_id": 42,
+                    "range_start_timestamp_ms": null,
+                    "number_to_request": 50
+                }
+            }),
+            json!({
+                "SmsSend": {
+                    "addresses": ["+15551234567"],
+                    "message_body": "On my way",
+                    "sub_id": 1
+                }
+            }),
+            json!({
+                "SmsRequestAttachment": {
+                    "part_id": 9,
+                    "unique_identifier": "IMG_001.jpg"
+                }
+            }),
+            json!("SftpStartBrowsing"),
+            json!({ "NotificationDismiss": { "id": "n1" } }),
+            json!({ "NotificationReply": { "request_reply_id": "r1", "message": "Thanks!" } }),
+            json!({ "NotificationAction": { "key": "n1", "action": "Mark Read" } }),
+            json!("NotificationRequestActive"),
+            json!("ContactsSync"),
+            json!({ "RemoteMove": { "dx": 12, "dy": -5 } }),
+            json!({ "RemoteClick": { "button": "Single" } }),
+            json!({ "RemoteClick": { "button": "Double" } }),
+            json!({ "RemoteClick": { "button": "Middle" } }),
+            json!({ "RemoteClick": { "button": "Right" } }),
+            json!({ "RemoteClick": { "button": "Press" } }),
+            json!({ "RemoteClick": { "button": "Release" } }),
+            json!({ "RemoteScroll": { "dx": 0, "dy": -3 } }),
+            json!({
+                "RemoteKeyPress": {
+                    "key": "",
+                    "special_key": 12,
+                    "shift": false,
+                    "ctrl": true,
+                    "alt": false,
+                    "super_key": false
+                }
+            }),
+            json!({ "RemoteLock": { "lock": true } }),
+            json!({ "PresenterPointer": { "dx_milli": 125, "dy_milli": -80 } }),
+            json!("PresenterStop"),
+        ];
+
+        for action_val in actions {
+            let envelope = json!({
+                "op": "plugin_action",
+                "device_id": dev,
+                "action": action_val,
+            });
+            let bytes = serde_json::to_vec(&envelope).expect("encode");
+            let parsed: BridgeOp = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse {envelope}: {e}"));
+            assert!(matches!(parsed, BridgeOp::PluginAction { .. }));
+        }
+
+        // Verify TraySnapshotDto, SaveConfigRequest, and PascalCase/snake_case aliases
+        for icon_state in [
+            "connected",
+            "idle",
+            "attention",
+            "stopped",
+            "Connected",
+            "Idle",
+        ] {
+            let tray_req = json!({
+                "op": "tray_update",
+                "snapshot": {
+                    "icon_state": icon_state,
+                    "daemon_running": true,
+                    "window_visible": true,
+                    "connected_count": 1,
+                    "devices": [{
+                        "device_id": dev,
+                        "name": "Redmi Note 12",
+                        "paired": true,
+                        "connected": true,
+                        "battery_charge": 37,
+                        "battery_charging": false
+                    }],
+                    "pending_pairings": [],
+                    "incoming_dir": "C:\\Users\\me\\Downloads\\Handfast"
+                }
+            });
+            let parsed: BridgeOp =
+                serde_json::from_value(tray_req).expect("TraySnapshotDto matches");
+            assert!(matches!(parsed, BridgeOp::TrayUpdate { .. }));
+        }
+
+        let save_cfg = json!({
+            "op": "save_config",
+            "config": {
+                "device_name": "Workstation",
+                "incoming_dir": "C:\\Incoming",
+                "run_commands": [{ "key": "lock", "name": "Lock", "command": "rundll32.exe" }],
+                "send_notifications_apps": ["Outlook"],
+                "contacts_directory": null,
+                "mmtelephony_enabled": false
+            }
+        });
+        let parsed_cfg: BridgeOp =
+            serde_json::from_value(save_cfg).expect("SaveConfigRequest matches");
+        assert!(matches!(parsed_cfg, BridgeOp::SaveConfig { .. }));
+    }
+}

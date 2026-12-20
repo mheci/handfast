@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use handfast_proto::DeviceId;
-
-use crate::control::{send_request, ControlError, ControlRequest, ControlResponse, DaemonStatus};
+use crate::control::{ControlClient, ControlError, DaemonStatus};
 
 /// The Task Scheduler task name.
 pub const TASK_NAME: &str = "Handfast";
+
+/// Per-user Windows logon registry key for system tray autostart.
+pub const RUN_REGISTRY_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// The systemd user unit name.
 pub const UNIT_NAME: &str = "handfast.service";
@@ -133,7 +134,7 @@ impl Cmd {
     }
 }
 
-/// The same-user control channel, as the service commands need it.
+/// The same-user control channel, as the service commands and updater need it.
 pub trait DaemonControl {
     /// Read one status snapshot.
     ///
@@ -150,97 +151,16 @@ pub trait DaemonControl {
     fn shutdown(&self) -> Result<(), ControlError>;
 }
 
-/// The real control channel, over the same-user socket or pipe.
-///
-/// The client owns a current-thread runtime so the service commands stay
-/// synchronous. Call it from outside an async context.
-pub struct LocalControl {
-    data_dir: PathBuf,
-    runtime: tokio::runtime::Runtime,
-    request_timeout: Duration,
-}
+/// Source-compatible alias for [`ControlClient`].
+pub type LocalControl = ControlClient;
 
-impl LocalControl {
-    /// Build a control client for `data_dir`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the runtime cannot be built.
-    pub fn new(data_dir: PathBuf) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        Ok(Self {
-            data_dir,
-            runtime,
-            request_timeout: STOP_TIMEOUT,
-        })
-    }
-
-    fn request(&self, request: &ControlRequest) -> Result<ControlResponse, ControlError> {
-        self.runtime.block_on(async {
-            match tokio::time::timeout(self.request_timeout, send_request(&self.data_dir, request))
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(ControlError::Timeout("reply")),
-            }
-        })
-    }
-
-    /// Answer one pending pairing request.
-    ///
-    /// # Errors
-    ///
-    /// Fails when no daemon answers, the request is unknown or answered, the
-    /// fingerprint no longer matches the open prompt, or the response is not an
-    /// acknowledgement.
-    pub fn pairing_decision(
-        &self,
-        device_id: &DeviceId,
-        accept: bool,
-        fingerprint: &str,
-    ) -> Result<(), ControlError> {
-        let request = ControlRequest::PairingDecision {
-            device_id: device_id.as_str().to_string(),
-            accept,
-            fingerprint: fingerprint.to_string(),
-        };
-        match self.request(&request)? {
-            ControlResponse::Decided => Ok(()),
-            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-            ControlResponse::Ok { .. }
-            | ControlResponse::Status { .. }
-            | ControlResponse::ShuttingDown => Err(ControlError::Remote(
-                "unexpected control response".to_string(),
-            )),
-        }
-    }
-}
-
-impl DaemonControl for LocalControl {
+impl DaemonControl for ControlClient {
     fn status(&self) -> Result<DaemonStatus, ControlError> {
-        match self.request(&ControlRequest::Status)? {
-            ControlResponse::Status { status } => Ok(*status),
-            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-            ControlResponse::Ok { .. }
-            | ControlResponse::ShuttingDown
-            | ControlResponse::Decided => Err(ControlError::Remote(
-                "unexpected control response".to_string(),
-            )),
-        }
+        ControlClient::status(self)
     }
 
     fn shutdown(&self) -> Result<(), ControlError> {
-        match self.request(&ControlRequest::Shutdown)? {
-            ControlResponse::ShuttingDown => Ok(()),
-            ControlResponse::Err { message } => Err(ControlError::Remote(message)),
-            ControlResponse::Ok { .. }
-            | ControlResponse::Status { .. }
-            | ControlResponse::Decided => Err(ControlError::Remote(
-                "unexpected control response".to_string(),
-            )),
-        }
+        ControlClient::shutdown(self)
     }
 }
 
@@ -392,11 +312,27 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn is_installed(&self) -> bool {
+    pub(crate) fn is_installed(&self) -> bool {
         #[cfg(unix)]
         return self.installed_unix();
         #[cfg(windows)]
         return self.installed_windows();
+    }
+
+    /// Start the daemon via the installed autostart service, or spawn a detached
+    /// portable daemon process when no task/unit is installed.
+    pub(crate) fn start_or_spawn_detached(
+        &self,
+        control: &dyn DaemonControl,
+    ) -> Result<(), ServiceError> {
+        if control.status().is_ok() {
+            return Ok(());
+        }
+        if self.is_installed() {
+            return self.start(control);
+        }
+        spawn_detached_daemon(&self.exe, &self.data_dir, &self.log)?;
+        Ok(())
     }
 
     #[cfg(any(unix, test))]
@@ -453,12 +389,32 @@ impl<'a> Service<'a> {
         self.start_with(control, &windows_run_task())?;
 
         let mut notes = vec![format!("installed task {TASK_NAME}")];
-        if !self.succeeds(
+        if let Some(winui_exe) = resolve_sibling_winui_exe(&self.exe) {
+            self.run_checked(&windows_add_tray_autostart(&winui_exe, &self.data_dir))?;
+            notes.push(format!("registered tray autostart {TASK_NAME}"));
+        }
+        let has_private_rules = self.succeeds(
             "netsh",
-            &["advfirewall", "firewall", "show", "rule", "name=Handfast"],
-        ) {
+            &[
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=Handfast (UDP 1716)",
+            ],
+        ) && self.succeeds(
+            "netsh",
+            &[
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=Handfast (TCP 1716-1764)",
+            ],
+        );
+        if !has_private_rules {
             notes.push(format!(
-                "the Windows firewall rule is missing; add it as an administrator with:\n{}",
+                "the Windows firewall rules are missing; add them as an administrator with:\n{}",
                 firewall_command(&self.exe)
             ));
         }
@@ -471,6 +427,7 @@ impl<'a> Service<'a> {
             self.run_ignored(&windows_end_task());
             self.run_checked(&windows_delete_task())?;
         }
+        self.run_ignored(&windows_delete_tray_autostart());
         Ok(())
     }
 
@@ -631,13 +588,202 @@ pub fn write_task_xml(path: &Path, xml: &str) -> io::Result<()> {
     std::fs::write(path, bytes)
 }
 
-/// The administrator command that opens the Windows firewall for `exe`.
+/// The administrator commands that open the Windows firewall on private
+/// networks only for Handfast's discovery (UDP 1716) and link/payload (TCP
+/// 1716-1764) ports.
 #[must_use]
 pub fn firewall_command(exe: &Path) -> String {
+    let exe = exe.display();
     format!(
-        "netsh advfirewall firewall add rule name=Handfast dir=in action=allow program=\"{}\" enable=yes",
-        exe.display()
+        "netsh advfirewall firewall add rule name=\"Handfast (UDP 1716)\" dir=in action=allow profile=private protocol=UDP localport=1716 program=\"{exe}\" enable=yes\n\
+         netsh advfirewall firewall add rule name=\"Handfast (TCP 1716-1764)\" dir=in action=allow profile=private protocol=TCP localport=1716-1764 program=\"{exe}\" enable=yes"
     )
+}
+
+/// Platform-appropriate firewall commands suitable for display or copy-to-clipboard.
+#[must_use]
+pub fn firewall_instructions(exe: &Path) -> String {
+    #[cfg(windows)]
+    {
+        firewall_command(exe)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        "sudo ufw allow 1716/udp\nsudo ufw allow 1716:1764/tcp".to_string()
+    }
+}
+
+/// Probe whether the Windows private-profile firewall rules exist (`None` on non-Windows).
+#[must_use]
+pub fn firewall_rules_present(runner: &dyn CommandRunner) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let udp = runner
+            .run(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    "name=Handfast (UDP 1716)",
+                ],
+            )
+            .map(|o| o.success)
+            .unwrap_or(false);
+        let tcp = runner
+            .run(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    "name=Handfast (TCP 1716-1764)",
+                ],
+            )
+            .map(|o| o.success)
+            .unwrap_or(false);
+        Some(udp && tcp)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = runner;
+        None
+    }
+}
+
+/// Default daemon log path inside `data_dir`.
+#[must_use]
+pub fn default_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("handfast.log")
+}
+
+/// Format the per-user Windows `HKCU\...\Run` command line that launches the
+/// WinUI 3 desktop client minimized to the system tray at user sign-in.
+#[must_use]
+pub fn tray_autostart_command(winui_exe: &Path, data_dir: &Path) -> String {
+    format!(
+        "\"{}\" --data-dir \"{}\" --minimized",
+        winui_exe.display(),
+        data_dir.display()
+    )
+}
+
+/// Hide a newly allocated console window when `handfast.exe daemon --log-file`
+/// is launched by Task Scheduler at Windows sign-in (where `handfast.exe` is
+/// the sole process attached to its console), while leaving interactive
+/// PowerShell/`cmd.exe` terminals untouched (`attached > 1`).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn hide_console_when_alone() {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    let mut processes = [0u32; 2];
+    // SAFETY: `processes` is a valid stack buffer of length 2.
+    let attached = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
+    if attached != 1 {
+        return;
+    }
+    // SAFETY: `ShowWindow` safely no-ops on a null console handle.
+    unsafe { ShowWindow(GetConsoleWindow(), SW_HIDE) };
+}
+
+/// No-op on non-Windows hosts where `systemd --user` runs without a console.
+#[cfg(not(windows))]
+pub fn hide_console_when_alone() {}
+
+/// Non-interactive query of autostart installation and running daemon state.
+///
+/// # Errors
+///
+/// Fails when the current executable path or local control client cannot be initialized.
+pub fn query_service_status(data_dir: &Path) -> io::Result<ServiceStatus> {
+    let exe = std::env::current_exe()?;
+    let log = default_log_path(data_dir);
+    let runner = SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    let control = LocalControl::new(data_dir.to_path_buf())?;
+    Ok(service.status(&control))
+}
+
+/// Non-interactive installation of the per-user autostart task/unit.
+///
+/// # Errors
+///
+/// Fails if writing or registering the task/unit fails.
+pub fn install_autostart(data_dir: &Path) -> Result<Vec<String>, ServiceError> {
+    let exe = std::env::current_exe()?;
+    let log = default_log_path(data_dir);
+    let runner = SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    let control = LocalControl::new(data_dir.to_path_buf())?;
+    service.install(&control)
+}
+
+/// Non-interactive removal of the per-user autostart task/unit.
+///
+/// # Errors
+///
+/// Fails if removing the task/unit fails.
+pub fn uninstall_autostart(data_dir: &Path) -> Result<(), ServiceError> {
+    let exe = std::env::current_exe()?;
+    let log = default_log_path(data_dir);
+    let runner = SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    service.uninstall()
+}
+
+/// Non-interactive start of the daemon: uses the registered autostart service
+/// when installed, or spawns the local `handfast daemon` detached in portable mode.
+///
+/// # Errors
+///
+/// Fails when starting the daemon fails.
+pub fn start_daemon_service(data_dir: &Path) -> Result<(), ServiceError> {
+    let exe = std::env::current_exe()?;
+    let log = default_log_path(data_dir);
+    let runner = SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    let control = LocalControl::new(data_dir.to_path_buf())?;
+    service.start_or_spawn_detached(&control)
+}
+
+/// Non-interactive graceful stop of the running daemon.
+///
+/// # Errors
+///
+/// Fails when stopping the daemon fails.
+pub fn stop_daemon_service(data_dir: &Path) -> Result<(), ServiceError> {
+    let exe = std::env::current_exe()?;
+    let log = default_log_path(data_dir);
+    let runner = SystemCommands;
+    let service = Service::new(exe, data_dir.to_path_buf(), log, &runner)?;
+    let control = LocalControl::new(data_dir.to_path_buf())?;
+    service.stop(&control)
+}
+
+fn spawn_detached_daemon(exe: &Path, data_dir: &Path, log: &Path) -> io::Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--log-file")
+        .arg(log)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _child = cmd.spawn()?;
+    Ok(())
 }
 
 #[cfg(any(unix, test))]
@@ -731,6 +877,47 @@ fn windows_delete_task() -> Cmd {
 #[cfg(any(windows, test))]
 fn windows_run_task() -> Cmd {
     Cmd::new("schtasks", &["/Run", "/TN", TASK_NAME])
+}
+
+#[cfg(any(windows, test))]
+fn resolve_sibling_winui_exe(handfast_exe: &Path) -> Option<PathBuf> {
+    let exe_dir = handfast_exe.parent()?;
+    let staged = exe_dir.join("winui").join("Handfast.WinUI.exe");
+    if staged.is_file() {
+        return Some(staged);
+    }
+    let sibling = exe_dir.join("Handfast.WinUI.exe");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn windows_add_tray_autostart(winui_exe: &Path, data_dir: &Path) -> Cmd {
+    let command = tray_autostart_command(winui_exe, data_dir);
+    Cmd::new(
+        "reg.exe",
+        &[
+            "add",
+            RUN_REGISTRY_KEY,
+            "/v",
+            TASK_NAME,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &command,
+            "/f",
+        ],
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_delete_tray_autostart() -> Cmd {
+    Cmd::new(
+        "reg.exe",
+        &["delete", RUN_REGISTRY_KEY, "/v", TASK_NAME, "/f"],
+    )
 }
 
 #[cfg(test)]
@@ -1210,7 +1397,7 @@ WantedBy=default.target
             .unwrap();
 
         let calls = runner.calls();
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert_eq!(calls[0].0, "schtasks");
         assert_eq!(calls[0].1[0], "/Create");
         assert_eq!(calls[0].1[1], "/XML");
@@ -1221,6 +1408,7 @@ WantedBy=default.target
         assert_eq!(calls[0].1[3..], ["/TN", TASK_NAME, "/F"]);
         assert_eq!(calls[1].1, ["/Run", "/TN", TASK_NAME]);
         assert_eq!(calls[2].0, "netsh");
+        assert_eq!(calls[3].0, "netsh");
         assert_eq!(notes[0], format!("installed task {TASK_NAME}"));
         assert!(
             !Path::new(&calls[0].1[2]).exists(),
@@ -1247,7 +1435,7 @@ WantedBy=default.target
             .unwrap();
 
         let calls = runner.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls.len(), 3, "{calls:?}");
         assert_eq!(calls[0].1[0], "/Create");
         assert!(
             !calls.iter().any(|call| call.1[0] == "/Run"),
@@ -1273,10 +1461,13 @@ WantedBy=default.target
             .unwrap();
 
         let expected = firewall_command(Path::new(r"C:\Handfast\handfast.exe"));
+        assert!(expected.contains("profile=private"), "{expected}");
         assert!(
-            expected.starts_with(
-                "netsh advfirewall firewall add rule name=Handfast dir=in action=allow"
-            ),
+            expected.contains("protocol=UDP localport=1716"),
+            "{expected}"
+        );
+        assert!(
+            expected.contains("protocol=TCP localport=1716-1764"),
             "{expected}"
         );
         assert!(
@@ -1422,7 +1613,57 @@ WantedBy=default.target
 
     #[cfg(any(windows, test))]
     #[test]
-    fn uninstall_ends_and_deletes_the_task() {
+    fn install_registers_tray_autostart_when_winui_exists_beside_daemon() {
+        let directory = tempfile::tempdir().unwrap();
+        let bin_dir = directory.path().join("bin");
+        let winui_dir = bin_dir.join("winui");
+        std::fs::create_dir_all(&winui_dir).unwrap();
+        let handfast_exe = bin_dir.join("handfast.exe");
+        let winui_exe = winui_dir.join("Handfast.WinUI.exe");
+        std::fs::write(&handfast_exe, b"pe").unwrap();
+        std::fs::write(&winui_exe, b"pe").unwrap();
+
+        let runner = FakeCommands::default();
+        let data_dir = directory.path().join("data");
+        let service = Service {
+            exe: handfast_exe,
+            data_dir: data_dir.clone(),
+            log: data_dir.join("handfast.log"),
+            unit_path: directory.path().join(UNIT_NAME),
+            runner: &runner,
+            stop_timeout: Duration::from_millis(1),
+        };
+
+        let notes = service
+            .install_task_with_sid("S-1-5-21-1-2-3-1001", &FakeControl::stopped())
+            .unwrap();
+
+        let expected_cmd = tray_autostart_command(&winui_exe, &data_dir);
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0].0, "schtasks");
+        assert_eq!(calls[1].1, ["/Run", "/TN", TASK_NAME]);
+        assert_eq!(calls[2].0, "reg.exe");
+        assert_eq!(
+            calls[2].1,
+            [
+                "add",
+                RUN_REGISTRY_KEY,
+                "/v",
+                TASK_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &expected_cmd,
+                "/f"
+            ]
+        );
+        assert!(notes.contains(&format!("registered tray autostart {TASK_NAME}")));
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn uninstall_ends_and_deletes_the_task_and_tray_autostart() {
         let directory = tempfile::tempdir().unwrap();
         let runner = FakeCommands::default();
         let service = service_for(
@@ -1435,16 +1676,22 @@ WantedBy=default.target
         service.uninstall_task().unwrap();
 
         let calls = runner.calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert_eq!(calls[0].1, ["/Query", "/TN", TASK_NAME]);
         assert_eq!(calls[1].1, ["/End", "/TN", TASK_NAME]);
         assert_eq!(calls[2].1, ["/Delete", "/TN", TASK_NAME, "/F"]);
+        assert_eq!(calls[3].0, "reg.exe");
+        assert_eq!(
+            calls[3].1,
+            ["delete", RUN_REGISTRY_KEY, "/v", TASK_NAME, "/f"]
+        );
     }
 
     #[cfg(any(windows, test))]
     #[test]
-    fn uninstall_without_a_task_runs_nothing_else() {
+    fn uninstall_without_a_task_still_clears_tray_autostart_ignoring_missing_value() {
         let directory = tempfile::tempdir().unwrap();
-        let runner = FakeCommands::failing(&["schtasks /Query"]);
+        let runner = FakeCommands::failing(&["schtasks /Query", "reg.exe delete"]);
         let service = service_for(
             r"C:\Handfast\handfast.exe",
             directory.path(),
@@ -1454,7 +1701,14 @@ WantedBy=default.target
 
         service.uninstall_task().unwrap();
 
-        assert_eq!(runner.calls().len(), 1, "{:?}", runner.calls());
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].1, ["/Query", "/TN", TASK_NAME]);
+        assert_eq!(calls[1].0, "reg.exe");
+        assert_eq!(
+            calls[1].1,
+            ["delete", RUN_REGISTRY_KEY, "/v", TASK_NAME, "/f"]
+        );
     }
 
     #[test]

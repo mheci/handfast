@@ -223,10 +223,9 @@ impl Plugin for MousepadPlugin {
         };
         match action {
             Action::Pointer(event) => {
-                input
-                    .pointer(event)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                if let Err(error) = input.pointer(event).await {
+                    return Ok(warn(&format!("pointer injection failed: {error}")));
+                }
                 Ok(PluginOutput::new())
             }
             Action::Key { event, ack } => {
@@ -235,10 +234,9 @@ impl Plugin for MousepadPlugin {
                 } else {
                     None
                 };
-                input
-                    .key(event)
-                    .await
-                    .map_err(|error| PluginError::Backend(error.to_string()))?;
+                if let Err(error) = input.key(event).await {
+                    return Ok(warn(&format!("key injection failed: {error}")));
+                }
                 Ok(echo.map_or_else(PluginOutput::new, |packet| {
                     PluginOutput::new().with_packet(packet)
                 }))
@@ -492,21 +490,21 @@ mod tests {
             request(json!({"key": "a", "sendAck": true})),
         )
         .await;
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].ptype, types::MOUSEPAD_ECHO);
         assert_eq!(
-            output.packets,
-            vec![Packet::from_body(
-                types::MOUSEPAD_ECHO,
-                &json!({
-                    "isAck": true,
-                    "key": "a",
-                    "specialKey": 0,
-                    "alt": false,
-                    "ctrl": false,
-                    "shift": false,
-                    "super": false,
-                }),
-            )
-            .unwrap()]
+            output.packets[0].body,
+            *json!({
+                "isAck": true,
+                "key": "a",
+                "specialKey": 0,
+                "alt": false,
+                "ctrl": false,
+                "shift": false,
+                "super": false,
+            })
+            .as_object()
+            .unwrap()
         );
     }
 
@@ -514,11 +512,11 @@ mod tests {
     async fn connect_reports_keyboard_support() {
         let mock = MockDesktop::new();
         let output = connect(&mock.desktop()).await;
+        assert_eq!(output.packets.len(), 1);
+        assert_eq!(output.packets[0].ptype, types::MOUSEPAD_KEYBOARDSTATE);
         assert_eq!(
-            output.packets,
-            vec![
-                Packet::from_body(types::MOUSEPAD_KEYBOARDSTATE, &json!({"state": true}),).unwrap()
-            ]
+            output.packets[0].body,
+            *json!({"state": true}).as_object().unwrap()
         );
     }
 

@@ -1,0 +1,394 @@
+<Page
+    x:Class="Handfast.WinUI.Views.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Handfast.WinUI.Controls">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,18,24,28">
+        <StackPanel Spacing="18">
+            <!-- Restart Recommended Warning Callout -->
+            <InfoBar
+                x:Name="RestartRecommendedBar"
+                IsOpen="False"
+                IsClosable="False"
+                Severity="Warning"
+                Title="Daemon Restart Recommended"
+                Message="Device Name, Incoming Folder, or active-session plugin configuration changed. Restart the daemon to apply across sessions."
+                Visibility="Collapsed">
+                <InfoBar.ActionButton>
+                    <Button Content="Restart Daemon Now" Click="OnRestartDaemonNowClicked" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+
+            <!-- 1. Daemon & Feature Configuration Card (plugins.toml + state.db) -->
+            <Border Style="{StaticResource FluentCardStyle}">
+                <StackPanel Spacing="14">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="Daemon &amp; Feature Configuration (plugins.toml)" Style="{StaticResource CardTitleTextStyle}" />
+                            <TextBlock Text="Persists custom identity, incoming folder, and opt-in host adapter allowlists" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <controls:StatusPill x:Name="UnsavedChangesPill" Text="Unsaved Changes" Tone="Warning" Visibility="Collapsed" />
+                            <Button x:Name="RevertDraftButton" Content="Revert" Visibility="Collapsed" Click="OnRevertDraftClicked" />
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock
+                        x:Name="ConfigOfflineNotice"
+                        Text="Start the daemon to load and save live daemon configuration."
+                        Style="{StaticResource CaptionSecondaryTextStyle}"
+                        Visibility="Collapsed" />
+
+                    <StackPanel x:Name="ConfigFormContainer" Spacing="14">
+                        <Grid RowSpacing="10" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="200" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Custom Device Name" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                            <TextBox
+                                x:Name="CfgDeviceNameBox"
+                                Grid.Row="0"
+                                Grid.Column="1"
+                                MaxWidth="360"
+                                HorizontalAlignment="Left"
+                                MinWidth="320"
+                                PlaceholderText="Leave blank to use OS hostname"
+                                TextChanged="OnCfgFieldTextChanged" />
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Incoming Folder" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                            <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                <TextBox
+                                    x:Name="CfgIncomingDirBox"
+                                    MinWidth="340"
+                                    PlaceholderText="Leave blank for OS default Downloads\Handfast"
+                                    TextChanged="OnCfgFieldTextChanged" />
+                                <Button Content="Browse Folder..." Click="OnBrowseIncomingFolderClicked" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="[contacts] vCard Folder" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                            <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                <TextBox
+                                    x:Name="CfgContactsDirBox"
+                                    MinWidth="340"
+                                    PlaceholderText="Optional local .vcf folder served to peers"
+                                    TextChanged="OnCfgFieldTextChanged" />
+                                <Button Content="Browse Folder..." Click="OnBrowseContactsFolderClicked" />
+                                <Button x:Name="ClearContactsDirBtn" Content="Clear" Visibility="Collapsed" Click="OnClearContactsDirClicked" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="[mmtelephony] ModemManager" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                            <CheckBox
+                                x:Name="CfgMmTelephonyCheck"
+                                Grid.Row="3"
+                                Grid.Column="1"
+                                Content="Enable Linux ModemManager call/SMS forwarding"
+                                Click="OnCfgMmTelephonyClicked" />
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <!-- [runcommand] Allowed Commands -->
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="[runcommand] Allowed Commands (Direct Exec, No Shell)" Style="{StaticResource BodyStrongTextStyle}" />
+                            <TextBlock Text="Peers can trigger only explicitly listed commands by key." Style="{StaticResource CaptionSecondaryTextStyle}" />
+
+                            <StackPanel x:Name="RunCommandsRowsPanel" Spacing="6" />
+
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="130" />
+                                    <ColumnDefinition Width="170" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox
+                                    x:Name="NewCmdKeyBox"
+                                    Grid.Column="0"
+                                    PlaceholderText="key (e.g. lock)"
+                                    TextChanged="OnNewCmdDraftChanged" />
+                                <TextBox
+                                    x:Name="NewCmdNameBox"
+                                    Grid.Column="1"
+                                    PlaceholderText="Display Name (opt.)"
+                                    TextChanged="OnNewCmdDraftChanged" />
+                                <TextBox
+                                    x:Name="NewCmdCommandBox"
+                                    Grid.Column="2"
+                                    PlaceholderText="Program path &amp; arguments"
+                                    TextChanged="OnNewCmdDraftChanged" />
+                                <Button
+                                    Grid.Column="3"
+                                    Content="Browse Executable..."
+                                    Click="OnBrowseExecutableClicked" />
+                                <Button
+                                    x:Name="AddRunCommandButton"
+                                    Grid.Column="4"
+                                    Content="Add Command"
+                                    Click="OnAddRunCommandClicked" />
+                            </Grid>
+                        </StackPanel>
+
+                        <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <!-- [sendnotifications] Allowed Desktop Applications -->
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="[sendnotifications] Allowed Desktop Applications" Style="{StaticResource BodyStrongTextStyle}" />
+                            <StackPanel x:Name="AllowedAppsChipsPanel" Orientation="Horizontal" Spacing="8" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBox
+                                    x:Name="NewNotifAppBox"
+                                    MinWidth="280"
+                                    PlaceholderText="App name (e.g. Firefox, Slack, Outlook)..."
+                                    TextChanged="OnNewNotifAppTextChanged" />
+                                <Button
+                                    x:Name="AddNotifAppButton"
+                                    Content="Add App"
+                                    Click="OnAddNotifAppClicked" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center" Margin="0,4,0,0">
+                            <Button
+                                Content="Save &amp; Apply Configuration"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Click="OnSaveConfigClicked" />
+                            <TextBlock x:Name="ConfigTargetFileText" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 2. Desktop GUI & System Tray Preferences (gui.toml) -->
+            <Border Style="{StaticResource FluentCardStyle}">
+                <StackPanel Spacing="12">
+                    <StackPanel Spacing="2">
+                        <TextBlock Text="Desktop GUI &amp; System Tray Preferences (gui.toml)" Style="{StaticResource CardTitleTextStyle}" />
+                        <TextBlock Text="Controls Windows 11 theme appearance, close-to-tray lifecycle, background polling, and alerts" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <TextBlock Text="Theme Appearance:" Style="{StaticResource CaptionSecondaryTextStyle}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <ToggleButton x:Name="ThemeDarkBtn" Content="Dark" Tag="dark" Click="OnThemeOptionClicked" />
+                        <ToggleButton x:Name="ThemeLightBtn" Content="Light" Tag="light" Click="OnThemeOptionClicked" />
+                        <ToggleButton x:Name="ThemeSystemBtn" Content="Follow System" Tag="system" Click="OnThemeOptionClicked" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="4">
+                        <CheckBox
+                            x:Name="PrefCloseToTrayCheck"
+                            Content="Minimize to system tray when clicking the window Close [X] button"
+                            Click="OnPrefCheckboxClicked" />
+                        <CheckBox
+                            x:Name="PrefStartMinimizedCheck"
+                            Content="Start minimized in the system tray on application launch"
+                            Click="OnPrefCheckboxClicked" />
+                        <CheckBox
+                            x:Name="PrefAutoStartDaemonCheck"
+                            Content="Automatically spawn the local daemon when opening Handfast GUI"
+                            Click="OnPrefCheckboxClicked" />
+                        <CheckBox
+                            x:Name="PrefDesktopAlertsCheck"
+                            Content="Show toast alerts for new incoming pairing requests"
+                            Click="OnPrefCheckboxClicked" />
+                    </StackPanel>
+
+                    <Grid ColumnSpacing="20">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="Visible Poll Interval:" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock x:Name="VisiblePollLabel" Style="{StaticResource MonoTextStyle}" />
+                            </StackPanel>
+                            <Slider
+                                x:Name="VisiblePollSlider"
+                                Minimum="250"
+                                Maximum="10000"
+                                StepFrequency="250"
+                                ValueChanged="OnPrefSliderValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="Tray Hidden Poll Interval:" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock x:Name="HiddenPollLabel" Style="{StaticResource MonoTextStyle}" />
+                            </StackPanel>
+                            <Slider
+                                x:Name="HiddenPollSlider"
+                                Minimum="500"
+                                Maximum="30000"
+                                StepFrequency="500"
+                                ValueChanged="OnPrefSliderValueChanged" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2" Spacing="4">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="Touchpad Sensitivity:" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                                <TextBlock x:Name="PrefSensLabel" Style="{StaticResource MonoTextStyle}" />
+                            </StackPanel>
+                            <Slider
+                                x:Name="PrefSensSlider"
+                                Minimum="0.25"
+                                Maximum="5.0"
+                                StepFrequency="0.05"
+                                ValueChanged="OnPrefSliderValueChanged" />
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 3. Background Logon Autostart & Windows Firewall Card -->
+            <Border Style="{StaticResource FluentCardStyle}">
+                <StackPanel Spacing="12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="Background Logon Autostart &amp; Firewall" Style="{StaticResource CardTitleTextStyle}" />
+                            <TextBlock Text="Per-user Windows Task Scheduler logon registration and Private-profile Windows Firewall rules" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="Refresh Status" Click="OnRefreshServiceClicked" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <controls:StatusPill x:Name="AutostartInstalledPill" Text="Querying..." Tone="Neutral" />
+                        <controls:StatusPill x:Name="AutostartRunningPill" Text="Querying..." Tone="Neutral" />
+                        <controls:StatusPill x:Name="FirewallStatusPill" Text="Checking Firewall..." Tone="Neutral" />
+                    </StackPanel>
+
+                    <TextBlock
+                        x:Name="ServiceErrorText"
+                        FontSize="12"
+                        Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                        TextWrapping="Wrap"
+                        Visibility="Collapsed" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="Install Logon Autostart" Style="{StaticResource AccentButtonStyle}" Click="OnInstallServiceClicked" />
+                        <Button Content="Remove Logon Autostart" Click="OnUninstallServiceClicked" />
+                        <Button x:Name="CopyFirewallBtn" Content="Copy Elevated Firewall Commands" Visibility="Collapsed" Click="OnCopyFirewallCommandsClicked" />
+                    </StackPanel>
+
+                    <Border x:Name="FirewallCommandsBox" Style="{StaticResource CodeBoxBorderStyle}" Visibility="Collapsed">
+                        <TextBlock
+                            x:Name="FirewallCommandsText"
+                            Style="{StaticResource MonoTextStyle}"
+                            TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- 4. Verified Software Updater Card -->
+            <Border Style="{StaticResource FluentCardStyle}">
+                <StackPanel Spacing="12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="Verified Software Updater" Style="{StaticResource CardTitleTextStyle}" />
+                            <TextBlock Text="Checks GitHub Releases and verifies SHA-256 + Windows Authenticode signatures before atomic replace" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        </StackPanel>
+                        <controls:StatusPill x:Name="InstalledVersionPill" Grid.Column="1" Text="Installed v0.3.0" Tone="Info" ShowDot="False" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <Button x:Name="CheckUpdatesBtn" Content="Check for Updates" Click="OnCheckUpdatesClicked" />
+                        <controls:StatusPill x:Name="UpdateCheckStatusPill" Visibility="Collapsed" />
+                        <Button
+                            x:Name="ApplyUpdateBtn"
+                            Content="Download, Verify &amp; Install Update"
+                            Style="{StaticResource AccentButtonStyle}"
+                            Visibility="Collapsed"
+                            Click="OnApplyUpdateClicked" />
+                    </StackPanel>
+
+                    <TextBlock
+                        x:Name="UpdaterResultText"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        Visibility="Collapsed" />
+                </StackPanel>
+            </Border>
+
+            <!-- 5. Diagnostics & Bounded Live Log Tailer (handfast.log) -->
+            <Border Style="{StaticResource FluentCardStyle}">
+                <StackPanel Spacing="12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="Diagnostics &amp; Live Logs (handfast.log)" Style="{StaticResource CardTitleTextStyle}" />
+                            <TextBlock x:Name="LogMetaSubtitle" Text="Bounded 64 KiB / 400-line off-thread log tailer" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="Refresh Log" Click="OnRefreshLogsClicked" />
+                            <Button Content="Copy Visible" Click="OnCopyVisibleLogsClicked" />
+                            <Button Content="Open Data &amp; Log Folder" Click="OnOpenDataFolderClicked" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <ToggleButton x:Name="LogLvlAllBtn" Content="ALL" Tag="All" Click="OnLogLevelClicked" />
+                            <ToggleButton x:Name="LogLvlInfoBtn" Content="INFO+" Tag="InfoPlus" Click="OnLogLevelClicked" />
+                            <ToggleButton x:Name="LogLvlWarnBtn" Content="WARN+" Tag="WarnPlus" Click="OnLogLevelClicked" />
+                            <ToggleButton x:Name="LogLvlErrBtn" Content="ERROR" Tag="ErrorOnly" Click="OnLogLevelClicked" />
+                        </StackPanel>
+
+                        <TextBox
+                            x:Name="LogSearchBox"
+                            Grid.Column="1"
+                            PlaceholderText="Filter log lines by target, message, or timestamp..."
+                            TextChanged="OnLogSearchTextChanged" />
+
+                        <CheckBox
+                            x:Name="LogAutoScrollCheck"
+                            Grid.Column="2"
+                            Content="Auto-scroll"
+                            MinWidth="0"
+                            Click="OnLogAutoScrollClicked" />
+                    </Grid>
+
+                    <Border Style="{StaticResource CodeBoxBorderStyle}" Padding="10,8">
+                        <ScrollViewer
+                            x:Name="LogScrollViewer"
+                            Height="280"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Auto">
+                            <StackPanel x:Name="LogEntriesPanel" Spacing="3" />
+                        </ScrollViewer>
+                    </Border>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

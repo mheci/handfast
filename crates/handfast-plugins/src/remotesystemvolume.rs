@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, RemoteSinkTelemetry,
 };
 use serde_json::{json, Value};
 
@@ -31,6 +31,8 @@ struct RemoteSink {
     description: Option<String>,
     /// Current volume, 0-100.
     volume: Option<u8>,
+    /// Maximum volume reported by the peer (100 when omitted).
+    max_volume: Option<u32>,
     /// Whether the sink is muted.
     muted: Option<bool>,
     /// Whether the phone says the sink can be controlled.
@@ -200,6 +202,14 @@ impl Plugin for RemoteSystemVolumePlugin {
                 if let Some(volume) = entry.get("volume").and_then(percentage) {
                     sink.volume = Some(volume);
                 }
+                if let Some(max_vol) = entry
+                    .get("maxVolume")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    sink.max_volume = Some(max_vol);
+                }
                 if let Some(muted) = entry.get("muted").and_then(Value::as_bool) {
                     sink.muted = Some(muted);
                 }
@@ -230,6 +240,52 @@ impl Plugin for RemoteSystemVolumePlugin {
         }
 
         Ok(output)
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        let body = match action {
+            PluginAction::RemoteVolumeSet { name, volume } => {
+                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                json!({ "name": name, "volume": (*volume).min(100) })
+            }
+            PluginAction::RemoteVolumeMute { name, muted } => {
+                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                json!({ "name": name, "muted": muted })
+            }
+            PluginAction::RemoteVolumeRequestSinks => json!({ "requestSinks": true }),
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        let packet = Packet::new(types::SYSTEMVOLUME_REQUEST, body)
+            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+        Ok(PluginOutput::new().with_packet(packet))
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.sinks.clear();
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.sinks = self
+            .sinks
+            .iter()
+            .map(|(name, sink)| RemoteSinkTelemetry {
+                name: name.clone(),
+                description: sink.description.clone(),
+                volume: sink.volume,
+                max_volume: sink.max_volume.unwrap_or(100),
+                muted: sink.muted.unwrap_or(false),
+                enabled: sink.enabled.unwrap_or(true),
+            })
+            .collect();
     }
 }
 
@@ -383,5 +439,41 @@ mod tests {
             Err(RemoteVolumeError::InvalidName)
         );
         assert_eq!(plugin.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn on_action_emits_volume_and_mute_requests() {
+        let (desktop, device) = ctx_parts();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: PluginConfig::empty(),
+        };
+        let mut plugin = RemoteSystemVolumePlugin::new();
+
+        let vol = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::RemoteVolumeSet {
+                    name: "speaker".to_string(),
+                    volume: 120,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(vol.packets[0].ptype, types::SYSTEMVOLUME_REQUEST);
+        assert_eq!(vol.packets[0].body["volume"], json!(100));
+
+        let mute = plugin
+            .on_action(
+                &mut ctx,
+                &PluginAction::RemoteVolumeMute {
+                    name: "speaker".to_string(),
+                    muted: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(mute.packets[0].body["muted"], json!(true));
     }
 }

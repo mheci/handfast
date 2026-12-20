@@ -13,7 +13,7 @@ use crate::share::{PayloadOffer, PayloadSize, PAYLOAD_PORT_MAX, PAYLOAD_PORT_MIN
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Packet {
     /// Deprecated packet identifier. Senders populate it with a timestamp.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_packet_id")]
     pub id: i64,
     /// Packet type, for example `kdeconnect.ping`.
     #[serde(rename = "type")]
@@ -73,7 +73,7 @@ impl Packet {
             return Err(ProtoError::BodyNotObject);
         };
         Ok(Self {
-            id: 0,
+            id: next_packet_id(),
             ptype,
             body,
             payload_size: None,
@@ -152,6 +152,21 @@ impl Packet {
     /// Fails when only one of `payloadSize` and `payloadTransferInfo` is
     /// present, the size is below `-1`, or the port is outside 1739-1764.
     pub fn payload_offer(&self) -> Result<Option<PayloadOffer>> {
+        self.payload_offer_in_range(PAYLOAD_PORT_MIN, PAYLOAD_PORT_MAX)
+    }
+
+    /// The validated payload offer restricted to `port_min..=port_max` (or any
+    /// non-zero port when `port_min == 0 && port_max == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when only one of `payloadSize` and `payloadTransferInfo` is
+    /// present, the size is below `-1`, or the port is outside the allowed range.
+    pub fn payload_offer_in_range(
+        &self,
+        port_min: u16,
+        port_max: u16,
+    ) -> Result<Option<PayloadOffer>> {
         let (Some(size), Some(info)) = (self.payload_size, self.payload_transfer_info.as_ref())
         else {
             if self.payload_size.is_none() && self.payload_transfer_info.is_none() {
@@ -170,7 +185,12 @@ impl Packet {
                 )))
             }
         };
-        if !(PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX).contains(&info.port) {
+        let port_valid = if port_min == 0 && port_max == 0 {
+            info.port != 0
+        } else {
+            (port_min..=port_max).contains(&info.port)
+        };
+        if !port_valid {
             return Err(ProtoError::InvalidPayload(format!(
                 "invalid payload port {}",
                 info.port
@@ -208,6 +228,80 @@ impl Packet {
         }
         Ok(())
     }
+}
+
+/// Next outbound packet identifier: Unix timestamp in milliseconds, strictly
+/// monotonic across back-to-back calls within the same OS clock tick.
+fn next_packet_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static LAST_PACKET_ID: AtomicI64 = AtomicI64::new(0);
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0);
+    loop {
+        let prev = LAST_PACKET_ID.load(Ordering::Relaxed);
+        let next = wall_ms.max(prev.saturating_add(1));
+        if LAST_PACKET_ID
+            .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+}
+
+/// Deserialize `Packet.id` from either a JSON integer (`kdeconnect-android`)
+/// or a base-10 numeric JSON string (`kdeconnect-kde` `QString`).
+fn deserialize_packet_id<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct IdVisitor;
+
+    impl serde::de::Visitor<'_> for IdVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a 64-bit integer or base-10 integer string")
+        }
+
+        fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(value).map_err(|_| E::custom("packet id overflows i64"))
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value.is_empty()
+                || !value
+                    .strip_prefix('-')
+                    .unwrap_or(value)
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                return Err(E::custom("packet id string is not a base-10 integer"));
+            }
+            value
+                .parse::<i64>()
+                .map_err(|_| E::custom("packet id string overflows i64"))
+        }
+    }
+
+    deserializer.deserialize_any(IdVisitor)
 }
 
 /// Check a packet type against `kdeconnect.<lowercase>[.<lowercase>]...`.
@@ -350,5 +444,65 @@ mod tests {
         packet.payload_size = Some(-2);
         packet.payload_transfer_info = Some(PayloadTransferInfo::new(1739));
         assert!(packet.payload_offer().is_err());
+    }
+
+    #[test]
+    fn packet_new_stamps_positive_epoch_milliseconds() {
+        let first = Packet::empty(crate::types::PING).unwrap();
+        let second = Packet::empty(crate::types::PING).unwrap();
+        assert!(
+            first.id > 1_700_000_000_000,
+            "expected ms epoch id, got {}",
+            first.id
+        );
+        assert!(
+            second.id > first.id,
+            "expected strictly monotonic ids across back-to-back calls: {} vs {}",
+            first.id,
+            second.id
+        );
+    }
+
+    #[test]
+    fn packet_id_deserializes_integer_string_and_absent_fields() {
+        let android: Packet =
+            serde_json::from_str(r#"{"id":1731691234567,"type":"kdeconnect.ping","body":{}}"#)
+                .unwrap();
+        assert_eq!(android.id, 1_731_691_234_567);
+
+        let desktop: Packet =
+            serde_json::from_str(r#"{"id":"1731691234567","type":"kdeconnect.ping","body":{}}"#)
+                .unwrap();
+        assert_eq!(desktop.id, 1_731_691_234_567);
+
+        let negative_str: Packet =
+            serde_json::from_str(r#"{"id":"-42","type":"kdeconnect.ping","body":{}}"#).unwrap();
+        assert_eq!(negative_str.id, -42);
+
+        let omitted: Packet =
+            serde_json::from_str(r#"{"type":"kdeconnect.ping","body":{}}"#).unwrap();
+        assert_eq!(omitted.id, 0);
+    }
+
+    #[test]
+    fn packet_id_rejects_malformed_values() {
+        for bad in [
+            r#"{"id":"","type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":"abc","type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":"+123","type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":" 123 ","type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":"9999999999999999999999999","type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":9223372036854775808,"type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":1.5,"type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":true,"type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":null,"type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":{},"type":"kdeconnect.ping","body":{}}"#,
+            r#"{"id":[],"type":"kdeconnect.ping","body":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Packet>(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

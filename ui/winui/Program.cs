@@ -1,0 +1,41 @@
+using Handfast.WinUI.Interop;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using System.Threading;
+
+namespace Handfast.WinUI;
+
+public static class Program
+{
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        LaunchOptions.Current = LaunchOptions.Parse(args);
+
+        // Enforce per-data_dir single instance via the audited Rust Win32
+        // named-mutex + wake-event guard before initializing WinUI XAML.
+        try
+        {
+            if (!HandfastBridge.SingleInstanceAcquire(LaunchOptions.Current.DataDir))
+            {
+                return 0;
+            }
+        }
+        catch
+        {
+            // Fall through to launch normally if the native bridge cannot be
+            // loaded yet so MainWindow can surface a clear diagnostic banner.
+        }
+
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Application.Start(static _params =>
+        {
+            var context = new DispatcherQueueSynchronizationContext(
+                DispatcherQueue.GetForCurrentThread());
+            SynchronizationContext.SetSynchronizationContext(context);
+            _ = new App();
+        });
+
+        return 0;
+    }
+}

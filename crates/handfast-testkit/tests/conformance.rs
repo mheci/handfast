@@ -1,5 +1,7 @@
 //! Cross-checks between the independent peer and the production codec.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::PathBuf;
 
 use handfast_testkit::frame::{decode as testkit_decode, encode as testkit_encode, WirePacket};
@@ -107,4 +109,29 @@ async fn rust_peer_self_test_passes() {
     assert!(report.ping_received);
     assert_eq!(report.client_sent, 3);
     assert_eq!(report.server_sent, 2);
+}
+
+#[tokio::test]
+async fn every_golden_vector_dispatches_through_device_host_without_runtime_error() {
+    let vectors = load_dir(vector_dir()).unwrap();
+    let registry = handfast_plugins::registry();
+    let device = handfast_runtime::Device::new(
+        handfast_proto::DeviceId::generate(),
+        handfast_proto::DeviceName::new("Vector Peer"),
+        handfast_proto::DeviceType::Phone,
+    );
+    let mut host =
+        handfast_runtime::DeviceHost::new(device, &registry, handfast_runtime::Desktop::default());
+
+    for vector in vectors {
+        let packet: handfast_proto::Packet = serde_json::from_value(vector.packet.clone())
+            .unwrap_or_else(|error| panic!("{}: {error}", vector.name));
+        let dispatch = host.dispatch(&packet).await;
+        assert!(
+            dispatch.errors.is_empty(),
+            "golden vector {} produced runtime errors: {:?}",
+            vector.name,
+            dispatch.errors
+        );
+    }
 }

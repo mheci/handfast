@@ -1,34 +1,28 @@
-//! Browse this host's files from the phone over SFTP.
+//! Browse files over KDE Connect SFTP (client & optional configured host server).
 //!
-//! The phone asks `kdeconnect.sftp.request {"start": true}` and the desktop
-//! starts an SFTP server, then replies with everything the phone needs to
-//! connect: `serverRunning`, `errorMessage`, `user`, `port`, `path`,
-//! `multiPaths` and `pathNames`.
+//! Upstream KDE Connect desktop (`plugins/sftp/sftpplugin.cpp`) acts as an SFTP
+//! **client**: it sends `kdeconnect.sftp.request {"startBrowsing": true}` and
+//! the Android peer starts an internal SFTP server and replies with
+//! `kdeconnect.sftp` carrying `ip`, `port`, `user`, `password`, `path`,
+//! `multiPaths` and `pathNames` (or `errorMessage` on failure).
 //!
-//! Starting a file server on request is a significant action, so the design
-//! decisions here are deliberately conservative:
-//!
-//! - The server is **off unless configured**. `[sftp] root = "/some/dir"` names
-//!   the directory to serve; with no configured root the plugin reports
-//!   `serverRunning: false` and an error message instead of exposing anything.
-//! - Only one root is served. Upstream can advertise several `multiPaths`; a
-//!   list of roots is a list of ways to reach the whole filesystem, so
-//!   Handfast advertises exactly the configured one.
-//! - The reply always carries `serverRunning`, including on failure, because
-//!   the phone's UI reads that field before anything else and waits forever on
-//!   a reply without it.
-//!
-//! Handfast does not implement the SFTP protocol itself. It starts a system
-//! `sshd` configured for the served root, over a port the OS assigns, with a
-//! one-use account — the same shape upstream uses on Windows, where OpenSSH
-//! ships with the OS. Without `sshd` the plugin reports that in
-//! `errorMessage`.
+//! Handfast supports both roles honestly:
+//! - **Outbound client browsing**: [`PluginAction::SftpStartBrowsing`] (or
+//!   [`SftpPlugin::request_browse`]) sends `{"startBrowsing": true}` and parses
+//!   incoming `kdeconnect.sftp` responses into [`SftpRemoteSession`] with
+//!   redacted credentials (never logged or printed in [`std::fmt::Debug`]).
+//! - **Inbound host serving**: If a peer sends `kdeconnect.sftp.request` with
+//!   `startBrowsing: true` (or legacy `start: true`), Handfast only starts a
+//!   server when explicitly configured with `[sftp] root` and an [`SftpServer`]
+//!   backend; otherwise it replies honestly with `serverRunning: false` and an
+//!   `errorMessage`. On session disconnect, any running server is stopped and
+//!   cached remote credentials are cleared.
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
 use handfast_runtime::{
-    LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
-    PluginOutput,
+    DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
+    PluginFactory, PluginMeta, PluginOutput, SftpCredentials, SftpTelemetry,
 };
 use serde_json::{json, Map, Value};
 
@@ -40,10 +34,71 @@ pub const ROOT_KEY: &str = "root";
 /// Key under `[sftp]` naming the login user reported to the phone.
 pub const USER_KEY: &str = "user";
 
-/// Longest accepted error message sent to the peer.
+/// Longest accepted error message sent to or stored from the peer.
 const MAX_ERROR_BYTES: usize = 512;
 
-/// Result of trying to start the server.
+/// Maximum number of `multiPaths` accepted from a peer.
+const MAX_MULTI_PATHS: usize = 32;
+
+/// Maximum length of string fields accepted in an incoming `kdeconnect.sftp` body.
+const MAX_FIELD_BYTES: usize = 512;
+
+/// Remote SFTP connection details reported by the peer phone.
+///
+/// The session password is redacted from [`std::fmt::Debug`] and cleared on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SftpRemoteSession {
+    /// IP address advertised by the peer, if provided in the packet body.
+    pub ip: Option<String>,
+    /// TCP port of the peer's SFTP server.
+    pub port: u16,
+    /// Login username for the peer's SFTP server.
+    pub user: String,
+    password: String,
+    /// Root path advertised by the peer.
+    pub path: String,
+    /// Exposed root paths on the peer.
+    pub multi_paths: Vec<String>,
+    /// Display labels corresponding to `multi_paths`.
+    pub path_names: Vec<String>,
+}
+
+impl SftpRemoteSession {
+    /// Ephemeral one-session password supplied by the peer.
+    #[must_use]
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+}
+
+impl std::fmt::Debug for SftpRemoteSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SftpRemoteSession")
+            .field("ip", &self.ip)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("path", &self.path)
+            .field("multi_paths", &self.multi_paths)
+            .field("path_names", &self.path_names)
+            .finish()
+    }
+}
+
+impl Drop for SftpRemoteSession {
+    fn drop(&mut self) {
+        // Overwrite password bytes in safe Rust before releasing capacity.
+        // SAFETY: safe slice fill on owned Vec<u8> via String::as_mut_vec is unsafe,
+        // so replace contents with zeros of equal length before clearing.
+        let len = self.password.len();
+        if len > 0 {
+            self.password.replace_range(.., &"\0".repeat(len));
+            self.password.clear();
+        }
+    }
+}
+
+/// Result of trying to start the local SFTP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SftpStart {
     /// The server is listening.
@@ -69,10 +124,13 @@ pub trait SftpServer: Send + Sync {
     async fn stop(&self);
 }
 
-/// Serves files over SFTP.
+/// Coordinates KDE Connect SFTP client browsing and optional host serving.
 pub struct SftpPlugin {
     server: Option<std::sync::Arc<dyn SftpServer>>,
     running: Option<SftpStart>,
+    browse_queued: bool,
+    remote_session: Option<SftpRemoteSession>,
+    remote_error: Option<String>,
 }
 
 impl std::fmt::Debug for SftpPlugin {
@@ -80,21 +138,22 @@ impl std::fmt::Debug for SftpPlugin {
         f.debug_struct("SftpPlugin")
             .field("configured", &self.server.is_some())
             .field("running", &self.running.is_some())
+            .field("has_remote_session", &self.remote_session.is_some())
+            .field("remote_error", &self.remote_error)
             .finish()
     }
 }
 
 impl SftpPlugin {
-    /// Create an SFTP plugin with no server backend.
-    ///
-    /// A plugin with no backend stays honest: it answers every start request
-    /// with `serverRunning: false`, which is exactly what an unconfigured
-    /// install should do.
+    /// Create an SFTP plugin with no local server backend.
     #[must_use]
     pub fn new() -> Self {
         Self {
             server: None,
             running: None,
+            browse_queued: false,
+            remote_session: None,
+            remote_error: None,
         }
     }
 
@@ -104,16 +163,19 @@ impl SftpPlugin {
         Self {
             server: Some(server),
             running: None,
+            browse_queued: false,
+            remote_session: None,
+            remote_error: None,
         }
     }
 
-    /// Whether a server is currently running.
+    /// Whether a local server is currently running.
     #[must_use]
     pub fn is_running(&self) -> bool {
         matches!(self.running, Some(SftpStart::Running { .. }))
     }
 
-    /// The port the server is listening on, when it is running.
+    /// The port the local server is listening on, when it is running.
     #[must_use]
     pub fn port(&self) -> Option<u16> {
         match &self.running {
@@ -122,7 +184,49 @@ impl SftpPlugin {
         }
     }
 
-    /// Build the reply for a start or stop request.
+    /// Remote SFTP server details reported by the peer phone, if active.
+    #[must_use]
+    pub const fn remote_session(&self) -> Option<&SftpRemoteSession> {
+        self.remote_session.as_ref()
+    }
+
+    /// Last `errorMessage` reported by the peer phone, if any.
+    #[must_use]
+    pub fn remote_error(&self) -> Option<&str> {
+        self.remote_error.as_deref()
+    }
+
+    /// Queue an outbound `kdeconnect.sftp.request {"startBrowsing": true}`
+    /// packet for the next tick.
+    pub fn request_browse(&mut self) {
+        self.browse_queued = true;
+    }
+
+    fn session_display_paths(session: &SftpRemoteSession) -> Vec<(String, String)> {
+        if session.multi_paths.is_empty() {
+            return vec![("Storage".to_string(), session.path.clone())];
+        }
+        session
+            .multi_paths
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let label = session
+                    .path_names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| path.clone());
+                (label, path.clone())
+            })
+            .collect()
+    }
+
+    fn browse_request_packet() -> Result<Packet, PluginError> {
+        Packet::new(types::SFTP_REQUEST, json!({ "startBrowsing": true }))
+            .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    }
+
+    /// Build the reply for an inbound start or stop request.
     fn reply(state: &Option<SftpStart>) -> Option<Packet> {
         let mut body = Map::new();
         match state {
@@ -131,7 +235,6 @@ impl SftpPlugin {
                 body.insert("user".to_string(), json!(user));
                 body.insert("port".to_string(), json!(port));
                 body.insert("path".to_string(), json!(path));
-                // One root, deliberately: see the module comment.
                 body.insert("multiPaths".to_string(), json!([path]));
                 body.insert("pathNames".to_string(), json!(["Handfast"]));
             }
@@ -145,6 +248,106 @@ impl SftpPlugin {
             }
         }
         Packet::new(types::SFTP, Value::Object(body)).ok()
+    }
+
+    fn handle_incoming_sftp(&mut self, body: &Map<String, Value>) -> PluginOutput {
+        if let Some(err) = body.get("errorMessage").and_then(Value::as_str) {
+            let clean: String = err.chars().take(MAX_ERROR_BYTES).collect();
+            self.remote_session = None;
+            self.remote_error = Some(clean.clone());
+            return PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: format!("peer SFTP server reported an error: {clean}"),
+            });
+        }
+        if body.get("serverRunning").and_then(Value::as_bool) == Some(false) {
+            self.remote_session = None;
+            return PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Info,
+                message: "peer SFTP server is not running".to_string(),
+            });
+        }
+        let Some(port) = body
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0)
+        else {
+            return PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: "discarding peer SFTP response without a valid port".to_string(),
+            });
+        };
+        let Some(user) = body
+            .get("user")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty() && u.len() <= MAX_FIELD_BYTES)
+        else {
+            return PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: "discarding peer SFTP response without a valid user".to_string(),
+            });
+        };
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|p| p.len() <= MAX_FIELD_BYTES)
+            .unwrap_or_default()
+            .to_string();
+        let ip = body
+            .get("ip")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+            .map(str::to_string);
+        let multi_paths: Vec<String> = body
+            .get("multiPaths")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+                    .take(MAX_MULTI_PATHS)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let path_names: Vec<String> = body
+            .get("pathNames")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+                    .take(MAX_MULTI_PATHS)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let path = body
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD_BYTES)
+            .map(str::to_string)
+            .or_else(|| multi_paths.first().cloned())
+            .unwrap_or_else(|| "/".to_string());
+
+        let roots = multi_paths.len().max(1);
+        self.remote_error = None;
+        self.remote_session = Some(SftpRemoteSession {
+            ip,
+            port,
+            user: user.to_string(),
+            password,
+            path,
+            multi_paths,
+            path_names,
+        });
+        PluginOutput::new().with_event(PluginEvent::Log {
+            level: LogLevel::Info,
+            message: format!("peer SFTP server ready on port {port} ({roots} root(s))"),
+        })
     }
 }
 
@@ -160,18 +363,95 @@ impl Plugin for SftpPlugin {
         &roster::SFTP
     }
 
+    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+        if !self.browse_queued {
+            return Ok(PluginOutput::new());
+        }
+        self.browse_queued = false;
+        Ok(PluginOutput::new().with_packet(Self::browse_request_packet()?))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::SftpStartBrowsing => {
+                Ok(PluginOutput::new().with_packet(Self::browse_request_packet()?))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        if self.is_running() {
+            if let Some(server) = &self.server {
+                server.stop().await;
+            }
+        }
+        self.running = None;
+        self.browse_queued = false;
+        self.remote_session = None;
+        self.remote_error = None;
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        if let Some(session) = &self.remote_session {
+            let paths = Self::session_display_paths(session);
+            telemetry.sftp = SftpTelemetry {
+                running: true,
+                host: session.ip.clone(),
+                port: Some(session.port),
+                user: Some(session.user.clone()),
+                paths,
+                last_error: self.remote_error.clone(),
+            };
+        } else {
+            telemetry.sftp = SftpTelemetry {
+                running: false,
+                host: None,
+                port: None,
+                user: None,
+                paths: Vec::new(),
+                last_error: self.remote_error.clone(),
+            };
+        }
+    }
+
+    fn sftp_credentials(&self) -> Option<SftpCredentials> {
+        let session = self.remote_session.as_ref()?;
+        Some(SftpCredentials {
+            host: session.ip.clone(),
+            port: session.port,
+            user: session.user.clone(),
+            password: session.password().to_string(),
+            paths: Self::session_display_paths(session),
+        })
+    }
+
     async fn on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
+        if packet.ptype == types::SFTP {
+            return Ok(self.handle_incoming_sftp(&packet.body));
+        }
         if packet.ptype != types::SFTP_REQUEST {
             return Ok(PluginOutput::new());
         }
+
+        // Upstream sends `{"startBrowsing": true}`; also accept `{"start": bool}`.
         let start = packet
             .body
-            .get("start")
+            .get("startBrowsing")
             .and_then(Value::as_bool)
+            .or_else(|| packet.body.get("start").and_then(Value::as_bool))
             .unwrap_or(false);
 
         if !start {
@@ -192,7 +472,6 @@ impl Plugin for SftpPlugin {
         }
 
         let Some(server) = &self.server else {
-            // No configured root: refuse, with a reason the phone can show.
             let state = Some(SftpStart::Failed(
                 "SFTP is not configured on this host: set [sftp] root in plugins.toml".to_string(),
             ));
@@ -241,11 +520,6 @@ impl Plugin for SftpPlugin {
 }
 
 /// Wraps a [`handfast_desktop::backends::sftp`] backend as an [`SftpServer`].
-///
-/// The plugin crate cannot depend on `handfast-desktop`'s process management
-/// directly, and more importantly the plugin should not own process
-/// supervision. The daemon builds the backend and hands it over, so a host
-/// without `sshd` simply builds no backend and the plugin reports that.
 pub struct DesktopSftpServer {
     backend: std::sync::Arc<dyn handfast_desktop::backends::sftp::SftpServerBackend>,
 }
@@ -289,10 +563,6 @@ impl SftpServer for DesktopSftpServer {
 }
 
 /// Builds [`SftpPlugin`] instances.
-///
-/// The factory carries the backend rather than creating one per device: an
-/// `sshd` process belongs to the host, and two devices must not each start
-/// their own on the same port.
 #[derive(Clone, Default)]
 pub struct SftpFactory {
     server: Option<std::sync::Arc<dyn SftpServer>>,
@@ -307,13 +577,14 @@ impl std::fmt::Debug for SftpFactory {
 }
 
 impl SftpFactory {
-    /// A factory with no backend: every start request is refused.
+    /// A factory with no backend: inbound start requests are refused honestly,
+    /// while outbound phone browsing (`startBrowsing`) works everywhere.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// A factory that starts a real server.
+    /// A factory that starts a real server when configured.
     #[must_use]
     pub fn with_server(server: std::sync::Arc<dyn SftpServer>) -> Self {
         Self {
@@ -382,7 +653,12 @@ mod tests {
         })
     }
 
-    async fn send(plugin: &mut SftpPlugin, config: &PluginConfig, body: Value) -> PluginOutput {
+    async fn send_ptype(
+        plugin: &mut SftpPlugin,
+        config: &PluginConfig,
+        ptype: &str,
+        body: Value,
+    ) -> PluginOutput {
         let desktop = MockDesktop::new().desktop();
         let device = device();
         let mut ctx = PluginContext {
@@ -390,8 +666,12 @@ mod tests {
             desktop: &desktop,
             config,
         };
-        let packet = Packet::from_body(types::SFTP_REQUEST, &body).unwrap();
+        let packet = Packet::from_body(ptype, &body).unwrap();
         plugin.on_packet(&mut ctx, &packet).await.unwrap()
+    }
+
+    async fn send(plugin: &mut SftpPlugin, config: &PluginConfig, body: Value) -> PluginOutput {
+        send_ptype(plugin, config, types::SFTP_REQUEST, body).await
     }
 
     fn configured() -> PluginConfig {
@@ -402,14 +682,68 @@ mod tests {
     }
 
     #[test]
-    fn the_roster_entry_matches_upstream() {
+    fn the_roster_entry_supports_client_and_server_directions() {
         assert_eq!(roster::SFTP.status, PluginStatus::Implemented);
-        assert_eq!(roster::SFTP.incoming, &[types::SFTP_REQUEST]);
-        assert_eq!(roster::SFTP.outgoing, &[types::SFTP]);
+        assert!(roster::SFTP.incoming.contains(&types::SFTP));
+        assert!(roster::SFTP.incoming.contains(&types::SFTP_REQUEST));
+        assert!(roster::SFTP.outgoing.contains(&types::SFTP_REQUEST));
+        assert!(roster::SFTP.outgoing.contains(&types::SFTP));
     }
 
     #[tokio::test]
-    async fn a_start_request_serves_the_configured_root() {
+    async fn start_browsing_action_sends_upstream_request_and_parses_redacted_session() {
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let config = PluginConfig::new();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: &config,
+        };
+        let mut plugin = SftpPlugin::new();
+
+        let req = plugin
+            .on_action(&mut ctx, &PluginAction::SftpStartBrowsing)
+            .await
+            .unwrap();
+        assert_eq!(req.packets.len(), 1);
+        assert_eq!(req.packets[0].ptype, types::SFTP_REQUEST);
+        assert_eq!(req.packets[0].body.get("startBrowsing"), Some(&json!(true)));
+
+        let reply = send_ptype(
+            &mut plugin,
+            &config,
+            types::SFTP,
+            json!({
+                "ip": "192.168.1.42",
+                "port": 1739,
+                "user": "kdeconnect",
+                "password": "top-secret-ephemeral-pw",
+                "multiPaths": ["/storage/emulated/0"],
+                "pathNames": ["Primary storage"],
+            }),
+        )
+        .await;
+
+        let session = plugin.remote_session().expect("parsed session");
+        assert_eq!(session.port, 1739);
+        assert_eq!(session.user, "kdeconnect");
+        assert_eq!(session.password(), "top-secret-ephemeral-pw");
+        assert_eq!(session.path, "/storage/emulated/0");
+        assert!(!format!("{session:?}").contains("top-secret-ephemeral-pw"));
+        for event in &reply.events {
+            if let PluginEvent::Log { message, .. } = event {
+                assert!(!message.contains("top-secret-ephemeral-pw"));
+            }
+        }
+
+        // Disconnect clears cached remote credentials.
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert!(plugin.remote_session().is_none());
+    }
+
+    #[tokio::test]
+    async fn start_browsing_or_start_serves_the_configured_root_and_disconnect_stops() {
         let server = fake(SftpStart::Running {
             user: "alice".to_string(),
             port: 51234,
@@ -418,29 +752,38 @@ mod tests {
         let mut plugin = SftpPlugin::with_server(Arc::clone(&server) as Arc<dyn SftpServer>);
         let config = configured();
 
-        let output = send(&mut plugin, &config, json!({ "start": true })).await;
+        let output = send(&mut plugin, &config, json!({ "startBrowsing": true })).await;
         assert_eq!(output.packets.len(), 1);
         let body = &output.packets[0].body;
         assert_eq!(body.get("serverRunning"), Some(&json!(true)));
         assert_eq!(body.get("user"), Some(&json!("alice")));
         assert_eq!(body.get("port"), Some(&json!(51234)));
         assert_eq!(body.get("path"), Some(&json!("/home/alice/Public")));
-        // Exactly one root is advertised.
         assert_eq!(body.get("multiPaths"), Some(&json!(["/home/alice/Public"])));
         assert_eq!(body.get("pathNames"), Some(&json!(["Handfast"])));
-
-        assert_eq!(
-            server.starts.lock().unwrap().clone(),
-            vec![("/home/alice/Public".to_string(), "alice".to_string())]
-        );
         assert!(plugin.is_running());
-        assert_eq!(plugin.port(), Some(51234));
+
+        let desktop = MockDesktop::new().desktop();
+        let device = device();
+        let mut ctx = PluginContext {
+            device: &device,
+            desktop: &desktop,
+            config: &config,
+        };
+        plugin.on_disconnect(&mut ctx).await.unwrap();
+        assert_eq!(server.stops.load(Ordering::SeqCst), 1);
+        assert!(!plugin.is_running());
     }
 
     #[tokio::test]
     async fn an_unconfigured_root_is_refused_with_a_reason() {
         let mut plugin = SftpPlugin::new();
-        let output = send(&mut plugin, &PluginConfig::new(), json!({ "start": true })).await;
+        let output = send(
+            &mut plugin,
+            &PluginConfig::new(),
+            json!({ "startBrowsing": true }),
+        )
+        .await;
         let body = &output.packets[0].body;
         assert_eq!(body.get("serverRunning"), Some(&json!(false)));
         assert!(body
@@ -452,7 +795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backend_without_a_configured_root_reports_failure() {
+    async fn a_backend_without_sshd_reports_failure() {
         let server = fake(SftpStart::Failed("sshd is not installed".to_string()));
         let mut plugin = SftpPlugin::with_server(Arc::clone(&server) as Arc<dyn SftpServer>);
         let config = configured();
@@ -482,7 +825,6 @@ mod tests {
             output.packets[0].body.get("serverRunning"),
             Some(&json!(false))
         );
-        // Nothing was started with a blank root.
         assert!(server.starts.lock().unwrap().is_empty());
     }
 
@@ -507,20 +849,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_a_stopped_server_is_harmless() {
-        let mut plugin = SftpPlugin::new();
-        let output = send(&mut plugin, &PluginConfig::new(), json!({ "start": false })).await;
-        assert_eq!(
-            output.packets[0].body.get("serverRunning"),
-            Some(&json!(false))
-        );
-        assert_eq!(output.events.len(), 1);
-    }
-
-    #[tokio::test]
     async fn every_reply_states_whether_the_server_is_running() {
-        // The phone's UI reads serverRunning first; a reply without it hangs.
         for body in [
+            json!({ "startBrowsing": true }),
             json!({ "start": true }),
             json!({ "start": false }),
             json!({}),

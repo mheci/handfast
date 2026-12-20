@@ -1,18 +1,24 @@
 # Releasing
 
-Releases are cut from a tag. The tag must match the workspace version in
-`Cargo.toml`, for example `v0.3.0`.
+Releases are cut from a `v<MAJOR>.<MINOR>.<PATCH>` tag matching the workspace
+version in `Cargo.toml` (for example, `v0.3.0`), either automatically via
+[`.github/workflows/auto-release.yml`](../.github/workflows/auto-release.yml) or
+manually by pushing a tag.
 
 ## Assets
 
 | Platform | Asset | Build host |
 | --- | --- | --- |
-| Debian 12, amd64 | `handfast_<version>_debian12_amd64.deb` | `rust:1.90-bookworm` |
-| Ubuntu 24.04, amd64 | `handfast_<version>_ubuntu24.04_amd64.deb` | `ubuntu-24.04` |
+| Debian 13 (Trixie, latest Stable), amd64 | `handfast_<version>_debian13_amd64.deb` | `rust:1.95-trixie` |
+| Debian 12 (Bookworm), amd64 | `handfast_<version>_debian12_amd64.deb` | `rust:1.95-bookworm` |
+| Ubuntu 26.04 LTS, amd64 | `handfast_<version>_ubuntu26.04_amd64.deb` | `ubuntu-26.04` |
+| Ubuntu 24.04 LTS, amd64 | `handfast_<version>_ubuntu24.04_amd64.deb` | `ubuntu-24.04` |
+| Fedora, x86_64 | `handfast-<version>-1.fedora.x86_64.rpm` | `fedora:latest` |
 | Arch Linux, x86_64 | `handfast-bin-<pkgver>-1-x86_64.pkg.tar.zst` | `archlinux:latest` |
+| NixOS / Nix Flakes (`x86_64-linux`, `aarch64-linux`) | Verified by `nix flake check` & `nix build .#handfast` | `ubuntu-latest` + Determinate Nix |
 | Windows 11, x64 | `handfast-<msi-version>-x64.msi` | `windows-latest` |
-| Linux x86_64, portable | `handfast-x86_64-unknown-linux-gnu` | `ubuntu-latest` |
-| Windows x64, portable | `handfast-x86_64-pc-windows-msvc.exe` | `windows-latest` |
+| Linux x86_64, portable | `handfast-x86_64-unknown-linux-gnu` | `rust:1.95-bookworm` |
+| Windows x64, portable (signed releases) | `handfast-x86_64-pc-windows-msvc.exe` & `handfast-x86_64-pc-windows-msvc-winui.zip` | `windows-latest` |
 | All platforms | `THIRD-PARTY-NOTICES.md` | `ubuntu-latest` |
 | Every file above | `SHA256SUMS` | `ubuntu-latest` |
 
@@ -20,19 +26,69 @@ The Debian package version replaces `-` with `~`. The Arch package version
 replaces `-` with `_`. The MSI version drops any pre-release suffix. For
 `0.3.0` every asset uses `0.3.0`.
 
-Every job builds the same binary with `cargo run -p xtask -- build`, which is
-`cargo build --release --locked -p handfast-daemon --features gui`. The Linux
-jobs install the X11 and Wayland development packages first. The portable assets
-are the same binary without a package around it; `handfast update` downloads the
-asset for its target triple and checks it against `SHA256SUMS`.
+Every job builds with `cargo run -p xtask -- build`, which runs
+`cargo build --release --locked -p handfast-daemon --features gui`. On Windows
+MSVC, `build.rs` generates a multi-size (`16/32/48/256`) `handfast.ico` and
+embeds both the application icon and `VERSIONINFO` metadata into `handfast.exe`
+via `rc.exe`, exports `handfast_daemon.dll` (the C-ABI bridge), and `xtask msi`
+publishes a self-contained native **WinUI 3** desktop studio
+(`ui/winui/Handfast.WinUI.csproj`, Windows App SDK 1.6, `-p:SelfContained=true`)
+into `target/release/winui/`, harvesting it with WiX `heat.exe` so clean
+Windows 11 machines require no preinstalled `.NET 10` runtime. `xtask portable`
+bundles `dist/handfast-x86_64-pc-windows-msvc-winui.zip` alongside the
+standalone `handfast-x86_64-pc-windows-msvc.exe` updater asset. The Linux jobs
+install the X11, Wayland, and OpenGL development packages for the `eframe` GUI.
+The portable assets are signed on Windows; `handfast update` downloads the bare
+binary asset for its target triple and verifies `SHA256SUMS` (+ Authenticode
+with full-chain revocation checks on Windows).
+
+## Automated release cuts & Mend Renovate
+
+### Mend Renovate (`renovate.json`)
+
+Repository dependencies are kept up to date by **Mend Renovate** (`renovate.json`)
+across:
+
+- **Cargo** (`Cargo.toml` / `Cargo.lock` workspace + `fuzz/`)
+- **NuGet** (`ui/winui` and `ui/winui-tests`)
+- **Nix Flakes** (`flake.nix` / `flake.lock`)
+- **GitHub Actions & CI containers** (with `helpers:pinGitHubActionDigests` SHA pinning)
+
+Renovate uses Conventional Commits (`fix(deps):` for runtime Cargo and WinUI
+NuGet dependencies; `chore(deps):` / `chore(ci):` / `chore(nix):` for dev, fuzz,
+Nix, and CI tooling) and auto-merges passing PRs once all required CI checks
+succeed.
+
+### Automated Release Pipeline (`.github/workflows/auto-release.yml`)
+
+1. **Prepare Release PR (`prepare-release-pr`)**:
+   - Triggered on pushes to `main` (ignoring `chore(release):` commits) or
+     manually via `workflow_dispatch` (`bump: auto|patch|minor|major` or an
+     explicit `version: MAJOR.MINOR.PATCH`).
+   - Inspects Conventional Commits since the latest `v*` tag (`BREAKING CHANGE`
+     / `!:` -> major on `>=1.x`, minor on `0.x`; `feat:` -> minor; `fix:` /
+     `perf:` / `revert:` -> patch; skips cleanly when no releasable commits
+     exist on auto-push).
+   - Runs `cargo run -p xtask -- bump-version <next>` (atomically updating
+     `Cargo.toml`, internal `crates/*/Cargo.toml` path-dep versions, and
+     `ui/winui/Handfast.WinUI.csproj`), refreshes `Cargo.lock`, prepends notes
+     to `CHANGELOG.md`, writes `docs/releases/<next>.md` if absent, and opens
+     or updates the `release/v<next>` pull request (`chore(release): v<next>`).
+2. **Cut Tag & Publish (`cut-tag-and-publish` -> `release.yml`)**:
+   - When the release PR merges to `main` (so `Cargo.toml`'s workspace version
+     has no matching `v<version>` tag on `origin`), `auto-release.yml` creates
+     and pushes annotated tag `v<version>` and immediately calls
+     `./.github/workflows/release.yml` via `workflow_call` (`tag: v<version>`).
+   - Calling `release.yml` directly via `workflow_call` avoids GitHub's
+     `GITHUB_TOKEN` tag-push trigger suppression without requiring a PAT.
 
 ## Signing secrets
 
-The Windows job signs both `handfast.exe` and the MSI when both secrets are
-present, then runs `signtool verify /pa /all`. Without them it builds an
-unsigned MSI and the release still includes it. The 0.2.0 release is unsigned.
-The 0.3.0 Windows updater refuses an unsigned asset, so self-update needs a
-signed release. Set both secrets before tagging 0.3.0.
+The Windows job signs `handfast.exe`, `handfast_daemon.dll`, `Handfast.WinUI.exe`,
+and the `.msi` when both secrets are present, then runs `signtool verify /pa /all`.
+Without them it builds an unsigned MSI and the release still includes it. The
+Windows updater refuses an unsigned asset, so self-update requires a signed
+release.
 
 | Secret | Value |
 | --- | --- |
@@ -57,59 +113,69 @@ base64 -w0 handfast.pfx
 Store the single-line result in `WINDOWS_CERT_PFX_BASE64`. The PFX is written
 only to the runner's temporary directory and is removed by the `always()` step.
 
-## Cut a release
+## Manual release cut
 
-1. Update `[workspace.package] version` in `Cargo.toml` and the `version` field
-   of every path dependency in `crates/*/Cargo.toml`.
-2. Refresh `Cargo.lock`, then run the normal local checks.
-3. Add `docs/releases/<version>.md`. The publish job uses that file as the
-   release body when it exists, and falls back to `--generate-notes`.
-4. Commit and push. Wait for CI on `main` to pass.
-5. Tag the commit and push the tag:
+If you need to cut a release manually instead of merging an automated release PR:
+
+1. Run `cargo run -p xtask -- bump-version <version>` and `cargo check --workspace`
+   to refresh `Cargo.lock`, then run the normal local checks.
+2. Update `CHANGELOG.md` and add `docs/releases/<version>.md` (the publish job
+   uses that file as the release body when present, falling back to
+   `--generate-notes`).
+3. Commit, push to `main`, and wait for CI to pass.
+4. Tag the commit and push the tag:
 
    ```sh
-   git tag v0.3.0
+   git tag -a v0.3.0 -m "Release v0.3.0"
    git push origin v0.3.0
    ```
 
-6. The Release workflow checks the tag against `Cargo.toml`, builds the packages
-   and portable assets, signs the Windows files when the secrets are present,
-   writes `SHA256SUMS` and attaches every asset to the GitHub release.
+A manual `workflow_dispatch` run on `release.yml` builds and uploads run
+artifacts without publishing a GitHub release. Set `sign_windows` to `false` to
+build an unsigned MSI without signing secrets.
 
-A manual `workflow_dispatch` run builds and uploads run artifacts. Set
-`sign_windows` to false to build an unsigned MSI without the signing secrets.
-A tag push is also unsigned when the secrets are absent. The publish job only
-runs on a tag push, so a manual run never publishes.
-
-## Build the packages locally
+## Build packages locally
 
 ```sh
-cargo run -p xtask -- build      # target/release/handfast with the GUI
-cargo run -p xtask -- portable   # dist/handfast-<target>(.exe)
-cargo run -p xtask -- deb        # dist/handfast_<version>_debian12_amd64.deb
-cargo run -p xtask -- msi        # dist/handfast-<version>-x64.msi
-cargo run -p xtask -- package --glibc 2.36 --label debian12  # portable plus the host's deb
-cargo run -p xtask -- checksums  # dist/SHA256SUMS
+cargo run -p xtask -- build                                # target/release/handfast + WinUI 3 on Windows
+cargo run -p xtask -- portable                             # dist/handfast-<target>(.exe) (+ winui zip on Windows)
+cargo run -p xtask -- deb --glibc auto --label debian13    # dist/handfast_<version>_debian13_amd64.deb
+cargo run -p xtask -- rpm --label fedora --out dist        # dist/handfast-<version>-1.fedora.x86_64.rpm
+cargo run -p xtask -- arch --out dist                      # dist/handfast-bin-<pkgver>-1-x86_64.pkg.tar.zst
+cargo run -p xtask -- msi                                  # dist/handfast-<version>-x64.msi (self-contained WinUI 3)
+cargo run -p xtask -- checksums                            # dist/SHA256SUMS
+cargo run -p xtask -- bump-version 0.3.1                   # bump Cargo.toml, crates/*, and Handfast.WinUI.csproj
+nix flake check && nix build .#handfast                    # NixOS flake build & module check
 ```
 
-`xtask deb` calls `packaging/linux/make-deb.sh` and needs `dpkg-deb` and bash,
-so it runs on Debian or Ubuntu. Pass `--glibc 2.39 --label ubuntu24.04` for the
-Ubuntu package. `xtask msi` needs WiX 3.11 and resolves `candle.exe` and
-`light.exe` from `WIX_BIN` when set, otherwise from `PATH`.
+`xtask deb` calls `packaging/linux/make-deb.sh` (`dpkg-deb` + `bash`; `--glibc auto`
+auto-detects the host `libc6` version). `xtask rpm` calls
+`packaging/linux/make-rpm.sh` (`rpmbuild`). `xtask arch` calls
+`packaging/linux/make-arch.sh` (`makepkg`). `xtask msi` requires WiX Toolset
+3.14 (`heat.exe`, `candle.exe`, `light.exe`) resolved from `WIX_BIN` or `PATH`.
 
 ## Install
 
-Debian 12:
+Debian 13 (Trixie, latest Debian Stable) / Debian 12 (Bookworm):
 
 ```sh
-sudo apt install ./handfast_0.3.0_debian12_amd64.deb
+sudo apt install ./handfast_0.3.0_debian13_amd64.deb
+# or ./handfast_0.3.0_debian12_amd64.deb on Debian 12
 systemctl --user enable --now handfast
 ```
 
-Ubuntu 24.04:
+Ubuntu 26.04 LTS / Ubuntu 24.04 LTS:
 
 ```sh
-sudo apt install ./handfast_0.3.0_ubuntu24.04_amd64.deb
+sudo apt install ./handfast_0.3.0_ubuntu26.04_amd64.deb
+# or ./handfast_0.3.0_ubuntu24.04_amd64.deb on Ubuntu 24.04 LTS
+systemctl --user enable --now handfast
+```
+
+Fedora:
+
+```sh
+sudo dnf install ./handfast-0.3.0-1.fedora.x86_64.rpm
 systemctl --user enable --now handfast
 ```
 
@@ -120,34 +186,57 @@ sudo pacman -U handfast-bin-0.3.0-1-x86_64.pkg.tar.zst
 systemctl --user enable --now handfast
 ```
 
-The Linux packages install `/usr/bin/handfast`, the systemd user unit at
-`/usr/lib/systemd/user/handfast.service`, and the license and third-party
-notices under `/usr/share/doc/handfast` or `/usr/share/licenses/handfast-bin`.
-`systemctl --user enable --now handfast` starts the daemon at login.
-`handfast service install` writes a unit for the current binary instead, which
-is what a portable install under `~/.local/bin` needs.
+NixOS / Home Manager:
 
-Windows 11: open the MSI. It installs `handfast.exe` to
-`%LOCALAPPDATA%\Handfast`, adds a Start Menu shortcut named `Handfast` that runs
-`handfast gui`, and writes state to `%LOCALAPPDATA%\handfast`. The MSI runs
-`handfast service install` after the files land and `handfast service uninstall`
-before removal. Both actions log a failure and do not fail the install, so check
-`handfast service status`. The MSI cannot add the firewall rule, which needs an
-administrator. Run `handfast service install` once after the install to print
-the exact command, then run it elevated.
-
-```text
-netsh advfirewall firewall add rule name=Handfast dir=in action=allow program="C:\Users\<you>\AppData\Local\Handfast\handfast.exe" enable=yes
+```nix
+# flake.nix input: handfast.url = "github:mheci/handfast";
+imports = [ inputs.handfast.nixosModules.handfast ];
+services.handfast = {
+  enable = true;
+  openFirewall = true;
+  autostart = true;
+  withDesktopTools = true;
+};
 ```
 
-A per-user install cannot add the rule, and a logon task cannot answer the
-Windows firewall prompt. Until the rule exists the daemon runs but discovers no
-peers.
+Linux packages install `/usr/bin/handfast`, `/usr/lib/systemd/user/handfast.service`,
+`/usr/share/applications/handfast.desktop`, `/usr/share/icons/hicolor/scalable/apps/handfast.svg`,
+and license + third-party notices. `systemctl --user enable --now handfast`
+starts the daemon at login. `handfast service install` writes a unit for the
+current binary instead, which is what a portable install under `~/.local/bin`
+needs.
+
+Windows 11: open `handfast-0.3.0-x64.msi`. It installs per user to
+`%LOCALAPPDATA%\Handfast` (with the self-contained WinUI 3 bundle under
+`%LOCALAPPDATA%\Handfast\winui`), registers Add/Remove Programs branding, adds
+a Start Menu shortcut named `Handfast` (with `System.AppUserModel.ID = Handfast`),
+registers per-user logon autostart for both the console-free background daemon
+(`handfast service install` Task Scheduler task) and the minimized WinUI 3
+system tray client (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Handfast`),
+and starts the daemon immediately (`ServiceStart`). Enterprise or silent
+deployments can opt out of logon autostart with:
+
+```powershell
+msiexec /i handfast-0.3.0-x64.msi /qn ENABLE_AUTOSTART=0
+```
+
+On upgrade or uninstall, the MSI stops the running daemon before removing files
+and runs `handfast service uninstall` (removing both the Task Scheduler task and
+the `HKCU\...\Run` entry) only on full removal. Because a per-user install
+cannot add Windows Firewall rules, run `handfast service install` once after
+install to print the two elevated private-network `netsh` commands:
+
+```text
+netsh advfirewall firewall add rule name="Handfast (UDP 1716)" dir=in action=allow program="C:\Users\<you>\AppData\Local\Handfast\handfast.exe" protocol=UDP localport=1716 profile=private enable=yes
+netsh advfirewall firewall add rule name="Handfast (TCP 1716-1764)" dir=in action=allow program="C:\Users\<you>\AppData\Local\Handfast\handfast.exe" protocol=TCP localport=1716-1764 profile=private enable=yes
+```
+
+Until those rules exist, the daemon runs but discovers no peers.
 
 ## Upgrading from 0.2.0
 
-Windows: uninstall the 0.2.0 MSI once, then install 0.3.0. Use Settings > Apps >
-Installed apps > Handfast > Uninstall. Windows Installer cannot replace a
+Windows: uninstall the 0.2.0 MSI once (Settings > Apps > Installed apps >
+Handfast > Uninstall), then install 0.3.0. Windows Installer cannot replace a
 per-machine product with a per-user product without elevation, and both carry
 the same `UpgradeCode`. 0.3.0 and later upgrade in place with no manual step.
 
@@ -161,14 +250,12 @@ and its pairings.
 
 The workflow cannot prove these, so run them on the release candidate:
 
-- Install the MSI on Windows 11, open the Start Menu shortcut, confirm the
-  window opens and `handfast service status` shows the installed task. Run
-  `handfast service install` once to print the firewall command, add it as an
-  administrator, then uninstall and confirm the task is gone. Upgrade 0.3.0 to
-  the next build with the daemon running to exercise `CloseApplication`.
-- `dpkg-deb -I` and `dpkg-deb -c` on both debs. Confirm `handfast`, the unit and
-  the notices, and no `handfastd`.
-- `makepkg` in an `archlinux` container. Confirm the same file list.
-- `handfast update check` and `handfast update apply` from a draft release.
-- The real Android and KDE Connect desktop run in
-  [INTEROP.md](INTEROP.md).
+- Install the MSI on Windows 11, verify Add/Remove Programs icon, Start Menu
+  shortcut, `handfast service status`, `HKCU\...\Run\Handfast` entry, and
+  console-free sign-in autostart. Test `msiexec /i handfast.msi ENABLE_AUTOSTART=0`
+  and verify full uninstall removes both the task and Run key.
+- Inspect `.deb` (`dpkg-deb -I` / `dpkg-deb -c`), `.rpm` (`rpm -qip` / `rpm -qlp`),
+  and `.pkg.tar.zst` (`tar -tf`) archives for `/usr/bin/handfast`, the systemd
+  unit, `.desktop` file, `.svg` icon, and `THIRD-PARTY-NOTICES.md`.
+- Run `handfast update check` and `handfast update apply` from a draft release.
+- Run the real Android and KDE Connect desktop checklist in [INTEROP.md](INTEROP.md).

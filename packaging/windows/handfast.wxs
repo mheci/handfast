@@ -18,54 +18,104 @@
                   DowngradeErrorMessage="A newer version of Handfast is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <!-- Branding for Windows 11 Installed Apps / Add or Remove Programs
+         and the Start Menu shortcut. -->
+    <Icon Id="HandfastIcon.ico" SourceFile="ui\winui\Assets\handfast.ico" />
+    <Property Id="ARPPRODUCTICON" Value="HandfastIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/mheci/handfast" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mheci/handfast" />
+
     <!-- A per-user install cannot add the firewall rule, which needs an
          administrator. The daemon cannot discover peers until the rule exists,
          so the Add or Remove Programs entry carries the command. -->
     <Property Id="ARPCOMMENTS"
               Value="Handfast needs a firewall rule for UDP 1716 and TCP 1716-1764. Run 'handfast service install' and follow the printed netsh command from an administrator prompt." />
 
+    <!-- Public property controlling logon autostart and immediate post-install
+         daemon startup. Pass ENABLE_AUTOSTART=0 to msiexec to opt out. -->
+    <Property Id="ENABLE_AUTOSTART" Value="1" Secure="yes" />
+
     <!-- CloseApplication's parents are Product, Fragment and Module, not
-         Component. It sends WM_CLOSE so an upgrade can replace a running exe. -->
+         Component. It sends WM_CLOSE so an upgrade can replace running exes. -->
     <util:CloseApplication Id="CloseHandfast" Target="handfast.exe"
                            CloseMessage="yes" PromptToContinue="no" RebootPrompt="no" />
+    <util:CloseApplication Id="CloseHandfastWinUI" Target="Handfast.WinUI.exe"
+                           CloseMessage="yes" PromptToContinue="no" RebootPrompt="no" />
 
-    <!-- Both actions run as the installing user and log a failure without
-         failing the install: a missing autostart is repairable. -->
-    <CustomAction Id="ServiceInstall" FileKey="HandfastExe" ExeCommand="service install"
+    <!-- Stop any running headless daemon before replacing or removing files
+         (CloseApplication sends WM_CLOSE, which only affects GUI windows),
+         refresh and start the scheduled task on install or upgrade when
+         ENABLE_AUTOSTART="1", and remove it only on a real uninstall (not
+         during a major upgrade). -->
+    <CustomAction Id="ServiceStop" FileKey="HandfastExe" ExeCommand="service stop"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="ServiceUninstall" FileKey="HandfastExe" ExeCommand="service uninstall"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ServiceInstall" FileKey="HandfastExe" ExeCommand="service install"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="ServiceStart" FileKey="HandfastExe" ExeCommand="service start"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="ServiceInstall" After="InstallFiles">NOT Installed</Custom>
-      <Custom Action="ServiceUninstall" Before="RemoveFiles">REMOVE="ALL"</Custom>
+      <Custom Action="ServiceStop" Before="ServiceUninstall">Installed</Custom>
+      <Custom Action="ServiceUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="ServiceInstall" After="InstallFiles">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
+      <Custom Action="ServiceStart" After="ServiceInstall">NOT REMOVE="ALL" AND ENABLE_AUTOSTART="1"</Custom>
     </InstallExecuteSequence>
 
     <Feature Id="ProductFeature" Title="Handfast" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="WinUIComponents" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="AutostartRegistry" />
     </Feature>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="Handfast" />
+        <Directory Id="INSTALLFOLDER" Name="Handfast">
+          <Directory Id="WINUIDIR" Name="winui" />
+        </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder" />
     </Directory>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="HandfastExe" Guid="C3B8E0D2-5F4A-4A97-8B6E-1D2F3C4A5B60">
-        <File Id="HandfastExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <File Id="HandfastExe" Source="$(var.BinaryPath)" />
+        <File Id="HandfastDaemonDll" Source="$(var.DllPath)" />
         <File Id="ThirdPartyNotices" Source="$(var.NoticesPath)" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveWinUiDir" Directory="WINUIDIR" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\Handfast" Name="InstallDir"
+                       Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder"
                Guid="B2A5B0A4-6E39-4F6B-9F0C-7A2C8B3D9E41">
       <Shortcut Id="HandfastShortcut" Name="Handfast"
-                Description="Open the Handfast window"
-                Target="HandfastExe" Arguments="gui" WorkingDirectory="INSTALLFOLDER" />
+                Description="Open the Handfast desktop studio"
+                Target="[#HandfastExe]" Arguments="gui" WorkingDirectory="INSTALLFOLDER"
+                Icon="HandfastIcon.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Handfast" />
+      </Shortcut>
+      <RegistryValue Root="HKCU" Key="Software\Classes\AppUserModelId\Handfast"
+                     Name="DisplayName" Type="string" Value="Handfast" />
       <RegistryValue Root="HKCU" Key="Software\Handfast" Name="StartMenuShortcut"
                      Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="AutostartRegistry" Directory="INSTALLFOLDER"
+               Guid="E4D7C1A9-3B28-4E51-9C62-8F1A0D4E7B33">
+      <Condition>ENABLE_AUTOSTART = "1"</Condition>
+      <RegistryValue Root="HKCU"
+                     Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="Handfast"
+                     Type="string"
+                     Value="&quot;[WINUIDIR]Handfast.WinUI.exe&quot; --minimized"
+                     KeyPath="yes" />
+      <RemoveRegistryValue Root="HKCU"
+                           Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                           Name="Handfast" />
     </Component>
   </Product>
 </Wix>

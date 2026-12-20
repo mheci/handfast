@@ -51,15 +51,15 @@ async fn main() -> ExitCode {
 async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::SelfTest => {
-            let report = run_self_test().await?;
+            let report = Box::pin(run_self_test()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::TlsSelfTest => {
-            let report = run_tls_self_test().await?;
+            let report = Box::pin(run_tls_self_test()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::PayloadSelfTest => {
-            let report = run_payload_self_test().await?;
+            let report = Box::pin(run_payload_self_test()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Vectors { dir } => {

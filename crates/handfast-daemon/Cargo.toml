@@ -6,23 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "handfast"
 path = "src/bin/handfast.rs"
 
 [features]
-# The window. Off by default, so a plain `cargo build` is the headless build.
+# Desktop GUI support. On Linux/Unix this enables the `eframe` 8-view client;
+# on Windows the native WinUI 3 desktop client runs over the C-ABI FFI bridge
+# with zero `eframe`/`egui` dependencies.
 gui = ["dep:eframe"]
 
 [dependencies]
 clap.workspace = true
-eframe = { version = "0.38.1", default-features = false, features = [
-    "accesskit",
-    "default_fonts",
-    "glow",
-    "wayland",
-    "x11",
-], optional = true }
 handfast-desktop = { path = "../handfast-desktop", version = "0.3.0" }
 handfast-net = { path = "../handfast-net", version = "0.3.0" }
 handfast-plugins = { path = "../handfast-plugins", version = "0.3.0" }
@@ -38,11 +36,26 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_Security_WinTrust",
+    "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -55,5 +68,5 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 
-[lints.rust]
-unsafe_code = "deny"
+[lints]
+workspace = true

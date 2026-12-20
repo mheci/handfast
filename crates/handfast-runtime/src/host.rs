@@ -1,6 +1,6 @@
 //! Per-device plugin host with panic isolation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,15 +8,17 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use handfast_desktop::Desktop;
-use handfast_proto::Packet;
+use handfast_proto::{Capabilities, Packet};
 
 use crate::config::PluginConfig;
 use crate::device::Device;
 use crate::error::{PluginError, RuntimeError};
 use crate::event::PluginEvent;
 use crate::plugin::{
-    desktop_available, Plugin, PluginContext, PluginOutput, PluginStatus, Registry,
+    desktop_available, slot_status_from_meta, Plugin, PluginAction, PluginContext, PluginOutput,
+    PluginStatus, Registry,
 };
+use crate::telemetry::{DeviceTelemetry, SftpCredentials};
 use crate::transfer::Transfer;
 
 /// Maximum time one plugin call may run.
@@ -49,6 +51,24 @@ enum Call<'a> {
     Packet(&'a Packet),
     Disconnect,
     Tick,
+    Action(&'a PluginAction),
+}
+
+/// Whether a runtime error represents an unrecoverable fault that must disable
+/// the plugin for the remainder of the device session.
+///
+/// Panics, timeouts and missing required desktop adapters disable the plugin;
+/// transient backend errors, malformed packets and rejected user actions do not.
+const fn is_fatal_plugin_error(error: &RuntimeError) -> bool {
+    matches!(
+        error,
+        RuntimeError::PluginPanicked { .. }
+            | RuntimeError::PluginTimedOut { .. }
+            | RuntimeError::PluginFailed {
+                source: PluginError::UnsupportedDesktop(_),
+                ..
+            }
+    )
 }
 
 async fn invoke(
@@ -69,6 +89,7 @@ async fn invoke(
         Call::Packet(packet) => Box::pin(plugin.on_packet(&mut ctx, packet)),
         Call::Disconnect => Box::pin(plugin.on_disconnect(&mut ctx)),
         Call::Tick => Box::pin(plugin.on_tick(&mut ctx)),
+        Call::Action(action) => Box::pin(plugin.on_action(&mut ctx, action)),
     };
     match tokio::time::timeout(PLUGIN_TIMEOUT, AssertUnwindSafe(future).catch_unwind()).await {
         Ok(Ok(Ok(output))) => Ok(output),
@@ -88,7 +109,9 @@ pub struct DeviceHost {
     config: Arc<PluginConfig>,
     plugins: Vec<Box<dyn Plugin>>,
     enabled: HashSet<&'static str>,
+    user_disabled: HashSet<&'static str>,
     failed: HashSet<&'static str>,
+    failure_reasons: HashMap<&'static str, String>,
 }
 
 impl DeviceHost {
@@ -121,12 +144,17 @@ impl DeviceHost {
             config,
             plugins,
             enabled,
+            user_disabled: HashSet::new(),
             failed: HashSet::new(),
+            failure_reasons: HashMap::new(),
         }
     }
 
-    /// Enable or disable a plugin. Returns `false` for unknown or planned
-    /// plugins.
+    /// Enable or disable a plugin synchronously (e.g. before [`Self::on_connect`]).
+    ///
+    /// Returns `false` for unknown, planned, or desktop-unsupported plugins when
+    /// enabling. Use [`Self::set_plugin_enabled_live`] to hot-toggle a plugin on
+    /// an already connected session so `on_disconnect` / `on_connect` hooks run.
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
         let Some(plugin) = self
             .plugins
@@ -140,18 +168,186 @@ impl DeviceHost {
             return false;
         }
         if enabled {
+            if !desktop_available(&self.desktop, meta.desktop) {
+                return false;
+            }
+            self.user_disabled.remove(meta.name);
             self.enabled.insert(meta.name);
             self.failed.remove(meta.name);
+            self.failure_reasons.remove(meta.name);
         } else {
+            self.user_disabled.insert(meta.name);
             self.enabled.remove(meta.name);
         }
         true
+    }
+
+    /// Hot-toggle a plugin on a live connected session.
+    ///
+    /// - Disabling an enabled plugin runs its `on_disconnect` cleanup hook (for
+    ///   example releasing screensaver inhibition, closing mirrored
+    ///   notifications, or stopping an SFTP server) and removes it from the
+    ///   active set.
+    /// - Re-enabling a desktop-supported plugin clears any previous fault state,
+    ///   inserts it into the active set, and runs its `on_connect` hook so any
+    ///   initial state/capability packets are returned immediately in
+    ///   [`Dispatch::packets`].
+    pub async fn set_plugin_enabled_live(&mut self, name: &str, enabled: bool) -> Dispatch {
+        let mut result = Dispatch::default();
+        let Self {
+            device,
+            desktop,
+            config,
+            plugins,
+            enabled: enabled_set,
+            user_disabled,
+            failed,
+            failure_reasons,
+        } = self;
+
+        let Some(plugin) = plugins.iter_mut().find(|plugin| plugin.meta().name == name) else {
+            result.errors.push(RuntimeError::PluginFailed {
+                plugin: "unknown",
+                source: PluginError::InvalidAction(format!("unknown plugin {name}")),
+            });
+            return result;
+        };
+        let meta = plugin.meta();
+        if meta.status != PluginStatus::Implemented {
+            result.errors.push(RuntimeError::PluginFailed {
+                plugin: meta.name,
+                source: PluginError::UnsupportedAction(meta.name),
+            });
+            return result;
+        }
+
+        if !enabled {
+            user_disabled.insert(meta.name);
+            let was_enabled = enabled_set.remove(meta.name);
+            failed.remove(meta.name);
+            failure_reasons.remove(meta.name);
+            if was_enabled {
+                match invoke(plugin.as_mut(), device, desktop, config, Call::Disconnect).await {
+                    Ok(output) => result.absorb(output),
+                    Err(error) => result.errors.push(error),
+                }
+            }
+            return result;
+        }
+
+        if !desktop_available(desktop, meta.desktop) {
+            result.errors.push(RuntimeError::PluginFailed {
+                plugin: meta.name,
+                source: PluginError::UnsupportedDesktop(meta.desktop.as_str()),
+            });
+            return result;
+        }
+
+        user_disabled.remove(meta.name);
+        let already_healthy = enabled_set.contains(meta.name) && !failed.contains(meta.name);
+        enabled_set.insert(meta.name);
+        failed.remove(meta.name);
+        failure_reasons.remove(meta.name);
+        if !already_healthy {
+            match invoke(plugin.as_mut(), device, desktop, config, Call::Connect).await {
+                Ok(output) => result.absorb(output),
+                Err(error) => {
+                    if is_fatal_plugin_error(&error) {
+                        failed.insert(meta.name);
+                        failure_reasons.insert(meta.name, error.to_string());
+                    }
+                    result.errors.push(error);
+                }
+            }
+        }
+        result
     }
 
     /// Whether a plugin is enabled.
     #[must_use]
     pub fn is_enabled(&self, name: &str) -> bool {
         self.enabled.contains(name)
+    }
+
+    /// Whether a plugin has faulted during this session.
+    #[must_use]
+    pub fn is_healthy(&self, name: &str) -> bool {
+        !self.failed.contains(name)
+    }
+
+    /// Borrow the host's configured desktop adapters.
+    #[must_use]
+    pub const fn desktop(&self) -> &Desktop {
+        &self.desktop
+    }
+
+    /// Compute advertised capabilities for the currently enabled and healthy
+    /// plugins on this session.
+    ///
+    /// # Errors
+    ///
+    /// Fails only if a plugin metadata table contains a malformed packet type.
+    pub fn active_capabilities(&self) -> Result<Capabilities, RuntimeError> {
+        let mut incoming = Vec::new();
+        let mut outgoing = Vec::new();
+        for plugin in &self.plugins {
+            let meta = plugin.meta();
+            if meta.status != PluginStatus::Implemented
+                || !self.enabled.contains(meta.name)
+                || self.failed.contains(meta.name)
+            {
+                continue;
+            }
+            incoming.extend(meta.incoming.iter().copied());
+            outgoing.extend(meta.outgoing.iter().copied());
+        }
+        Ok(Capabilities::new(incoming, outgoing)?)
+    }
+
+    /// Assemble a structured [`DeviceTelemetry`] and 31-plugin health snapshot
+    /// using this host's installed desktop adapters.
+    #[must_use]
+    pub fn telemetry(&self) -> DeviceTelemetry {
+        self.telemetry_for(&self.desktop)
+    }
+
+    /// Assemble a structured [`DeviceTelemetry`] and 31-plugin health snapshot
+    /// evaluated against `desktop`.
+    #[must_use]
+    pub fn telemetry_for(&self, desktop: &Desktop) -> DeviceTelemetry {
+        let mut snapshot = DeviceTelemetry::default();
+        let mut slots = Vec::with_capacity(self.plugins.len());
+        for plugin in &self.plugins {
+            let meta = plugin.meta();
+            let is_enabled = self.enabled.contains(meta.name);
+            let fault = self.failure_reasons.get(meta.name).map(String::as_str);
+            if is_enabled && !self.failed.contains(meta.name) {
+                plugin.telemetry(&mut snapshot);
+            }
+            slots.push(slot_status_from_meta(
+                meta,
+                desktop,
+                Some(is_enabled),
+                fault,
+            ));
+        }
+        snapshot.plugins = slots;
+        snapshot
+    }
+
+    /// Retrieve on-demand remote SFTP credentials if the `sftp` plugin is
+    /// currently enabled, healthy, and holds an active peer SFTP session.
+    #[must_use]
+    pub fn sftp_credentials(&self) -> Option<SftpCredentials> {
+        for plugin in &self.plugins {
+            let meta = plugin.meta();
+            if self.enabled.contains(meta.name) && !self.failed.contains(meta.name) {
+                if let Some(creds) = plugin.sftp_credentials() {
+                    return Some(creds);
+                }
+            }
+        }
+        None
     }
 
     /// Call `on_connect` on every enabled plugin.
@@ -165,6 +361,8 @@ impl DeviceHost {
             plugins,
             enabled,
             failed,
+            failure_reasons,
+            ..
         } = self;
         for plugin in plugins.iter_mut() {
             let meta = plugin.meta();
@@ -177,13 +375,16 @@ impl DeviceHost {
             match invoke(plugin.as_mut(), device, desktop, config, Call::Connect).await {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
-                    newly_failed.push(meta.name);
+                    if is_fatal_plugin_error(&error) {
+                        newly_failed.push((meta.name, error.to_string()));
+                    }
                     result.errors.push(error);
                 }
             }
         }
-        for name in newly_failed {
+        for (name, reason) in newly_failed {
             failed.insert(name);
+            failure_reasons.insert(name, reason);
         }
         result
     }
@@ -199,6 +400,8 @@ impl DeviceHost {
             plugins,
             enabled,
             failed,
+            failure_reasons,
+            ..
         } = self;
         for plugin in plugins.iter_mut() {
             let meta = plugin.meta();
@@ -222,13 +425,16 @@ impl DeviceHost {
             {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
-                    newly_failed.push(meta.name);
+                    if is_fatal_plugin_error(&error) {
+                        newly_failed.push((meta.name, error.to_string()));
+                    }
                     result.errors.push(error);
                 }
             }
         }
-        for name in newly_failed {
+        for (name, reason) in newly_failed {
             failed.insert(name);
+            failure_reasons.insert(name, reason);
         }
         result
     }
@@ -247,6 +453,8 @@ impl DeviceHost {
             plugins,
             enabled,
             failed,
+            failure_reasons,
+            ..
         } = self;
         for plugin in plugins.iter_mut() {
             let meta = plugin.meta();
@@ -259,13 +467,16 @@ impl DeviceHost {
             match invoke(plugin.as_mut(), device, desktop, config, Call::Tick).await {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
-                    newly_failed.push(meta.name);
+                    if is_fatal_plugin_error(&error) {
+                        newly_failed.push((meta.name, error.to_string()));
+                    }
                     result.errors.push(error);
                 }
             }
         }
-        for name in newly_failed {
+        for (name, reason) in newly_failed {
             failed.insert(name);
+            failure_reasons.insert(name, reason);
         }
         result
     }
@@ -291,6 +502,79 @@ impl DeviceHost {
             match invoke(plugin.as_mut(), device, desktop, config, Call::Disconnect).await {
                 Ok(output) => result.absorb(output),
                 Err(error) => result.errors.push(error),
+            }
+        }
+        result
+    }
+
+    /// Execute an outbound user/CLI/GUI action on its owning plugin.
+    ///
+    /// Routes via [`PluginAction::target_plugin`]. If the target plugin is
+    /// missing, disabled or previously faulted, `Dispatch.errors` records a
+    /// [`RuntimeError::PluginFailed`] with [`PluginError::UnsupportedAction`].
+    pub async fn act(&mut self, action: &PluginAction) -> Dispatch {
+        self.act_on(action.target_plugin(), action).await
+    }
+
+    /// Execute an outbound action on a named plugin.
+    pub async fn act_on(&mut self, plugin_name: &str, action: &PluginAction) -> Dispatch {
+        let mut result = Dispatch::default();
+        let Self {
+            device,
+            desktop,
+            config,
+            plugins,
+            enabled,
+            user_disabled,
+            failed,
+            failure_reasons,
+        } = self;
+        let Some(plugin) = plugins
+            .iter_mut()
+            .find(|plugin| plugin.meta().name == plugin_name)
+        else {
+            result.errors.push(RuntimeError::PluginFailed {
+                plugin: "unknown",
+                source: PluginError::InvalidAction(format!("unknown plugin {plugin_name}")),
+            });
+            return result;
+        };
+        let meta = plugin.meta();
+        // Outbound actions require an implemented, non-faulted plugin that the
+        // user has not explicitly disabled. Purely outbound sender actions on
+        // asymmetric plugins (such as sending presenter pointer packets from a
+        // host without a local presentation overlay) are permitted unless the
+        // plugin was explicitly disabled.
+        let allowed_outbound_sender = !enabled.contains(meta.name)
+            && !user_disabled.contains(meta.name)
+            && meta.desktop == crate::plugin::DesktopRequirement::Presenter;
+        if meta.status != PluginStatus::Implemented
+            || failed.contains(meta.name)
+            || user_disabled.contains(meta.name)
+            || (!enabled.contains(meta.name) && !allowed_outbound_sender)
+        {
+            result.errors.push(RuntimeError::PluginFailed {
+                plugin: meta.name,
+                source: PluginError::UnsupportedAction(meta.name),
+            });
+            return result;
+        }
+        match invoke(
+            plugin.as_mut(),
+            device,
+            desktop,
+            config,
+            Call::Action(action),
+        )
+        .await
+        {
+            Ok(output) => result.absorb(output),
+            Err(error) => {
+                if is_fatal_plugin_error(&error) {
+                    failed.insert(meta.name);
+                    failure_reasons.insert(meta.name, error.to_string());
+                }
+                result.errors.push(error);
             }
         }
         result
@@ -655,16 +939,217 @@ mod tests {
         let event = PluginEvent::ShareText {
             text: "hello".to_string(),
         };
+        let packet = ping();
         let mut dispatch = Dispatch::default();
         dispatch.absorb(
             PluginOutput::new()
-                .with_packet(ping())
+                .with_packet(packet.clone())
                 .with_event(event.clone())
                 .with_transfer(transfer.clone()),
         );
 
-        assert_eq!(dispatch.packets, vec![ping()]);
+        assert_eq!(dispatch.packets, vec![packet]);
         assert_eq!(dispatch.events, vec![event]);
         assert_eq!(dispatch.transfers, vec![transfer]);
+    }
+
+    struct ActionAndBackendPlugin {
+        meta: &'static PluginMeta,
+        fail_backend_once: bool,
+        fail_unsupported_desktop: bool,
+    }
+
+    #[async_trait]
+    impl Plugin for ActionAndBackendPlugin {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        async fn on_packet(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+            _packet: &Packet,
+        ) -> Result<PluginOutput, PluginError> {
+            if self.fail_unsupported_desktop {
+                return Err(PluginError::UnsupportedDesktop("test"));
+            }
+            if self.fail_backend_once {
+                self.fail_backend_once = false;
+                return Err(PluginError::Backend("transient failure".to_string()));
+            }
+            Ok(PluginOutput::new().with_event(PluginEvent::Ping { message: None }))
+        }
+
+        async fn on_action(
+            &mut self,
+            _ctx: &mut PluginContext<'_>,
+            action: &PluginAction,
+        ) -> Result<PluginOutput, PluginError> {
+            match action {
+                PluginAction::Ping { message } => {
+                    let body = match message {
+                        Some(msg) => json!({ "message": msg }),
+                        None => json!({}),
+                    };
+                    let packet = Packet::new(types::PING, body)
+                        .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                    Ok(PluginOutput::new().with_packet(packet))
+                }
+                _ => Err(PluginError::UnsupportedAction(self.meta.name)),
+            }
+        }
+    }
+
+    struct ActionFactory {
+        meta: &'static PluginMeta,
+        fail_backend_once: bool,
+        fail_unsupported_desktop: bool,
+    }
+
+    impl PluginFactory for ActionFactory {
+        fn meta(&self) -> &'static PluginMeta {
+            self.meta
+        }
+
+        fn create(&self) -> Box<dyn Plugin> {
+            Box::new(ActionAndBackendPlugin {
+                meta: self.meta,
+                fail_backend_once: self.fail_backend_once,
+                fail_unsupported_desktop: self.fail_unsupported_desktop,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_backend_error_does_not_permanently_disable_plugin() {
+        let mut host = host(vec![Box::new(ActionFactory {
+            meta: meta("ping", PluginStatus::Implemented, &[types::PING]),
+            fail_backend_once: true,
+            fail_unsupported_desktop: false,
+        })]);
+
+        let first = host.dispatch(&ping()).await;
+        assert_eq!(first.errors.len(), 1);
+        assert!(first.events.is_empty());
+
+        let second = host.dispatch(&ping()).await;
+        assert!(second.errors.is_empty());
+        assert_eq!(second.events, vec![PluginEvent::Ping { message: None }]);
+    }
+
+    #[tokio::test]
+    async fn unsupported_desktop_error_still_disables_plugin() {
+        let mut host = host(vec![Box::new(ActionFactory {
+            meta: meta("ping", PluginStatus::Implemented, &[types::PING]),
+            fail_backend_once: false,
+            fail_unsupported_desktop: true,
+        })]);
+
+        let first = host.dispatch(&ping()).await;
+        assert_eq!(first.errors.len(), 1);
+
+        let second = host.dispatch(&ping()).await;
+        assert!(second.errors.is_empty());
+        assert!(second.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn act_routes_outbound_action_and_handles_disabled_or_unknown() {
+        let mut host = host(vec![Box::new(ActionFactory {
+            meta: meta("ping", PluginStatus::Implemented, &[types::PING]),
+            fail_backend_once: false,
+            fail_unsupported_desktop: false,
+        })]);
+
+        let action = PluginAction::Ping {
+            message: Some("hi".to_string()),
+        };
+        let dispatched = host.act(&action).await;
+        assert!(dispatched.errors.is_empty());
+        assert_eq!(dispatched.packets.len(), 1);
+        assert_eq!(dispatched.packets[0].ptype, types::PING);
+        assert_eq!(dispatched.packets[0].body["message"], json!("hi"));
+
+        // Unsupported action on a registered plugin returns Non-Fatal error.
+        let unsupported = host.act_on("ping", &PluginAction::FindMyPhone).await;
+        assert_eq!(unsupported.errors.len(), 1);
+        assert!(host.act(&action).await.errors.is_empty());
+
+        // Disabled plugin refuses actions.
+        host.set_enabled("ping", false);
+        assert_eq!(host.act(&action).await.errors.len(), 1);
+
+        // Missing plugin refuses actions.
+        assert_eq!(host.act(&PluginAction::FindMyPhone).await.errors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_hot_toggle_runs_disconnect_and_connect_and_checks_desktop_adapter() {
+        let ping_calls = Arc::new(Mutex::new(Vec::new()));
+        let clip_calls = Arc::new(Mutex::new(Vec::new()));
+        let registry = Registry::new(vec![
+            Box::new(TestFactory {
+                meta: meta("ping", PluginStatus::Implemented, &[types::PING]),
+                calls: Arc::clone(&ping_calls),
+                panic_on_packet: false,
+                hang_on_packet: false,
+            }),
+            Box::new(TestFactory {
+                meta: meta_with_requirement(
+                    "clipboard",
+                    PluginStatus::Implemented,
+                    &[types::CLIPBOARD],
+                    DesktopRequirement::Clipboard,
+                ),
+                calls: Arc::clone(&clip_calls),
+                panic_on_packet: false,
+                hang_on_packet: false,
+            }),
+        ]);
+        let mut host = DeviceHost::new(device(), &registry, Desktop::default());
+        assert!(host.is_enabled("ping"));
+        assert!(!host.is_enabled("clipboard"));
+
+        // Disabling an active plugin runs on_disconnect.
+        let disabled = host.set_plugin_enabled_live("ping", false).await;
+        assert!(disabled.errors.is_empty());
+        assert!(!host.is_enabled("ping"));
+        assert_eq!(*ping_calls.lock().unwrap(), vec!["disconnect".to_string()]);
+
+        // Re-enabling runs on_connect.
+        let reenabled = host.set_plugin_enabled_live("ping", true).await;
+        assert!(reenabled.errors.is_empty());
+        assert!(host.is_enabled("ping"));
+        assert_eq!(
+            *ping_calls.lock().unwrap(),
+            vec!["disconnect".to_string(), "connect".to_string()]
+        );
+
+        // Enabling a plugin without its required desktop adapter reports UnsupportedDesktop.
+        let unsupported = host.set_plugin_enabled_live("clipboard", true).await;
+        assert_eq!(unsupported.errors.len(), 1);
+        assert!(!host.is_enabled("clipboard"));
+
+        // Telemetry reflects both healthy enabled and missing-adapter disabled slots.
+        let snapshot = host.telemetry();
+        assert_eq!(snapshot.plugins.len(), 2);
+        assert!(snapshot.plugins[0].enabled);
+        assert!(snapshot.plugins[0].healthy);
+        assert!(!snapshot.plugins[1].enabled);
+        assert!(!snapshot.plugins[1].desktop_supported);
+    }
+
+    #[test]
+    fn sftp_credentials_redact_password_in_debug() {
+        let creds = SftpCredentials {
+            host: Some("192.168.1.2".to_string()),
+            port: 1739,
+            user: "kdeconnect".to_string(),
+            password: "TOP_SECRET_PASSWORD".to_string(),
+            paths: vec![("Storage".to_string(), "/storage/emulated/0".to_string())],
+        };
+        let debug_str = format!("{creds:?}");
+        assert!(!debug_str.contains("TOP_SECRET_PASSWORD"));
+        assert!(debug_str.contains("<redacted>"));
     }
 }

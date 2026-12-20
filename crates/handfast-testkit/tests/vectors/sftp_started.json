@@ -1,12 +1,13 @@
 {
-  "id": 0,
+  "id": 1731691234570,
   "type": "kdeconnect.sftp",
   "body": {
-    "serverRunning": true,
-    "user": "alice",
-    "port": 1740,
-    "path": "/home/alice/Public",
-    "multiPaths": ["/home/alice/Public"],
-    "pathNames": ["Handfast"]
+    "ip": "192.168.1.42",
+    "port": 1739,
+    "user": "kdeconnect",
+    "password": "ephemeral-vector-token",
+    "path": "/storage/emulated/0",
+    "multiPaths": ["/storage/emulated/0"],
+    "pathNames": ["Primary storage"]
   }
 }

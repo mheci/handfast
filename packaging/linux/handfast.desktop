@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Handfast
+GenericName=Device Sync & Control
+Comment=Clean-room KDE Connect client for sharing files, notifications, SMS, media, and input
+Exec=handfast gui
+TryExec=handfast
+Icon=handfast
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=KDE Connect;Phone;Share;Notifications;SMS;Remote;MPRIS;
+StartupNotify=true
+StartupWMClass=handfast

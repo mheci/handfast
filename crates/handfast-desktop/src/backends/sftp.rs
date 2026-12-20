@@ -26,11 +26,11 @@
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use tempfile::NamedTempFile;
 
 use crate::error::{DesktopError, Result};
 
@@ -103,7 +103,7 @@ impl ServerRequest {
 /// A generated config plus the child that is reading it.
 struct Running {
     child: Child,
-    config_path: PathBuf,
+    _config_file: NamedTempFile,
 }
 
 /// Serves a directory over SFTP with a one-shot `sshd`.
@@ -156,7 +156,6 @@ impl SshdSftp {
         if let Some(mut running) = guard.take() {
             let _ = running.child.kill();
             let _ = running.child.wait();
-            let _ = std::fs::remove_file(&running.config_path);
         }
     }
 }
@@ -177,14 +176,18 @@ fn free_port() -> Result<u16> {
         .map_err(|error| DesktopError::Backend(format!("no local address: {error}")))
 }
 
-/// Write the generated config next to the session's temporary files.
-fn write_config(body: &str) -> Result<PathBuf> {
-    let path = std::env::temp_dir().join(format!("handfast-sshd-{}.conf", std::process::id()));
-    let mut file = std::fs::File::create(&path)
+/// Write the generated config into a private, exclusively created temp file.
+fn write_config(body: &str) -> Result<NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("handfast-sshd-")
+        .suffix(".conf")
+        .tempfile()
         .map_err(|error| DesktopError::Backend(format!("config file: {error}")))?;
     file.write_all(body.as_bytes())
         .map_err(|error| DesktopError::Backend(format!("config write: {error}")))?;
-    Ok(path)
+    file.flush()
+        .map_err(|error| DesktopError::Backend(format!("config flush: {error}")))?;
+    Ok(file)
 }
 
 #[async_trait]
@@ -194,30 +197,28 @@ impl SftpServerBackend for SshdSftp {
         self.stop_inner();
 
         let port = free_port()?;
-        let config_path = write_config(&request.config(port))?;
+        let config_file = write_config(&request.config(port))?;
         let child = Command::new(PROGRAM)
             .arg("-D")
             .arg("-e")
             .arg("-f")
-            .arg(&config_path)
+            .arg(config_file.path())
             .arg("-p")
             .arg(port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| {
-                let _ = std::fs::remove_file(&config_path);
-                match error.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        DesktopError::Unsupported("sshd is not installed")
-                    }
-                    _ => DesktopError::Backend(format!("sshd: {error}")),
-                }
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => DesktopError::Unsupported("sshd is not installed"),
+                _ => DesktopError::Backend(format!("sshd: {error}")),
             })?;
 
         if let Ok(mut guard) = self.running.lock() {
-            *guard = Some(Running { child, config_path });
+            *guard = Some(Running {
+                child,
+                _config_file: config_file,
+            });
         }
         Ok(port)
     }

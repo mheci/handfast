@@ -2,11 +2,12 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":semanticCommits",
     ":automergeAll",
     ":automergeDigest",
     ":automergeRequireAllStatusChecks",
-    ":rebaseStalePrs",
-    ":semanticCommitsDisabled"
+    ":rebaseStalePrs"
   ],
   "enabled": true,
   "timezone": "Africa/Cairo",
@@ -19,13 +20,81 @@
   "rangeStrategy": "bump",
   "prHourlyLimit": 10,
   "prConcurrentLimit": 20,
+  "cargo": {
+    "enabled": true
+  },
+  "nuget": {
+    "enabled": true
+  },
+  "nix": {
+    "enabled": true
+  },
+  "github-actions": {
+    "enabled": true
+  },
   "lockFileMaintenance": {
     "enabled": true,
-    "automerge": true
+    "automerge": true,
+    "semanticCommitType": "chore",
+    "semanticCommitScope": "deps"
   },
   "packageRules": [
     {
-      "description": "Auto-merge every dependency update",
+      "description": "Runtime Cargo minor and patch updates trigger patch releases",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dependencies", "workspace.dependencies"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "deps",
+      "groupName": "cargo runtime minor and patch dependencies"
+    },
+    {
+      "description": "Runtime Cargo major updates remain individual PRs",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dependencies", "workspace.dependencies"],
+      "matchUpdateTypes": ["major"],
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Cargo dev, build, and fuzz dependencies",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dev-dependencies", "build-dependencies"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps",
+      "groupName": "cargo dev and build dependencies"
+    },
+    {
+      "description": "Fuzz workspace Cargo dependencies",
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["fuzz/**"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "fuzz",
+      "groupName": "fuzz cargo dependencies"
+    },
+    {
+      "description": "WinUI 3 NuGet packages",
+      "matchManagers": ["nuget"],
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "winui-deps",
+      "groupName": "winui nuget packages"
+    },
+    {
+      "description": "Nix flake inputs",
+      "matchManagers": ["nix"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "nix",
+      "groupName": "nix flake inputs"
+    },
+    {
+      "description": "GitHub Actions and CI container updates",
+      "matchManagers": ["github-actions"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "ci",
+      "groupName": "github actions and ci containers"
+    },
+    {
+      "description": "Auto-merge every passing dependency update",
       "matchManagers": ["*"],
       "matchUpdateTypes": [
         "major",
@@ -42,10 +111,6 @@
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": true
-    },
-    {
-      "matchManagers": ["github-actions"],
-      "automerge": true
     }
   ]
 }

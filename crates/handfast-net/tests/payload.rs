@@ -3,6 +3,8 @@
 //! Every test that binds a port in 1739-1764 holds [`PORTS`] so parallel tests
 //! in this binary cannot collide.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -49,6 +51,17 @@ fn limits() -> PayloadLimits {
         io_timeout: Duration::from_secs(2),
         ..PayloadLimits::default()
     }
+    .with_ephemeral_ports()
+}
+
+fn production_port_limits() -> PayloadLimits {
+    PayloadLimits {
+        connect_timeout: Duration::from_secs(2),
+        handshake_timeout: Duration::from_secs(2),
+        accept_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        ..PayloadLimits::default()
+    }
 }
 
 fn payload(size: usize) -> Vec<u8> {
@@ -81,13 +94,8 @@ fn dummy_peer() -> PayloadPeer {
 }
 
 fn free_port() -> u16 {
-    for port in 1739..=1764 {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
-            return port;
-        }
-    }
-    panic!("no free payload port in 1739-1764");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
 }
 
 fn loopback(port: u16) -> SocketAddr {
@@ -807,9 +815,9 @@ async fn pending_cap_waits_then_times_out() {
 
 #[tokio::test]
 async fn ports_outside_the_range_are_rejected_before_dialing() {
-    let (service, _certificate) = payload_service(limits());
+    let (service, _certificate) = payload_service(production_port_limits());
     let peer = dummy_peer();
-    for port in [1716, 1765] {
+    for port in [0, 1716, 1765] {
         let error = service
             .connect(
                 peer.clone(),
@@ -825,6 +833,19 @@ async fn ports_outside_the_range_are_rejected_before_dialing() {
             "{error:?}"
         );
     }
+
+    let (ephemeral_service, _) = payload_service(limits());
+    let zero_err = ephemeral_service
+        .connect(
+            peer,
+            PayloadOffer {
+                size: PayloadSize::Known(1),
+                port: 0,
+            },
+        )
+        .await
+        .expect_err("port 0 is always invalid");
+    assert!(matches!(zero_err, PayloadError::PortOutOfRange(0)));
 }
 
 #[tokio::test]
