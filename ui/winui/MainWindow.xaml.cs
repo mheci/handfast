@@ -548,7 +548,6 @@ public sealed partial class MainWindow : Window
     private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
     {
         double w = e.NewSize.Width;
-        TitleSubtitleText.Visibility = w >= 760 ? Visibility.Visible : Visibility.Collapsed;
         CustomTitleBar.Padding = w < 720
             ? new Thickness(48, 0, 148, 0)
             : new Thickness(14, 0, 152, 0);

@@ -308,7 +308,7 @@ jobs:
         if: steps.signing.outputs.sign == 'true'
         shell: pwsh
         run: |
-          foreach ($bin in @("target\release\handfast.exe", "target\release\handfast_daemon.dll", "target\release\winui\handfast_daemon.dll", "target\release\winui\Handfast.WinUI.exe")) {
+          foreach ($bin in @("target\release\handfast.exe", "target\release\handfast_daemon.dll", "target\release\winui\handfast_daemon.dll", "target\release\winui\Handfast.exe")) {
             if (Test-Path $bin) {
               & $env:SIGNTOOL sign /fd SHA256 /f $env:PFX_PATH /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $bin
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }

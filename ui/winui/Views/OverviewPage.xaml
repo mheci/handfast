@@ -16,7 +16,7 @@
             <controls:EmptyStateCard
                 x:Name="OfflineEmptyCard"
                 Glyph="&#xE703;"
-                Title="Connecting to Handfast Daemon"
+                Title="Connecting to Handfast"
                 Description="Checking local background daemon status..."
                 ActionText="Start Daemon"
                 Visibility="Collapsed"

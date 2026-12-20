@@ -52,12 +52,6 @@
                     FontSize="13"
                     FontWeight="SemiBold"
                     VerticalAlignment="Center" />
-                <TextBlock
-                    x:Name="TitleSubtitleText"
-                    Text="KDE Connect"
-                    FontSize="12"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    VerticalAlignment="Center" />
                 <controls:StatusPill
                     x:Name="TitleDaemonPill"
                     Text="Connecting..."
@@ -183,11 +177,11 @@
                                     x:Name="QuitAppButton"
                                     Grid.Column="1"
                                     Content="Quit"
-                                    AutomationProperties.Name="Exit Handfast desktop client completely"
+                                    AutomationProperties.Name="Quit Handfast"
                                     HorizontalAlignment="Stretch"
                                     FontSize="11.5"
                                     Padding="8,4"
-                                    ToolTipService.ToolTip="Exit Handfast desktop client completely"
+                                    ToolTipService.ToolTip="Quit Handfast"
                                     Click="OnQuitAppClicked" />
                             </Grid>
                         </StackPanel>
@@ -297,15 +291,15 @@
                                     AutomationProperties.Name="Restart background daemon"
                                     Padding="10,5"
                                     FontSize="12.5"
-                                    ToolTipService.ToolTip="Restart the background Handfast daemon process"
+                                    ToolTipService.ToolTip="Restart Handfast"
                                     Visibility="Collapsed"
                                     Click="OnDaemonRestartClicked" />
 
                                 <Button
                                     x:Name="DaemonToggleButton"
                                     Content="Start Daemon"
-                                    AutomationProperties.Name="Start or stop background daemon"
-                                    ToolTipService.ToolTip="Start or stop the background Handfast daemon process"
+                                    AutomationProperties.Name="Start or stop Handfast"
+                                    ToolTipService.ToolTip="Start or stop Handfast"
                                     Padding="10,5"
                                     FontSize="12.5"
                                     Click="OnDaemonToggleClicked" />

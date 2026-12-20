@@ -632,7 +632,7 @@ impl HandfastApp {
         }
         self.share_view.dialog_open = true;
         let opts = FileDialogOptions {
-            title: "Select File(s) to Share via Handfast".to_string(),
+            title: "Select files to share".to_string(),
             ..FileDialogOptions::default()
         };
         let target = device_id;
@@ -647,11 +647,8 @@ impl HandfastApp {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    let pending = dialogs::pick_files_async(
-                        "Select File(s) to Share via Handfast",
-                        None,
-                        s.waker.clone(),
-                    );
+                    let pending =
+                        dialogs::pick_files_async("Select files to share", None, s.waker.clone());
                     s.fallback_pickers
                         .push((FallbackPickerKind::ShareFiles(target.clone()), pending));
                 }
@@ -666,7 +663,7 @@ impl HandfastApp {
         }
         self.share_view.dialog_open = true;
         let opts = FileDialogOptions {
-            title: "Select Folder (Top-Level <= 100 Files) to Share".to_string(),
+            title: "Select folder to share".to_string(),
             ..FileDialogOptions::default()
         };
         let target = device_id;
@@ -681,11 +678,8 @@ impl HandfastApp {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let pending = dialogs::pick_folder_async(
-                        "Select Folder to Share via Handfast",
-                        None,
-                        s.waker.clone(),
-                    );
+                    let pending =
+                        dialogs::pick_folder_async("Select folder to share", None, s.waker.clone());
                     s.fallback_pickers
                         .push((FallbackPickerKind::ShareFolder(target.clone()), pending));
                 }
@@ -1430,7 +1424,7 @@ impl HandfastApp {
                             .truncate(),
                     )
                     .child(
-                        text(format!("KDE Connect v{}", env!("CARGO_PKG_VERSION")))
+                        text(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .font(k.ty.caption())
                             .color(k.c.text_muted)
                             .truncate(),
@@ -1678,7 +1672,7 @@ impl HandfastApp {
             Button::new("Quit")
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .help("Exit Handfast GUI")
+                .help("Quit Handfast")
                 .on_press(|app: &mut Self, tx: &mut Tx| {
                     app.request_quit(Some(tx));
                 })

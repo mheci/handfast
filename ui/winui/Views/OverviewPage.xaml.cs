@@ -156,7 +156,7 @@ public sealed partial class OverviewPage : Page
             (string title, string desc) = _controller.ConnectionKind switch
             {
                 DaemonConnectionKind.Connecting => (
-                    "Connecting to Handfast Daemon",
+                    "Connecting to Handfast",
                     "Checking local background daemon status and device connections..."),
                 DaemonConnectionKind.Unreachable => (
                     "Background Daemon Unreachable",

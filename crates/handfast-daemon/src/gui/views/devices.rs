@@ -69,7 +69,7 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
         return widgets::empty_state_card(
             k,
             "Daemon Not Running",
-            "Start the Handfast daemon to discover nearby KDE Connect peers and manage trusted pairings.",
+            "Start Handfast to discover nearby devices and manage pairings.",
             Some(start_btn),
         );
     };

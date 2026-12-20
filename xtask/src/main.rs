@@ -173,9 +173,9 @@ fn is_winui_self_contained(winui_dir: &Path) -> bool {
             return false;
         }
     }
-    std::fs::read_to_string(winui_dir.join("Handfast.WinUI.runtimeconfig.json")).is_ok_and(
-        |config| config.contains("\"includedFrameworks\"") && !config.contains("\"framework\""),
-    )
+    std::fs::read_to_string(winui_dir.join("Handfast.runtimeconfig.json")).is_ok_and(|config| {
+        config.contains("\"includedFrameworks\"") && !config.contains("\"framework\"")
+    })
 }
 
 /// Remove debug symbol (`.pdb`) files from a staged WinUI bundle so neither
@@ -262,7 +262,7 @@ fn build_winui_opts(self_contained: bool) -> bool {
             }
         }
 
-        // Copy the matching Rust FFI bridge DLL beside Handfast.WinUI.exe.
+        // Copy the matching Rust FFI bridge DLL beside winui\Handfast.exe.
         let dll_src = Path::new("target")
             .join("release")
             .join("handfast_daemon.dll");
@@ -449,7 +449,7 @@ fn verify_wxs_has_self_contained_runtime(wxs_path: &Path) -> Result<(), String> 
         "hostfxr.dll",
         "hostpolicy.dll",
         "microsoft.ui.xaml.dll",
-        "handfast.winui.runtimeconfig.json",
+        "handfast.runtimeconfig.json",
     ] {
         if !lower.contains(required) {
             return Err(format!(
@@ -1258,7 +1258,7 @@ mod tests {
             std::fs::write(dir.join(file), b"pe").unwrap();
         }
         std::fs::write(
-            dir.join("Handfast.WinUI.runtimeconfig.json"),
+            dir.join("Handfast.runtimeconfig.json"),
             r#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App"}}}"#,
         )
         .unwrap();
@@ -1266,7 +1266,7 @@ mod tests {
 
         // Self-contained runtimeconfig carries `includedFrameworks` and no external `framework`.
         std::fs::write(
-            dir.join("Handfast.WinUI.runtimeconfig.json"),
+            dir.join("Handfast.runtimeconfig.json"),
             r#"{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}"#,
         )
         .unwrap();
@@ -1289,7 +1289,7 @@ mod tests {
                 "<File Source=\"$(var.WinUIDir)\\hostfxr.dll\" />",
                 "<File Source=\"$(var.WinUIDir)\\hostpolicy.dll\" />",
                 "<File Source=\"$(var.WinUIDir)\\Microsoft.ui.xaml.dll\" />",
-                "<File Source=\"$(var.WinUIDir)\\Handfast.WinUI.runtimeconfig.json\" />",
+                "<File Source=\"$(var.WinUIDir)\\Handfast.runtimeconfig.json\" />",
                 "</Component></Fragment></Wix>\n",
             ),
         )
@@ -1299,7 +1299,7 @@ mod tests {
         let missing = temp.path().join("missing.wxs");
         std::fs::write(
             &missing,
-            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.exe\" /></Component></Fragment></Wix>\n",
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.exe\" /></Component></Fragment></Wix>\n",
         )
         .unwrap();
         let err = verify_wxs_has_self_contained_runtime(&missing)
@@ -1315,7 +1315,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
 
         let keep_files = [
-            dir.join("Handfast.WinUI.exe"),
+            dir.join("Handfast.exe"),
             dir.join("handfast_daemon.dll"),
             dir.join("resources.pri"),
             nested.join("Microsoft.ui.xaml.dll.mui"),
@@ -1323,7 +1323,7 @@ mod tests {
         for file in &keep_files {
             std::fs::write(file, b"keep").unwrap();
         }
-        let pdb_root = dir.join("Handfast.WinUI.pdb");
+        let pdb_root = dir.join("Handfast.pdb");
         let pdb_nested = nested.join("extra.PDB");
         std::fs::write(&pdb_root, b"symbols").unwrap();
         std::fs::write(&pdb_nested, b"symbols").unwrap();
@@ -1347,7 +1347,7 @@ mod tests {
         let clean = temp.path().join("clean.wxs");
         std::fs::write(
             &clean,
-            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.exe\" /></Component></Fragment></Wix>\n",
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.exe\" /></Component></Fragment></Wix>\n",
         )
         .unwrap();
         assert!(verify_wxs_has_no_pdbs(&clean).is_ok());
@@ -1355,7 +1355,7 @@ mod tests {
         let dirty = temp.path().join("dirty.wxs");
         std::fs::write(
             &dirty,
-            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.WinUI.PDB\" /></Component></Fragment></Wix>\n",
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Handfast.PDB\" /></Component></Fragment></Wix>\n",
         )
         .unwrap();
         let err = verify_wxs_has_no_pdbs(&dirty).expect_err("must reject .pdb entry");
@@ -1378,7 +1378,7 @@ mod tests {
             "ServiceStop",
             "ServiceStart",
             "WixQuietExec64",
-            "Target=\"[WINUIDIR]Handfast.WinUI.exe\"",
+            "Target=\"[WINUIDIR]Handfast.exe\"",
             "ARPPRODUCTICON",
             "AllowSameVersionUpgrades=\"yes\"",
         ] {

@@ -4,7 +4,7 @@
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>Handfast.WinUI</RootNamespace>
-    <AssemblyName>Handfast.WinUI</AssemblyName>
+    <AssemblyName>Handfast</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\handfast.ico</ApplicationIcon>
     <Platform Condition="'$(Platform)' == '' or '$(Platform)' == 'AnyCPU'">x64</Platform>
@@ -28,8 +28,8 @@
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <Version>0.3.0</Version>
     <Product>Handfast</Product>
-    <Company>Handfast Contributors</Company>
-    <FileDescription>Handfast KDE Connect Desktop Studio</FileDescription>
+    <Company>Handfast</Company>
+    <FileDescription>Handfast</FileDescription>
   </PropertyGroup>
 
   <ItemGroup>

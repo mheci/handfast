@@ -540,7 +540,7 @@ pub fn unit_file(exe: &Path, data_dir: &Path, log: &Path) -> String {
     format!(
         "\
 [Unit]
-Description=Handfast KDE Connect daemon
+Description=Handfast
 Documentation=https://github.com/mheci/handfast
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -924,13 +924,13 @@ fn windows_delete_task() -> Cmd {
 #[cfg(any(windows, test))]
 fn resolve_sibling_winui_exe(handfast_exe: &Path) -> Option<PathBuf> {
     let exe_dir = handfast_exe.parent()?;
-    let staged = exe_dir.join("winui").join("Handfast.WinUI.exe");
+    let staged = exe_dir.join("winui").join("Handfast.exe");
     if staged.is_file() {
         return Some(staged);
     }
-    let sibling = exe_dir.join("Handfast.WinUI.exe");
-    if sibling.is_file() {
-        return Some(sibling);
+    let legacy_staged = exe_dir.join("winui").join("Handfast.WinUI.exe");
+    if legacy_staged.is_file() {
+        return Some(legacy_staged);
     }
     None
 }
@@ -1169,7 +1169,7 @@ mod tests {
         assert_eq!(
             unit,
             r#"[Unit]
-Description=Handfast KDE Connect daemon
+Description=Handfast
 Documentation=https://github.com/mheci/handfast
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -1661,7 +1661,7 @@ WantedBy=default.target
         let winui_dir = bin_dir.join("winui");
         std::fs::create_dir_all(&winui_dir).unwrap();
         let handfast_exe = bin_dir.join("handfast.exe");
-        let winui_exe = winui_dir.join("Handfast.WinUI.exe");
+        let winui_exe = winui_dir.join("Handfast.exe");
         std::fs::write(&handfast_exe, b"pe").unwrap();
         std::fs::write(&winui_exe, b"pe").unwrap();
 

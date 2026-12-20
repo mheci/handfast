@@ -89,11 +89,11 @@ pub fn view(app: &HandfastApp, k: &Kit, _overlays: &mut Vec<El>) -> El {
     let Some(snapshot) = running_snapshot(&app.state) else {
         let (title, desc) = match &app.state {
             DaemonState::Unknown => (
-                "Connecting to Handfast Daemon",
+                "Connecting to Handfast",
                 "Querying the local control channel for status and live telemetry…",
             ),
             DaemonState::Stopped => (
-                "Handfast Daemon is Stopped",
+                "Handfast is Stopped",
                 "Start the background daemon to advertise this desktop on your LAN, answer pairing prompts, and sync telemetry.",
             ),
             DaemonState::Unreachable(err) => ("Control Channel Unreachable", err.as_str()),

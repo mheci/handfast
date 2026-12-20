@@ -28,8 +28,7 @@
     <!-- A per-user install cannot add the firewall rule, which needs an
          administrator. The daemon cannot discover peers until the rule exists,
          so the Add or Remove Programs entry carries the command. -->
-    <Property Id="ARPCOMMENTS"
-              Value="Handfast needs a firewall rule for UDP 1716 and TCP 1716-1764. Run 'handfast service install' and follow the printed netsh command from an administrator prompt." />
+    <Property Id="ARPCOMMENTS" Value="Handfast" />
 
     <!-- Public property controlling logon autostart and immediate post-install
          daemon startup. Pass ENABLE_AUTOSTART=0 to msiexec to opt out. -->
@@ -105,8 +104,8 @@
     <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder"
                Guid="B2A5B0A4-6E39-4F6B-9F0C-7A2C8B3D9E41">
       <Shortcut Id="HandfastShortcut" Name="Handfast"
-                Description="Open the Handfast desktop studio"
-                Target="[WINUIDIR]Handfast.WinUI.exe" WorkingDirectory="WINUIDIR"
+                Description="Handfast"
+                Target="[WINUIDIR]Handfast.exe" WorkingDirectory="WINUIDIR"
                 Icon="HandfastIcon.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Handfast" />
       </Shortcut>
@@ -123,7 +122,7 @@
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Handfast"
                      Type="string"
-                     Value="&quot;[WINUIDIR]Handfast.WinUI.exe&quot; --minimized"
+                     Value="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
                      KeyPath="yes" />
       <RemoveRegistryValue Root="HKCU"
                            Key="Software\Microsoft\Windows\CurrentVersion\Run"

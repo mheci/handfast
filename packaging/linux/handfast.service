@@ -1,5 +1,5 @@
 [Unit]
-Description=Handfast KDE Connect daemon
+Description=Handfast
 Documentation=https://github.com/mheci/handfast
 After=graphical-session.target
 PartOf=graphical-session.target

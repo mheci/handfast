@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
-#[command(name = "handfast", version, about = "Handfast KDE Connect client")]
+#[command(name = "handfast", version, about = "Handfast")]
 struct Cli {
     /// State directory. Defaults to the platform data directory.
     #[arg(long, global = true)]
