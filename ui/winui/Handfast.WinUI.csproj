@@ -44,6 +44,9 @@
     <Content Include="Assets\handfast.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <Content Include="Assets\handfast.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <!-- Prune ~170 non-en-US WindowsAppSDK .mui satellite folders while keeping en-us/en-US intact. -->
