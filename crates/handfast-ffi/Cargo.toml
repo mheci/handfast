@@ -9,6 +9,7 @@ repository.workspace = true
 [lib]
 name = "handfast_daemon"
 crate-type = ["cdylib"]
+doc = false
 
 [dependencies]
 handfast-daemon = { path = "../handfast-daemon", version = "0.3.0" }
