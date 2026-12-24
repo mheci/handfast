@@ -44,7 +44,6 @@ use crate::tray::{
 };
 
 pub mod log_viewer;
-pub mod prefs;
 pub mod theme;
 pub mod views;
 pub mod widgets;

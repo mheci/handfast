@@ -14,7 +14,9 @@ public static class Program
     {
         LaunchOptions.Current = LaunchOptions.Parse(args);
 
+#if SMOKE_VIEWS
         if (!LaunchOptions.Current.SmokeViews)
+#endif
         {
             // Enforce per-data_dir single instance via the audited Rust Win32
             // named-mutex + wake-event guard before initializing WinUI XAML.

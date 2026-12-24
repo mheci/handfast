@@ -320,6 +320,8 @@ fn run_cargo(task: &Task) -> bool {
                 "--features",
                 "gui",
             ]);
+            #[cfg(windows)]
+            command.args(["-p", "handfast-ffi"]);
         }
         Task::Check
         | Task::Winui

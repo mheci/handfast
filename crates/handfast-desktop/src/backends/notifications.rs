@@ -12,72 +12,20 @@ use crate::error::{DesktopError, Result};
 use crate::model::{Notification, Urgency};
 use crate::traits::Notifier;
 
+use super::process::{ProcessOutput, ProcessRunner, StdProcessRunner};
+
 const PROGRAM: &str = "notify-send";
 const GDBUS: &str = "gdbus";
 
 const MAX_PEER_ID_BYTES: usize = 512;
 const MAX_TRACKED_IDS: usize = 1024;
 const REPLACE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Output captured from a finished command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutput {
-    /// Exit code, or `None` when the process ended without one.
-    pub code: Option<i32>,
-    /// Captured standard output, trimmed.
-    pub stdout: String,
-    /// Captured standard error, trimmed.
-    pub stderr: String,
-}
-
-impl CommandOutput {
-    /// Whether the command exited successfully.
-    #[must_use]
-    pub fn success(&self) -> bool {
-        self.code == Some(0)
-    }
-}
-
-/// Runs an external command.
-#[async_trait]
-pub trait CommandRunner: Send + Sync {
-    /// Run `program` with `args` and capture its exit status and output.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be spawned.
-    async fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput>;
-}
-
-/// A [`CommandRunner`] backed by [`tokio::process::Command`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioCommandRunner;
-
-#[async_trait]
-impl CommandRunner for TokioCommandRunner {
-    async fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            tokio::process::Command::new(program)
-                .kill_on_drop(true)
-                .args(args)
-                .output(),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
-        Ok(CommandOutput {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        })
-    }
-}
 
 /// A notifier that delivers notifications with `notify-send` and closes them
 /// through the freedesktop notification daemon over D-Bus.
 #[derive(Clone)]
 pub struct CommandNotifier {
-    runner: Arc<dyn CommandRunner>,
+    runner: Arc<dyn ProcessRunner>,
     /// Peer notification ID to the ID `notify-send` assigned to the displayed
     /// notification.
     ids: Arc<Mutex<HashMap<String, u32>>>,
@@ -88,14 +36,14 @@ impl CommandNotifier {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(TokioCommandRunner),
+            runner: Arc::new(StdProcessRunner::new()),
             ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// Build a notifier over a custom runner.
     #[must_use]
-    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
         Self {
             runner,
             ids: Arc::new(Mutex::new(HashMap::new())),
@@ -130,10 +78,10 @@ impl CommandNotifier {
     async fn close_backend(&self, id: u32) -> Result<()> {
         let output = self
             .runner
-            .run(GDBUS, &Self::close_args(id))
+            .run(GDBUS, &Self::close_args(id), None)
             .await
             .map_err(|error| spawn_error(GDBUS, error))?;
-        if !output.success() {
+        if !output.success {
             return Err(exit_error(GDBUS, &output));
         }
         Ok(())
@@ -162,15 +110,16 @@ fn spawn_error(program: &'static str, error: io::Error) -> DesktopError {
     }
 }
 
-fn exit_error(program: &str, output: &CommandOutput) -> DesktopError {
+fn exit_error(program: &str, output: &ProcessOutput) -> DesktopError {
     let status = match output.code {
         Some(code) => format!("exit code {code}"),
         None => "terminated by a signal".to_string(),
     };
-    let detail = if output.stderr.is_empty() {
+    let stderr = output.stderr_trimmed();
+    let detail = if stderr.is_empty() {
         status
     } else {
-        format!("{status}: {}", output.stderr)
+        format!("{status}: {stderr}")
     };
     DesktopError::Backend(format!("{program} failed with {detail}"))
 }
@@ -187,16 +136,19 @@ impl Notifier for CommandNotifier {
         let args = Self::args(notification);
         let output = self
             .runner
-            .run(PROGRAM, &args)
+            .run(PROGRAM, &args, None)
             .await
             .map_err(|error| spawn_error(PROGRAM, error))?;
-        if !output.success() {
+        if !output.success {
             return Err(exit_error(PROGRAM, &output));
         }
         let Some(peer_id) = peer_id else {
             return Ok(());
         };
-        let backend_id = output.stdout.trim().parse::<u32>().ok();
+        let backend_id = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok();
         // Store the new id before closing the old one, so a cancelled close
         // cannot leave the displayed notification untracked.
         let previous = {
@@ -238,6 +190,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::backends::process::ProcessHandle;
 
     #[derive(Debug, Clone)]
     enum FakeOutcome {
@@ -305,8 +258,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl CommandRunner for FakeRunner {
-        async fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+    impl ProcessRunner for FakeRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _stdin: Option<&[u8]>,
+        ) -> io::Result<ProcessOutput> {
             self.calls
                 .lock()
                 .unwrap()
@@ -325,24 +283,36 @@ mod tests {
                 self.notify.lock().unwrap().clone()
             };
             match &outcome {
-                FakeOutcome::Success { stdout } => Ok(CommandOutput {
-                    code: Some(0),
-                    stdout: stdout.clone(),
-                    stderr: String::new(),
-                }),
-                FakeOutcome::Exit { code, stderr } => Ok(CommandOutput {
-                    code: Some(*code),
-                    stdout: String::new(),
-                    stderr: stderr.clone(),
-                }),
+                FakeOutcome::Success { stdout } => Ok(ProcessOutput::ok(stdout.as_bytes())),
+                FakeOutcome::Exit { code, stderr } => {
+                    Ok(ProcessOutput::failed(Some(*code), stderr.as_bytes()))
+                }
                 FakeOutcome::Spawn(kind) => Err(io::Error::new(*kind, "no such program")),
             }
+        }
+
+        fn spawn_detached(&self, _program: &str, _args: &[String]) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "not used by CommandNotifier",
+            ))
+        }
+
+        fn spawn_managed(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> io::Result<Arc<dyn ProcessHandle>> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "not used by CommandNotifier",
+            ))
         }
     }
 
     fn notifier(outcome: FakeOutcome) -> (CommandNotifier, Arc<FakeRunner>) {
         let runner = FakeRunner::new(outcome);
-        let backend = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+        let backend = Arc::clone(&runner) as Arc<dyn ProcessRunner>;
         (CommandNotifier::with_runner(backend), runner)
     }
 
@@ -351,7 +321,7 @@ mod tests {
         gdbus: FakeOutcome,
     ) -> (CommandNotifier, Arc<FakeRunner>) {
         let runner = FakeRunner::with_close(notify, gdbus);
-        let backend = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+        let backend = Arc::clone(&runner) as Arc<dyn ProcessRunner>;
         (CommandNotifier::with_runner(backend), runner)
     }
 

@@ -9,6 +9,7 @@ members = [
     "crates/handfast-store",
     "crates/handfast-testkit",
     "crates/handfast-daemon",
+    "crates/handfast-ffi",
     "xtask",
 ]
 exclude = ["fuzz"]
@@ -32,7 +33,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-socket2 = { version = "0.6.7", features = ["all"] }
+socket2 = "0.6.7"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = "0.3.55"

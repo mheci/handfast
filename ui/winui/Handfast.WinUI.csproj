@@ -32,6 +32,14 @@
     <FileDescription>Handfast</FileDescription>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' or '$(EnableSmokeViews)' == 'true'">
+    <DefineConstants>$(DefineConstants);SMOKE_VIEWS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(Configuration)' != 'Debug' and '$(EnableSmokeViews)' != 'true'">
+    <Compile Remove="SmokeViewsRunner.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
   </ItemGroup>

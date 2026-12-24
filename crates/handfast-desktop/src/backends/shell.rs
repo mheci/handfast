@@ -1,7 +1,6 @@
 //! URL opening through `xdg-open`.
 
 use std::io;
-use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,41 +8,13 @@ use async_trait::async_trait;
 use crate::error::{DesktopError, Result};
 use crate::traits::Shell;
 
+use super::process::{ProcessRunner, StdProcessRunner};
+
 const PROGRAM: &str = "xdg-open";
-
-/// Starts one external process. Tests substitute a fake.
-pub trait Spawner: Send + Sync {
-    /// Start `program` with `args` and return without waiting for it to exit.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started.
-    fn spawn(&self, program: &str, args: &[&str]) -> io::Result<()>;
-}
-
-/// [`Spawner`] backed by [`tokio::process::Command`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioSpawner;
-
-impl Spawner for TokioSpawner {
-    fn spawn(&self, program: &str, args: &[&str]) -> io::Result<()> {
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        // The handler can outlive xdg-open, so reap it in the background
-        // instead of blocking the caller.
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        Ok(())
-    }
-}
 
 /// URL opening through `xdg-open`.
 pub struct XdgOpenShell {
-    spawner: Arc<dyn Spawner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl XdgOpenShell {
@@ -51,14 +22,14 @@ impl XdgOpenShell {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            spawner: Arc::new(TokioSpawner),
+            runner: Arc::new(StdProcessRunner::new()),
         }
     }
 
-    /// Build a shell adapter over a custom spawner.
+    /// Build a shell adapter over a custom runner.
     #[must_use]
-    pub fn with_spawner(spawner: Arc<dyn Spawner>) -> Self {
-        Self { spawner }
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
+        Self { runner }
     }
 }
 
@@ -91,62 +62,44 @@ impl Shell for XdgOpenShell {
                 "refusing to open disallowed URL scheme: {scheme}"
             )));
         }
-        self.spawner.spawn(PROGRAM, &[url]).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                DesktopError::Unsupported("xdg-open is not installed")
-            } else {
-                DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
-            }
-        })
+        self.runner
+            .spawn_detached(PROGRAM, &[url.to_string()])
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    DesktopError::Unsupported("xdg-open is not installed")
+                } else {
+                    DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
+                }
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::backends::process::fake::FakeProcessRunner;
 
-    struct FakeSpawner {
-        failure: Option<io::ErrorKind>,
-        calls: Mutex<Vec<(String, Vec<String>)>>,
-    }
-
-    impl FakeSpawner {
-        fn calls(&self) -> Vec<(String, Vec<String>)> {
-            self.calls.lock().unwrap().clone()
+    fn shell(failure: Option<io::ErrorKind>) -> (XdgOpenShell, Arc<FakeProcessRunner>) {
+        let runner = FakeProcessRunner::new();
+        if let Some(kind) = failure {
+            runner.push_detached(Err(io::Error::from(kind)));
         }
-    }
-
-    impl Spawner for FakeSpawner {
-        fn spawn(&self, program: &str, args: &[&str]) -> io::Result<()> {
-            self.calls.lock().unwrap().push((
-                program.to_string(),
-                args.iter().map(|arg| arg.to_string()).collect(),
-            ));
-            match self.failure {
-                Some(kind) => Err(io::Error::from(kind)),
-                None => Ok(()),
-            }
-        }
-    }
-
-    fn shell(failure: Option<io::ErrorKind>) -> (XdgOpenShell, Arc<FakeSpawner>) {
-        let spawner = Arc::new(FakeSpawner {
-            failure,
-            calls: Mutex::new(Vec::new()),
-        });
-        let shell = XdgOpenShell::with_spawner(Arc::clone(&spawner) as Arc<dyn Spawner>);
-        (shell, spawner)
+        let shell = XdgOpenShell::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
+        (shell, runner)
     }
 
     #[tokio::test]
     async fn open_url_passes_the_url_as_one_argument() {
-        let (shell, spawner) = shell(None);
+        let (shell, runner) = shell(None);
 
         shell.open_url("https://example.com/a b").await.unwrap();
+        let calls: Vec<(String, Vec<String>)> = runner
+            .calls()
+            .into_iter()
+            .map(|call| (call.program, call.args))
+            .collect();
         assert_eq!(
-            spawner.calls(),
+            calls,
             vec![(
                 "xdg-open".to_string(),
                 vec!["https://example.com/a b".to_string()]
@@ -156,14 +109,14 @@ mod tests {
 
     #[tokio::test]
     async fn option_like_url_is_refused() {
-        let (shell, spawner) = shell(None);
+        let (shell, runner) = shell(None);
 
         let error = shell.open_url("--help").await.unwrap_err();
         assert!(
             matches!(&error, DesktopError::Backend(message) if message.contains("refusing")),
             "unexpected error: {error}"
         );
-        assert!(spawner.calls().is_empty());
+        assert!(runner.calls().is_empty());
     }
 
     #[tokio::test]
@@ -179,10 +132,10 @@ mod tests {
 
     #[tokio::test]
     async fn unsafe_scheme_and_control_chars_are_refused() {
-        let (shell, spawner) = shell(None);
+        let (shell, runner) = shell(None);
         assert!(shell.open_url("file:///etc/passwd").await.is_err());
         assert!(shell.open_url("javascript:alert(1)").await.is_err());
         assert!(shell.open_url("https://example.com/\nfoo").await.is_err());
-        assert!(spawner.calls().is_empty());
+        assert!(runner.calls().is_empty());
     }
 }

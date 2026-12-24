@@ -15,7 +15,7 @@ pub const WINUI_EXE_NAME: &str = "Handfast.exe";
 /// Launch the Windows WinUI 3 desktop client.
 pub fn launch(data_dir: PathBuf, hide_console: bool, minimized: bool) -> ExitCode {
     if hide_console {
-        hide_console_when_alone();
+        crate::service::hide_console_when_alone();
     }
 
     let current_exe = match std::env::current_exe() {
@@ -146,28 +146,6 @@ fn spawn_winui(winui_exe: &Path, data_dir: &Path, minimized: bool) -> io::Result
     let _child = cmd.spawn()?;
     Ok(())
 }
-
-/// Hide a newly allocated console window when `handfast.exe` was double-clicked
-/// in Explorer (1 attached console process), while keeping the terminal untouched
-/// when invoked from PowerShell/cmd.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn hide_console_when_alone() {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-
-    let mut processes = [0u32; 2];
-    // SAFETY: `processes` is a valid stack buffer of length 2.
-    let attached = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) };
-    if attached != 1 {
-        return;
-    }
-    // SAFETY: `ShowWindow` safely no-ops on a null console handle.
-    unsafe { ShowWindow(GetConsoleWindow(), SW_HIDE) };
-}
-
-#[cfg(not(windows))]
-fn hide_console_when_alone() {}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

@@ -12,9 +12,8 @@
 //! rather than advertising input it cannot inject.
 
 use std::io;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -22,86 +21,11 @@ use crate::error::{DesktopError, Result};
 use crate::model::{KeyEvent, PointerAction, PointerButton, PointerEvent};
 use crate::traits::Input;
 
+use super::process::{ProcessRunner, StdProcessRunner};
+
 /// The program used for every injection.
 pub const PROGRAM: &str = "xdotool";
 const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Starts one external process. Tests substitute a fake.
-pub trait Runner: Send + Sync {
-    /// Run `program` with `args` to completion.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started or exited non-zero.
-    fn run(&self, program: &str, args: &[String]) -> io::Result<()>;
-
-    /// Run `program` with `args` and return its standard output.
-    ///
-    /// Only the screen query needs this. The default implementation reports
-    /// that the backend cannot read output, so a runner that only injects
-    /// input keeps working unchanged.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started or exited non-zero.
-    fn output(&self, _program: &str, _args: &[String]) -> io::Result<String> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this runner cannot capture output",
-        ))
-    }
-}
-
-/// [`Runner`] backed by [`std::process::Command`] on a blocking pool.
-///
-/// `xdotool` is a short-lived process, so waiting for it is both cheap and
-/// necessary: the next event must not overtake this one.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StdRunner;
-
-impl Runner for StdRunner {
-    fn run(&self, program: &str, args: &[String]) -> io::Result<()> {
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let deadline = Instant::now() + INPUT_COMMAND_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{program} timed out"),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("{program} exited with {status}")))
-        }
-    }
-
-    fn output(&self, program: &str, args: &[String]) -> io::Result<String> {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "{program} exited with {}",
-                output.status
-            )));
-        }
-        String::from_utf8(output.stdout)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "output is not UTF-8"))
-    }
-}
 
 /// Keyboard modifier keys, in the order the desktop client presses them.
 fn modifier_args(modifiers: crate::model::Modifiers) -> Vec<String> {
@@ -243,7 +167,7 @@ pub fn pointer_command(event: PointerEvent) -> Vec<String> {
 
 /// Injection through the `xdotool` command line.
 pub struct XdotoolInput {
-    runner: Arc<dyn Runner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl XdotoolInput {
@@ -251,24 +175,42 @@ impl XdotoolInput {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(StdRunner),
+            runner: Arc::new(StdProcessRunner::with_timeout(INPUT_COMMAND_TIMEOUT)),
         }
     }
 
     /// Build an input adapter over a custom runner.
     #[must_use]
-    pub fn with_runner(runner: Arc<dyn Runner>) -> Self {
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
         Self { runner }
     }
 
-    fn run(&self, args: Vec<String>) -> Result<()> {
-        self.runner.run(PROGRAM, &args).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                DesktopError::Unsupported("xdotool is not installed")
+    async fn run(&self, args: Vec<String>) -> Result<()> {
+        let output = self
+            .runner
+            .run(PROGRAM, &args, None)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    DesktopError::Unsupported("xdotool is not installed")
+                } else {
+                    DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
+                }
+            })?;
+        if !output.success {
+            let stderr = output.stderr_trimmed();
+            let code = match output.code {
+                Some(code) => code.to_string(),
+                None => "a signal".to_string(),
+            };
+            let detail = if stderr.is_empty() {
+                format!("{PROGRAM} exited with {code}")
             } else {
-                DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
-            }
-        })
+                format!("{PROGRAM} exited with {code}: {stderr}")
+            };
+            return Err(DesktopError::Backend(detail));
+        }
+        Ok(())
     }
 }
 
@@ -296,19 +238,34 @@ pub fn absolute_command(x: f64, y: f64, pressed: bool) -> Vec<Vec<String>> {
 
 impl XdotoolInput {
     /// Current screen size in pixels.
-    fn screen_size(&self) -> Result<(f64, f64)> {
-        let text = self
+    async fn screen_size(&self) -> Result<(f64, f64)> {
+        let output = self
             .runner
-            .output("xdotool", &["getdisplaygeometry".to_string()])
+            .run(PROGRAM, &["getdisplaygeometry".to_string()], None)
+            .await
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => {
-                    DesktopError::Unsupported("xdotool is not installed")
-                }
+                io::ErrorKind::NotFound => DesktopError::Unsupported("xdotool is not installed"),
                 io::ErrorKind::Unsupported => {
                     DesktopError::Unsupported("this backend cannot read the screen geometry")
                 }
                 _ => DesktopError::Backend(error.to_string()),
             })?;
+        if !output.success {
+            let stderr = output.stderr_trimmed();
+            let code = match output.code {
+                Some(code) => code.to_string(),
+                None => "a signal".to_string(),
+            };
+            let detail = if stderr.is_empty() {
+                format!("{PROGRAM} exited with {code}")
+            } else {
+                format!("{PROGRAM} exited with {code}: {stderr}")
+            };
+            return Err(DesktopError::Backend(detail));
+        }
+        let text = output
+            .stdout_utf8()
+            .map_err(|_| DesktopError::Backend("output is not UTF-8".to_string()))?;
         let mut parts = text.split_whitespace();
         let width = parts.next().and_then(|part| part.parse::<f64>().ok());
         let height = parts.next().and_then(|part| part.parse::<f64>().ok());
@@ -330,11 +287,11 @@ impl Default for XdotoolInput {
 #[async_trait]
 impl Input for XdotoolInput {
     async fn pointer(&self, event: PointerEvent) -> Result<()> {
-        self.run(pointer_command(event))
+        self.run(pointer_command(event)).await
     }
 
     async fn pointer_absolute(&self, x: f64, y: f64, pressed: bool) -> Result<()> {
-        let (width, height) = self.screen_size()?;
+        let (width, height) = self.screen_size().await?;
         if width <= 0.0 || height <= 0.0 {
             return Err(DesktopError::Backend(
                 "screen geometry is unavailable".to_string(),
@@ -345,7 +302,7 @@ impl Input for XdotoolInput {
         let pixel_x = (x.clamp(0.0, 1.0) * width).round();
         let pixel_y = (y.clamp(0.0, 1.0) * height).round();
         for command in absolute_command(pixel_x, pixel_y, pressed) {
-            self.run(command)?;
+            self.run(command).await?;
         }
         Ok(())
     }
@@ -358,7 +315,7 @@ impl Input for XdotoolInput {
                         "refusing to type an empty string".to_string(),
                     ));
                 }
-                self.run(text_command(&text, modifiers))
+                self.run(text_command(&text, modifiers)).await
             }
             KeyEvent::Special { code, modifiers } => {
                 let name = special_key_name(code).ok_or_else(|| {
@@ -367,6 +324,7 @@ impl Input for XdotoolInput {
                 let mut combination = modifier_args(modifiers);
                 combination.push(name.to_string());
                 self.run(vec!["key".to_string(), combination.join("+")])
+                    .await
             }
         }
     }
@@ -374,39 +332,24 @@ impl Input for XdotoolInput {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::backends::process::fake::FakeProcessRunner;
     use crate::model::Modifiers;
 
-    #[derive(Default)]
-    struct FakeRunner {
-        calls: Mutex<Vec<Vec<String>>>,
-    }
-
-    impl FakeRunner {
-        fn calls(&self) -> Vec<Vec<String>> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    impl Runner for FakeRunner {
-        fn run(&self, _program: &str, args: &[String]) -> io::Result<()> {
-            self.calls.lock().unwrap().push(args.to_vec());
-            Ok(())
-        }
-    }
-
-    fn input() -> (XdotoolInput, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner::default());
+    fn input() -> (XdotoolInput, Arc<FakeProcessRunner>) {
+        let runner = FakeProcessRunner::new();
         (
-            XdotoolInput::with_runner(Arc::clone(&runner) as Arc<dyn Runner>),
+            XdotoolInput::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>),
             runner,
         )
     }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn recorded_args(runner: &FakeProcessRunner) -> Vec<Vec<String>> {
+        runner.calls().into_iter().map(|call| call.args).collect()
     }
 
     #[tokio::test]
@@ -417,7 +360,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![args(&["mousemove_relative", "--", "3", "-3"])]
         );
     }
@@ -429,7 +372,10 @@ mod tests {
             .pointer(PointerEvent::click(PointerButton::Right, 2))
             .await
             .unwrap();
-        assert_eq!(runner.calls(), vec![args(&["click", "--repeat", "2", "3"])]);
+        assert_eq!(
+            recorded_args(&runner),
+            vec![args(&["click", "--repeat", "2", "3"])]
+        );
     }
 
     #[tokio::test]
@@ -444,7 +390,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![args(&["mousedown", "1"]), args(&["mouseup", "1"])]
         );
     }
@@ -456,7 +402,10 @@ mod tests {
             .pointer(PointerEvent::scroll(0.0, -3.0))
             .await
             .unwrap();
-        assert_eq!(runner.calls(), vec![args(&["click", "--repeat", "3", "5"])]);
+        assert_eq!(
+            recorded_args(&runner),
+            vec![args(&["click", "--repeat", "3", "5"])]
+        );
     }
 
     #[tokio::test]
@@ -472,7 +421,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(runner.calls(), vec![args(&["key", "ctrl+Return"])]);
+        assert_eq!(recorded_args(&runner), vec![args(&["key", "ctrl+Return"])]);
     }
 
     #[tokio::test]
@@ -489,7 +438,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![args(&[
                 "keydown", "ctrl", "type", "--", "-s", "keyup", "ctrl"
             ])]

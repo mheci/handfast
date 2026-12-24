@@ -17,26 +17,36 @@ use clap::Parser;
 use handfast_desktop::{default_incoming_dir, Desktop, DesktopOptions, Files, LocalFiles};
 use handfast_net::{
     Discovery, Fingerprint, LinkEvent, LinkHandle, LinkLimits, LinkListener, LinkManager,
-    LinkManagerHandle, LocalEndpoint, PairingAction, PairingSession, PayloadService,
-    PeerCertificate, PendingLink, ShareEvent, TlsIdentity, TrustTable,
+    LinkManagerHandle, LocalEndpoint, PairingAction, PayloadService, PeerCertificate, PendingLink,
+    ShareEvent, TlsIdentity, TrustTable,
 };
+#[cfg(test)]
+use handfast_proto::Packet;
 use handfast_proto::{
-    DeviceId, DeviceName, DeviceType, Identity, Packet, PairingRequest, MAX_TCP_PORT, MIN_TCP_PORT,
+    DeviceId, DeviceName, DeviceType, Identity, PairingRequest, MAX_TCP_PORT, MIN_TCP_PORT,
 };
 use handfast_runtime::{PluginConfig, PluginConfigSpec, PluginEvent, Registry, RunCommandSpec};
 use handfast_store::{Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+#[cfg(test)]
+use crate::control::RunCommandEntry;
 use crate::control::{
     ControlResponse, ControlServer, DaemonCommand, DaemonConfigSnapshot, DaemonStatus,
-    DeviceSummary, GuiSnapshot, IdentitySummary, PairedDevice, PairingSummary, RunCommandEntry,
-    SaveConfigRequest, TransferSummary, MAX_STATUS_DEVICES,
+    DeviceSummary, GuiSnapshot, IdentitySummary, PairedDevice, PairingSummary, SaveConfigRequest,
+    TransferSummary, MAX_STATUS_DEVICES,
 };
 use crate::default_data_dir;
+use crate::gui_cache::{compact_telemetry, CachedPluginConfigFields, DaemonGuiCache};
 use crate::identity;
 use crate::limits::{ShareLimits, STALE_TEMP_AGE};
-use crate::pairing::{self, PairingDecision};
+use crate::pairing;
+#[cfg(test)]
+use crate::pairing::PairingDecision;
+use crate::peer_registry::PeerRegistry;
+#[cfg(test)]
+use crate::peer_registry::PendingPrompt;
 use crate::redact;
 use crate::session::{DaemonEvent, DeviceSession, SessionLimits, TransferSetup};
 
@@ -55,9 +65,6 @@ const DISCOVERY_WRITE_PEERS: usize = 1024;
 /// The link event channel. Connection and pairing events use `send().await`, so
 /// the daemon must drain this queue without stalling on a prompt or a session.
 const LINK_EVENT_QUEUE: usize = 256;
-
-/// Pending packets held for a link that is still pairing.
-const PENDING_QUEUE: usize = 32;
 
 /// The daemon event channel from sessions and pairing tasks.
 const DAEMON_EVENT_QUEUE: usize = 256;
@@ -168,7 +175,21 @@ pub async fn run(
     let plugin_config = Arc::new(load_plugin_config(&config_path)?);
 
     let desktop = Desktop::default();
-    let registry = Arc::new(handfast_plugins::registry());
+    let sftp_server = {
+        #[cfg(unix)]
+        {
+            handfast_desktop::backends::sftp_available().then(|| {
+                Arc::new(handfast_plugins::DesktopSftpServer::new(
+                    handfast_desktop::backends::sftp_server(),
+                )) as Arc<dyn handfast_plugins::SftpServer>
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    let registry = Arc::new(handfast_plugins::registry_with_sftp(sftp_server));
     let capabilities = registry.capabilities(&desktop)?;
     let persisted_name = store
         .setting("device_name")?
@@ -479,81 +500,6 @@ fn load_plugin_config(path: &Path) -> Result<PluginConfig, Box<dyn Error + Send 
     }
 }
 
-struct CachedPluginConfigFields {
-    run_commands: Vec<RunCommandEntry>,
-    send_notifications_apps: Vec<String>,
-    contacts_directory: Option<PathBuf>,
-    mmtelephony_enabled: bool,
-}
-
-impl CachedPluginConfigFields {
-    fn from_config(config: &PluginConfig) -> Self {
-        Self {
-            run_commands: config
-                .run_commands()
-                .into_iter()
-                .map(|spec| RunCommandEntry {
-                    key: spec.key,
-                    name: spec.name,
-                    command: spec.command,
-                })
-                .collect(),
-            send_notifications_apps: config.send_notifications_apps(),
-            contacts_directory: config.contacts_directory(),
-            mmtelephony_enabled: config.mmtelephony_enabled(),
-        }
-    }
-}
-
-/// Monotonic revision + lazily populated in-memory cache for `GuiSnapshot` and
-/// `GuiSnapshotIfChanged`, eliminating steady-state `redb` read transactions,
-/// roster rebuilding, and 30 KB JSON serialization when idle.
-struct DaemonGuiCache {
-    state_revision: u64,
-    last_session_rev_sum: u64,
-    store_snapshot: Option<handfast_store::GuiStateSnapshot>,
-    roster_plugins: Option<Vec<handfast_runtime::PluginSlotStatus>>,
-    plugin_config_fields: Option<CachedPluginConfigFields>,
-}
-
-impl Default for DaemonGuiCache {
-    fn default() -> Self {
-        Self {
-            state_revision: 1,
-            last_session_rev_sum: 0,
-            store_snapshot: None,
-            roster_plugins: None,
-            plugin_config_fields: None,
-        }
-    }
-}
-
-impl DaemonGuiCache {
-    fn bump(&mut self) {
-        self.state_revision = self.state_revision.wrapping_add(1).max(1);
-    }
-
-    fn invalidate_store(&mut self) {
-        self.store_snapshot = None;
-        self.bump();
-    }
-
-    fn invalidate_config(&mut self) {
-        self.store_snapshot = None;
-        self.roster_plugins = None;
-        self.plugin_config_fields = None;
-        self.bump();
-    }
-
-    fn effective_revision(&mut self, session_rev_sum: u64) -> u64 {
-        if session_rev_sum != self.last_session_rev_sum {
-            self.last_session_rev_sum = session_rev_sum;
-            self.bump();
-        }
-        self.state_revision
-    }
-}
-
 struct Daemon {
     store: Arc<Store>,
     tls: Arc<TlsIdentity>,
@@ -578,386 +524,6 @@ struct Daemon {
     gui_cache: DaemonGuiCache,
     active_links: Option<watch::Sender<bool>>,
     shutdown: Option<oneshot::Sender<()>>,
-}
-
-struct PendingPrompt {
-    token: u64,
-    summary: PairingSummary,
-    cancel: oneshot::Sender<()>,
-    /// Taken by the first decision, so a second command cannot answer twice.
-    decision: Option<oneshot::Sender<PairingDecision>>,
-}
-
-enum PeerLinkState {
-    /// Authenticated unpaired link waiting for pairing approval.
-    Pending(Box<PendingLink>),
-    /// Authenticated paired link with an active device session.
-    Paired {
-        session: DeviceSession,
-        link: LinkHandle,
-    },
-}
-
-struct PeerSlot {
-    link_state: Option<PeerLinkState>,
-    pairing: PairingSession,
-    prompt: Option<PendingPrompt>,
-}
-
-impl PeerSlot {
-    fn new(paired: bool) -> Self {
-        Self {
-            link_state: None,
-            pairing: PairingSession::with_paired(paired),
-            prompt: None,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.link_state.is_none() && self.prompt.is_none()
-    }
-}
-
-/// Cohesive per-peer lifecycle table owning active sessions, pending unpaired
-/// links, protocol pairing state machines, and open pairing prompts.
-#[derive(Default)]
-struct PeerRegistry {
-    slots: HashMap<DeviceId, PeerSlot>,
-    next_prompt: u64,
-}
-
-impl PeerRegistry {
-    fn stop_session(&mut self, device_id: &DeviceId, reason: &str) {
-        if let Some(slot) = self.slots.get_mut(device_id) {
-            if matches!(slot.link_state, Some(PeerLinkState::Paired { .. })) {
-                if let Some(PeerLinkState::Paired { session, .. }) = slot.link_state.take() {
-                    session.handle().stop(reason.to_string());
-                }
-            }
-        }
-    }
-
-    fn install_paired(
-        &mut self,
-        device_id: DeviceId,
-        session: DeviceSession,
-        link: LinkHandle,
-        queued: VecDeque<Packet>,
-    ) {
-        self.stop_session(&device_id, "replaced");
-        for packet in queued {
-            session.deliver(packet);
-        }
-        let slot = self
-            .slots
-            .entry(device_id)
-            .or_insert_with(|| PeerSlot::new(true));
-        slot.pairing = PairingSession::with_paired(true);
-        slot.link_state = Some(PeerLinkState::Paired { session, link });
-    }
-
-    fn install_pending(&mut self, pending: PendingLink) {
-        let device_id = pending.peer.device_id.clone();
-        self.stop_session(&device_id, "replaced");
-        let slot = self
-            .slots
-            .entry(device_id)
-            .or_insert_with(|| PeerSlot::new(false));
-        slot.pairing = PairingSession::with_paired(false);
-        slot.link_state = Some(PeerLinkState::Pending(Box::new(pending)));
-    }
-
-    fn pending(&self, device_id: &DeviceId) -> Option<&PendingLink> {
-        match self.slots.get(device_id)?.link_state.as_ref()? {
-            PeerLinkState::Pending(pending) => Some(pending),
-            PeerLinkState::Paired { .. } => None,
-        }
-    }
-
-    fn take_pending(&mut self, device_id: &DeviceId) -> Option<PendingLink> {
-        let slot = self.slots.get_mut(device_id)?;
-        if matches!(slot.link_state, Some(PeerLinkState::Pending(_))) {
-            let Some(PeerLinkState::Pending(pending)) = slot.link_state.take() else {
-                unreachable!();
-            };
-            Some(*pending)
-        } else {
-            None
-        }
-    }
-
-    fn reset_unpaired(&mut self, device_id: DeviceId) {
-        let slot = self
-            .slots
-            .entry(device_id)
-            .or_insert_with(|| PeerSlot::new(false));
-        slot.pairing = PairingSession::with_paired(false);
-    }
-
-    fn session(&self, device_id: &DeviceId) -> Option<&DeviceSession> {
-        match self.slots.get(device_id)?.link_state.as_ref()? {
-            PeerLinkState::Paired { session, .. } => Some(session),
-            PeerLinkState::Pending(_) => None,
-        }
-    }
-
-    fn has_session(&self, device_id: &DeviceId) -> bool {
-        self.session(device_id).is_some()
-    }
-
-    fn has_sessions(&self) -> bool {
-        self.slots
-            .values()
-            .any(|slot| matches!(slot.link_state, Some(PeerLinkState::Paired { .. })))
-    }
-
-    fn sorted_session_ids(&self) -> Vec<DeviceId> {
-        let mut ids: Vec<DeviceId> = self
-            .slots
-            .iter()
-            .filter(|(_, slot)| matches!(slot.link_state, Some(PeerLinkState::Paired { .. })))
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        ids
-    }
-
-    fn session_telemetry_revision_sum(&self) -> u64 {
-        self.slots
-            .values()
-            .filter_map(|slot| match slot.link_state.as_ref() {
-                Some(PeerLinkState::Paired { session, .. }) => {
-                    Some(session.handle().telemetry_revision())
-                }
-                _ => None,
-            })
-            .fold(0u64, u64::wrapping_add)
-    }
-
-    fn active_link(&self, device_id: &DeviceId) -> Option<LinkHandle> {
-        match self.slots.get(device_id)?.link_state.as_ref()? {
-            PeerLinkState::Paired { link, .. } => Some(link.clone()),
-            PeerLinkState::Pending(pending) => Some(pending.link.clone()),
-        }
-    }
-
-    fn pairing_mut(&mut self, device_id: &DeviceId, default_paired: bool) -> &mut PairingSession {
-        &mut self
-            .slots
-            .entry(device_id.clone())
-            .or_insert_with(|| PeerSlot::new(default_paired))
-            .pairing
-    }
-
-    fn reject_pairing_if_present(&mut self, device_id: &DeviceId) {
-        if let Some(slot) = self.slots.get_mut(device_id) {
-            let _ = slot.pairing.reject();
-        }
-    }
-
-    fn queue_pending(&mut self, device_id: &DeviceId, packet: Packet) -> bool {
-        let Some(slot) = self.slots.get_mut(device_id) else {
-            return false;
-        };
-        let Some(PeerLinkState::Pending(link)) = slot.link_state.as_mut() else {
-            return false;
-        };
-        if link.queued.len() < PENDING_QUEUE {
-            link.queued.push_back(packet);
-        } else {
-            tracing::debug!(%device_id, "dropping a packet for a full pending queue");
-        }
-        true
-    }
-
-    fn deliver_or_queue(&mut self, device_id: &DeviceId, packet: Packet) -> bool {
-        if let Some(session) = self.session(device_id) {
-            session.deliver(packet);
-            true
-        } else {
-            self.queue_pending(device_id, packet)
-        }
-    }
-
-    fn has_prompt(&self, device_id: &DeviceId) -> bool {
-        self.slots
-            .get(device_id)
-            .is_some_and(|slot| slot.prompt.is_some())
-    }
-
-    fn open_prompt(
-        &mut self,
-        device_id: DeviceId,
-        summary: PairingSummary,
-    ) -> (
-        u64,
-        oneshot::Receiver<()>,
-        oneshot::Receiver<PairingDecision>,
-    ) {
-        let token = self.next_prompt;
-        self.next_prompt = self.next_prompt.wrapping_add(1);
-        let (cancel, cancel_rx) = oneshot::channel();
-        let (decision, decision_rx) = oneshot::channel();
-        let slot = self
-            .slots
-            .entry(device_id)
-            .or_insert_with(|| PeerSlot::new(false));
-        slot.prompt = Some(PendingPrompt {
-            token,
-            summary,
-            cancel,
-            decision: Some(decision),
-        });
-        (token, cancel_rx, decision_rx)
-    }
-
-    fn cancel_prompt(&mut self, device_id: &DeviceId) {
-        let remove_slot = if let Some(slot) = self.slots.get_mut(device_id) {
-            if let Some(prompt) = slot.prompt.take() {
-                let _ = prompt.cancel.send(());
-            }
-            slot.is_empty()
-        } else {
-            false
-        };
-        if remove_slot {
-            self.slots.remove(device_id);
-        }
-    }
-
-    fn take_prompt(&mut self, device_id: &DeviceId, token: u64) -> bool {
-        let Some(slot) = self.slots.get_mut(device_id) else {
-            return false;
-        };
-        let Some(prompt) = slot.prompt.as_ref() else {
-            return false;
-        };
-        if prompt.token != token {
-            tracing::debug!(%device_id, "ignoring a stale pairing outcome");
-            return false;
-        }
-        slot.prompt = None;
-        if slot.is_empty() {
-            self.slots.remove(device_id);
-        }
-        true
-    }
-
-    fn decide_prompt(
-        &mut self,
-        device_id: &DeviceId,
-        accept: bool,
-        fingerprint: &str,
-    ) -> ControlResponse {
-        let Some(prompt) = self
-            .slots
-            .get_mut(device_id)
-            .and_then(|slot| slot.prompt.as_mut())
-        else {
-            return ControlResponse::Err {
-                message: format!("no pairing request from {device_id}"),
-            };
-        };
-        if prompt.summary.fingerprint != fingerprint {
-            return ControlResponse::Err {
-                message: "the pairing request changed; refresh and decide again".to_string(),
-            };
-        }
-        let Some(decision_tx) = prompt.decision.take() else {
-            return ControlResponse::Err {
-                message: format!("the pairing request from {device_id} is already answered"),
-            };
-        };
-        let decision = if accept {
-            PairingDecision::Accept
-        } else {
-            PairingDecision::Reject
-        };
-        let Ok(()) = decision_tx.send(decision) else {
-            return ControlResponse::Err {
-                message: format!("the pairing request from {device_id} is no longer open"),
-            };
-        };
-        ControlResponse::Decided
-    }
-
-    fn pending_pairings(&self) -> Vec<PairingSummary> {
-        let mut list: Vec<PairingSummary> = self
-            .slots
-            .values()
-            .filter_map(|slot| slot.prompt.as_ref().map(|prompt| prompt.summary.clone()))
-            .collect();
-        list.sort_by(|left, right| left.device_id.as_str().cmp(right.device_id.as_str()));
-        list
-    }
-
-    fn remove_peer(&mut self, device_id: &DeviceId, reason: &str) {
-        if let Some(slot) = self.slots.remove(device_id) {
-            if let Some(PeerLinkState::Paired { session, .. }) = slot.link_state {
-                session.handle().stop(reason.to_string());
-            }
-            if let Some(prompt) = slot.prompt {
-                let _ = prompt.cancel.send(());
-            }
-        }
-    }
-
-    fn shutdown_all(self) -> Vec<JoinHandle<()>> {
-        let mut session_tasks = Vec::new();
-        for (_, slot) in self.slots {
-            if let Some(PeerLinkState::Paired { session, .. }) = slot.link_state {
-                session.handle().stop("daemon shutting down".to_string());
-                session_tasks.push(session.into_task());
-            }
-            if let Some(prompt) = slot.prompt {
-                let _ = prompt.cancel.send(());
-            }
-        }
-        session_tasks
-    }
-
-    #[cfg(test)]
-    fn has_pending(&self, device_id: &DeviceId) -> bool {
-        self.pending(device_id).is_some()
-    }
-
-    #[cfg(test)]
-    fn has_any_prompts(&self) -> bool {
-        self.slots.values().any(|slot| slot.prompt.is_some())
-    }
-
-    #[cfg(test)]
-    fn prompt_summary(&self, device_id: &DeviceId) -> Option<&PairingSummary> {
-        self.slots
-            .get(device_id)
-            .and_then(|slot| slot.prompt.as_ref())
-            .map(|prompt| &prompt.summary)
-    }
-
-    #[cfg(test)]
-    fn insert_prompt_for_test(&mut self, device_id: DeviceId, prompt: PendingPrompt) {
-        let slot = self
-            .slots
-            .entry(device_id)
-            .or_insert_with(|| PeerSlot::new(false));
-        slot.prompt = Some(prompt);
-    }
-
-    #[cfg(test)]
-    fn take_session_for_test(&mut self, device_id: &DeviceId) -> Option<DeviceSession> {
-        let slot = self.slots.get_mut(device_id)?;
-        if matches!(slot.link_state, Some(PeerLinkState::Paired { .. })) {
-            let Some(PeerLinkState::Paired { session, .. }) = slot.link_state.take() else {
-                unreachable!();
-            };
-            if slot.is_empty() {
-                self.slots.remove(device_id);
-            }
-            Some(session)
-        } else {
-            None
-        }
-    }
 }
 
 impl Daemon {
@@ -2161,60 +1727,6 @@ fn device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "Handfast".to_string())
-}
-
-/// Bound per-device telemetry collections and preview strings so a serialized
-/// [`GuiSnapshot`] always stays comfortably within [`crate::control::MAX_FRAME`].
-fn compact_telemetry(
-    mut telemetry: handfast_runtime::DeviceTelemetry,
-) -> handfast_runtime::DeviceTelemetry {
-    const MAX_NOTIFICATIONS: usize = 64;
-    const MAX_NOTIF_TITLE_CHARS: usize = 160;
-    const MAX_NOTIF_TEXT_CHARS: usize = 512;
-    const MAX_SMS_CONVERSATIONS: usize = 64;
-    const MAX_SMS_SNIPPET_CHARS: usize = 240;
-    const MAX_SMS_MESSAGES: usize = 128;
-    const MAX_SMS_BODY_CHARS: usize = 1024;
-    const MAX_CONTACTS: usize = 256;
-    const MAX_COMMANDS: usize = 64;
-    const MAX_PLAYERS: usize = 16;
-    const MAX_SINKS: usize = 32;
-
-    if telemetry.notifications.len() > MAX_NOTIFICATIONS {
-        let drop_count = telemetry.notifications.len() - MAX_NOTIFICATIONS;
-        telemetry.notifications.drain(..drop_count);
-    }
-    for notif in &mut telemetry.notifications {
-        truncate_in_place(&mut notif.title, MAX_NOTIF_TITLE_CHARS);
-        truncate_in_place(&mut notif.text, MAX_NOTIF_TEXT_CHARS);
-    }
-
-    telemetry.sms.conversations.truncate(MAX_SMS_CONVERSATIONS);
-    for conv in &mut telemetry.sms.conversations {
-        if let Some(ref mut snippet) = conv.snippet {
-            truncate_in_place(snippet, MAX_SMS_SNIPPET_CHARS);
-        }
-    }
-    if telemetry.sms.messages.len() > MAX_SMS_MESSAGES {
-        let drop_count = telemetry.sms.messages.len() - MAX_SMS_MESSAGES;
-        telemetry.sms.messages.drain(..drop_count);
-    }
-    for msg in &mut telemetry.sms.messages {
-        truncate_in_place(&mut msg.body, MAX_SMS_BODY_CHARS);
-    }
-
-    telemetry.contacts.contacts.truncate(MAX_CONTACTS);
-    telemetry.commands.truncate(MAX_COMMANDS);
-    telemetry.players.truncate(MAX_PLAYERS);
-    telemetry.sinks.truncate(MAX_SINKS);
-    telemetry
-}
-
-fn truncate_in_place(text: &mut String, max_chars: usize) {
-    if let Some((byte_idx, _)) = text.char_indices().nth(max_chars) {
-        text.truncate(byte_idx);
-        text.push('…');
-    }
 }
 
 /// Validate a user-configured directory path (`incoming_dir` / `contacts_directory`):

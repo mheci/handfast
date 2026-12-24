@@ -13,14 +13,14 @@ use rune_kit::{
 use crate::control::{DaemonConfigSnapshot, RunCommandEntry, SaveConfigRequest};
 use crate::doctor::{CheckStatus, DoctorReport};
 use crate::gui::log_viewer::LogViewer;
-use crate::gui::prefs::{
-    ThemeMode, MAX_TOUCHPAD_SENSITIVITY, MIN_POLL_MS_HIDDEN, MIN_POLL_MS_VISIBLE,
-    MIN_TOUCHPAD_SENSITIVITY,
-};
 use crate::gui::theme::{self, Tone, CARD_RADIUS, CONTROL_RADIUS, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::gui::widgets;
 use crate::gui::worker::{ServiceInfo, WorkerCommand};
 use crate::gui::HandfastApp;
+use crate::prefs::{
+    ThemeMode, MAX_TOUCHPAD_SENSITIVITY, MIN_POLL_MS_HIDDEN, MIN_POLL_MS_VISIBLE,
+    MIN_TOUCHPAD_SENSITIVITY,
+};
 use crate::update::{self, Applied, Check};
 
 use super::running_snapshot;

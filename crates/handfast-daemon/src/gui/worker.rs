@@ -31,11 +31,13 @@ use crate::update::{self, Applied, Check};
 
 use super::widgets::ToastKind;
 
+pub use crate::studio_client::{
+    auto_start_retry_delay, expand_share_paths, next_adaptive_poll_delay, should_auto_start_daemon,
+    ExpandedSharePaths, MAX_FOLDER_EXPANSION_FILES,
+};
+
 /// Default log filename inside `data_dir`.
 pub const LOG_FILE: &str = "handfast.log";
-
-/// Maximum top-level regular files expanded from dropped or picked folders in one share batch.
-pub const MAX_FOLDER_EXPANSION_FILES: usize = 100;
 
 /// High-level daemon connection state rendered by the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,130 +74,6 @@ pub struct BatchTransferProgress {
     pub completed: usize,
     /// Total files queued in the current batch.
     pub total: usize,
-}
-
-/// Result of expanding user-selected or dropped file and folder paths.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ExpandedSharePaths {
-    /// Ordered list of regular file paths ready to stream.
-    pub files: Vec<PathBuf>,
-    /// Whether folder expansion hit [`MAX_FOLDER_EXPANSION_FILES`] and truncated remaining entries.
-    pub truncated: bool,
-    /// Count of subdirectories, symlinks, or special files skipped during top-level folder expansion.
-    pub skipped_non_files: usize,
-}
-
-/// Expand any directories in `paths` into their sorted top-level regular files,
-/// bounded to [`MAX_FOLDER_EXPANSION_FILES`] (`<= 100` files) without recursing
-/// into subdirectories or following directory symlinks.
-pub fn expand_share_paths(paths: &[PathBuf]) -> Result<ExpandedSharePaths, String> {
-    let mut out = ExpandedSharePaths::default();
-
-    for path in paths {
-        let sym_meta = std::fs::symlink_metadata(path)
-            .map_err(|err| format!("Cannot access {}: {err}", path.display()))?;
-        if sym_meta.file_type().is_symlink() {
-            out.skipped_non_files += 1;
-            continue;
-        }
-        if sym_meta.is_file() {
-            out.files.push(path.clone());
-            continue;
-        }
-        if sym_meta.is_dir() {
-            let entries = std::fs::read_dir(path)
-                .map_err(|err| format!("Cannot read folder {}: {err}", path.display()))?;
-            let mut dir_files = Vec::new();
-            for entry_res in entries {
-                let entry =
-                    entry_res.map_err(|err| format!("Error reading {}: {err}", path.display()))?;
-                let ft = entry
-                    .file_type()
-                    .map_err(|err| format!("Cannot inspect {}: {err}", entry.path().display()))?;
-                if ft.is_file() && !ft.is_symlink() {
-                    dir_files.push(entry.path());
-                } else {
-                    out.skipped_non_files += 1;
-                }
-            }
-            dir_files.sort();
-
-            for file_path in dir_files {
-                if out.files.len() >= MAX_FOLDER_EXPANSION_FILES {
-                    out.truncated = true;
-                    break;
-                }
-                out.files.push(file_path);
-            }
-            if out.truncated {
-                break;
-            }
-            continue;
-        }
-        out.skipped_non_files += 1;
-    }
-
-    Ok(out)
-}
-
-/// Compute the next adaptive status-polling delay given the configured `base`
-/// interval, window visibility (`hidden`), consecutive unchanged revision streak
-/// (`idle_streak`), and whether payload transfers are actively streaming.
-///
-/// - Active transfers: never backs off (`base`, minimum `250ms`).
-/// - Visible idle backoff: `1s -> 2.5s -> 4s` (respecting larger custom `base`).
-/// - Hidden idle backoff: `3s -> 10s -> 15s` (respecting larger custom `base`).
-#[must_use]
-pub fn next_adaptive_poll_delay(
-    base: Duration,
-    hidden: bool,
-    idle_streak: u32,
-    has_active_transfers: bool,
-) -> Duration {
-    let clamped_base = base.max(Duration::from_millis(250));
-    if has_active_transfers || idle_streak < 2 {
-        return clamped_base;
-    }
-    let floor = if hidden {
-        if idle_streak < 5 {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_secs(15)
-        }
-    } else if idle_streak < 5 {
-        Duration::from_millis(2500)
-    } else {
-        Duration::from_secs(4)
-    };
-    clamped_base.max(floor)
-}
-
-/// Compute the backoff cooldown before retrying an automatic daemon start after
-/// `consecutive_failures` failed attempts (`3s -> 10s -> 30s`).
-#[must_use]
-pub const fn auto_start_retry_delay(consecutive_failures: u32) -> Duration {
-    match consecutive_failures {
-        0 => Duration::from_secs(3),
-        1 => Duration::from_secs(10),
-        _ => Duration::from_secs(30),
-    }
-}
-
-/// Return `true` when the GUI worker should automatically start a stopped daemon:
-/// enabled by default while the app is running unless the user explicitly stopped
-/// the daemon, a spawned daemon child is already live, or the retry cooldown has
-/// not yet elapsed.
-#[must_use]
-pub fn should_auto_start_daemon(
-    user_stopped: bool,
-    has_live_child: bool,
-    next_allowed_at: Option<Instant>,
-    now: Instant,
-) -> bool {
-    if user_stopped || has_live_child {
-        return false;
-    }
-    next_allowed_at.is_none_or(|allowed| now >= allowed)
 }
 
 /// Snapshot of host autostart registration and firewall status queried off-thread.

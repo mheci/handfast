@@ -9,7 +9,7 @@ use crate::error::{DesktopError, Result};
 use crate::model::{MediaAction, PlaybackState};
 use crate::traits::Media;
 
-use super::clipboard::{CommandOutput, CommandRunner, TokioRunner};
+use super::process::{ProcessOutput, ProcessRunner, StdProcessRunner};
 
 const PROGRAM: &str = "playerctl";
 
@@ -23,7 +23,7 @@ const NO_TRACK_MESSAGE: &str = "No player could handle this command";
 
 /// MPRIS media control through the `playerctl` command line tool.
 pub struct PlayerctlMedia {
-    runner: Arc<dyn CommandRunner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl PlayerctlMedia {
@@ -31,24 +31,28 @@ impl PlayerctlMedia {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(TokioRunner),
+            runner: Arc::new(StdProcessRunner::new()),
         }
     }
 
     /// Build a backend over a custom runner.
     #[must_use]
-    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
         Self { runner }
     }
 
-    async fn call(&self, args: &[&str]) -> Result<CommandOutput> {
-        self.runner.run(PROGRAM, args, None).await.map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                DesktopError::Unsupported("playerctl is not installed")
-            } else {
-                DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
-            }
-        })
+    async fn call(&self, args: &[&str]) -> Result<ProcessOutput> {
+        let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        self.runner
+            .run(PROGRAM, &owned_args, None)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    DesktopError::Unsupported("playerctl is not installed")
+                } else {
+                    DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
+                }
+            })
     }
 }
 
@@ -137,7 +141,7 @@ fn validate_player(player: &str) -> Result<()> {
     Ok(())
 }
 
-fn checked(args: &[&str], output: CommandOutput) -> Result<CommandOutput> {
+fn checked(args: &[&str], output: ProcessOutput) -> Result<ProcessOutput> {
     if output.success {
         Ok(output)
     } else {
@@ -145,12 +149,11 @@ fn checked(args: &[&str], output: CommandOutput) -> Result<CommandOutput> {
     }
 }
 
-fn failure(args: &[&str], output: &CommandOutput) -> DesktopError {
+fn failure(args: &[&str], output: &ProcessOutput) -> DesktopError {
     let code = output
         .code
         .map_or_else(|| "a signal".to_string(), |code| code.to_string());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
+    let stderr = output.stderr_trimmed();
     let detail = if stderr.is_empty() {
         format!("{PROGRAM} {} exited with {code}", args.join(" "))
     } else {
@@ -159,7 +162,7 @@ fn failure(args: &[&str], output: &CommandOutput) -> DesktopError {
     DesktopError::Backend(detail)
 }
 
-fn reports_no_track(output: &CommandOutput) -> bool {
+fn reports_no_track(output: &ProcessOutput) -> bool {
     if output.success || !output.stdout.is_empty() {
         return false;
     }
@@ -190,16 +193,8 @@ fn millis(value: Option<&str>) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
     use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Call {
-        program: String,
-        args: Vec<String>,
-    }
+    use crate::backends::process::fake::{FakeCall, FakeProcessRunner};
 
     enum Reply {
         Output {
@@ -208,50 +203,6 @@ mod tests {
             stderr: String,
         },
         Missing,
-    }
-
-    struct FakeRunner {
-        replies: Mutex<VecDeque<Reply>>,
-        calls: Mutex<Vec<Call>>,
-    }
-
-    impl FakeRunner {
-        fn calls(&self) -> Vec<Call> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl CommandRunner for FakeRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _stdin: Option<&[u8]>,
-        ) -> io::Result<CommandOutput> {
-            self.calls.lock().unwrap().push(Call {
-                program: program.to_string(),
-                args: args.iter().map(|arg| arg.to_string()).collect(),
-            });
-            match self.replies.lock().unwrap().pop_front() {
-                None => Ok(output(0, "", "")),
-                Some(Reply::Missing) => Err(io::Error::from(io::ErrorKind::NotFound)),
-                Some(Reply::Output {
-                    code,
-                    stdout,
-                    stderr,
-                }) => Ok(output(code, &stdout, &stderr)),
-            }
-        }
-    }
-
-    fn output(code: i32, stdout: &str, stderr: &str) -> CommandOutput {
-        CommandOutput {
-            success: code == 0,
-            code: Some(code),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
     }
 
     fn success(stdout: &str) -> Reply {
@@ -270,19 +221,32 @@ mod tests {
         }
     }
 
-    fn backend(replies: Vec<Reply>) -> (PlayerctlMedia, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner {
-            replies: Mutex::new(replies.into()),
-            calls: Mutex::new(Vec::new()),
-        });
-        let media = PlayerctlMedia::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+    fn backend(replies: Vec<Reply>) -> (PlayerctlMedia, Arc<FakeProcessRunner>) {
+        let runner = FakeProcessRunner::new();
+        for reply in replies {
+            match reply {
+                Reply::Missing => runner.push_run(Err(io::Error::from(io::ErrorKind::NotFound))),
+                Reply::Output {
+                    code,
+                    stdout,
+                    stderr,
+                } => runner.push_run(Ok(ProcessOutput {
+                    success: code == 0,
+                    code: Some(code),
+                    stdout: stdout.into_bytes(),
+                    stderr: stderr.into_bytes(),
+                })),
+            }
+        }
+        let media = PlayerctlMedia::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
         (media, runner)
     }
 
-    fn call(args: &[&str]) -> Call {
-        Call {
+    fn call(args: &[&str]) -> FakeCall {
+        FakeCall {
             program: "playerctl".to_string(),
-            args: args.iter().map(|arg| arg.to_string()).collect(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            stdin: None,
         }
     }
 

@@ -11,11 +11,11 @@ use rune_kit::{
     glyphs, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Slider, TextInput,
 };
 
-use crate::gui::prefs::{MAX_TOUCHPAD_SENSITIVITY, MIN_TOUCHPAD_SENSITIVITY};
 use crate::gui::theme::{self, Tone, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::gui::widgets::{self, TouchpadEvent, TouchpadState};
 use crate::gui::worker::WorkerCommand;
 use crate::gui::HandfastApp;
+use crate::prefs::{MAX_TOUCHPAD_SENSITIVITY, MIN_TOUCHPAD_SENSITIVITY};
 
 use super::{device_telemetry, resolve_active_device, running_snapshot, NavView, ViewJump};
 

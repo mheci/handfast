@@ -1,19 +1,14 @@
 //! Clipboard access through `wl-clipboard` on Wayland and `xclip` on X11.
 
 use std::io;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
 
 use crate::error::{DesktopError, Result};
 use crate::traits::Clipboard;
 
-/// Upper bound on one external clipboard command so a stalled Wayland/X11
-/// selection owner cannot hang a caller indefinitely.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+use super::process::{ProcessOutput, ProcessRunner, StdProcessRunner};
 
 /// Clipboard tool set selected from the session type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +54,7 @@ impl ClipboardFlavor {
     }
 
     /// Whether a failed read means the selection is empty rather than broken.
-    fn reports_empty_selection(self, output: &CommandOutput) -> bool {
+    fn reports_empty_selection(self, output: &ProcessOutput) -> bool {
         if output.success || !output.stdout.is_empty() {
             return false;
         }
@@ -77,23 +72,9 @@ impl ClipboardFlavor {
     }
 }
 
-/// Captured result of a finished child process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutput {
-    /// Whether the process exited with status zero.
-    pub success: bool,
-    /// Exit code, or `None` when the process was killed by a signal.
-    pub code: Option<i32>,
-    /// Bytes written to stdout.
-    pub stdout: Vec<u8>,
-    /// Bytes written to stderr.
-    pub stderr: Vec<u8>,
-}
-
 /// Describe a non-zero exit as a backend error.
-fn failure(program: &str, output: &CommandOutput) -> DesktopError {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
+fn failure(program: &str, output: &ProcessOutput) -> DesktopError {
+    let stderr = output.stderr_trimmed();
     let code = match output.code {
         Some(code) => code.to_string(),
         None => "a signal".to_string(),
@@ -106,102 +87,23 @@ fn failure(program: &str, output: &CommandOutput) -> DesktopError {
     DesktopError::Backend(detail)
 }
 
-/// Runs one external command. Tests substitute a fake.
-#[async_trait]
-pub trait CommandRunner: Send + Sync {
-    /// Run `program` with `args`, writing `stdin` when present.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started or its standard streams cannot
-    /// be driven.
-    async fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        stdin: Option<&[u8]>,
-    ) -> io::Result<CommandOutput>;
-}
-
-/// [`CommandRunner`] backed by [`tokio::process::Command`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioRunner;
-
-#[async_trait]
-impl CommandRunner for TokioRunner {
-    async fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        stdin: Option<&[u8]>,
-    ) -> io::Result<CommandOutput> {
-        let mut command = tokio::process::Command::new(program);
-        command.args(args).kill_on_drop(true);
-        let Some(input) = stdin else {
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let output = tokio::time::timeout(COMMAND_TIMEOUT, command.spawn()?.wait_with_output())
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
-                })??;
-            return Ok(CommandOutput {
-                success: output.status.success(),
-                code: output.status.code(),
-                stdout: output.stdout,
-                stderr: output.stderr,
-            });
-        };
-
-        // wl-copy and xclip fork a selection owner that keeps stderr open, and
-        // xclip also keeps stdout open, so wait_with_output() would block on
-        // EOF. Discard stdout, capture stderr in a file, and wait only for the
-        // direct child.
-        let stderr_file = tempfile::NamedTempFile::new()?;
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file.reopen()?));
-        let mut child = command.spawn()?;
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other(format!("{program} stdin was not piped")))?;
-        let status = tokio::time::timeout(COMMAND_TIMEOUT, async {
-            pipe.write_all(input).await?;
-            drop(pipe);
-            child.wait().await
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
-        let stderr = tokio::fs::read(stderr_file.path()).await?;
-        Ok(CommandOutput {
-            success: status.success(),
-            code: status.code(),
-            stdout: Vec::new(),
-            stderr: stderr.trim_ascii().to_vec(),
-        })
-    }
-}
-
 /// Clipboard access through the session's command-line clipboard tools.
 pub struct CommandClipboard {
     flavor: ClipboardFlavor,
-    runner: Arc<dyn CommandRunner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl CommandClipboard {
     /// Build a clipboard adapter for an explicit tool set and runner.
     #[must_use]
-    pub fn new(flavor: ClipboardFlavor, runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn new(flavor: ClipboardFlavor, runner: Arc<dyn ProcessRunner>) -> Self {
         Self { flavor, runner }
     }
 
     /// Build a clipboard adapter for the current session.
     #[must_use]
     pub fn detect() -> Self {
-        Self::new(ClipboardFlavor::detect(), Arc::new(TokioRunner))
+        Self::new(ClipboardFlavor::detect(), Arc::new(StdProcessRunner::new()))
     }
 
     async fn execute(
@@ -209,9 +111,10 @@ impl CommandClipboard {
         program: &'static str,
         args: &'static [&'static str],
         stdin: Option<&[u8]>,
-    ) -> Result<CommandOutput> {
+    ) -> Result<ProcessOutput> {
+        let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         self.runner
-            .run(program, args, stdin)
+            .run(program, &owned_args, stdin)
             .await
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::NotFound {
@@ -227,7 +130,7 @@ impl CommandClipboard {
         program: &'static str,
         args: &'static [&'static str],
         stdin: Option<&[u8]>,
-    ) -> Result<CommandOutput> {
+    ) -> Result<ProcessOutput> {
         let output = self.execute(program, args, stdin).await?;
         if !output.success {
             return Err(failure(program, &output));
@@ -264,16 +167,8 @@ impl Clipboard for CommandClipboard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct Call {
-        program: String,
-        args: Vec<String>,
-        stdin: Option<Vec<u8>>,
-    }
+    use crate::backends::process::fake::{FakeCall, FakeProcessRunner};
 
     enum Reply {
         Output {
@@ -284,60 +179,32 @@ mod tests {
         Missing,
     }
 
-    struct FakeRunner {
+    fn clipboard(
+        flavor: ClipboardFlavor,
         reply: Reply,
-        calls: Mutex<Vec<Call>>,
-    }
-
-    impl FakeRunner {
-        fn calls(&self) -> Vec<Call> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl CommandRunner for FakeRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            stdin: Option<&[u8]>,
-        ) -> io::Result<CommandOutput> {
-            self.calls.lock().unwrap().push(Call {
-                program: program.to_string(),
-                args: args.iter().map(|arg| arg.to_string()).collect(),
-                stdin: stdin.map(<[u8]>::to_vec),
-            });
-            match &self.reply {
-                Reply::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
-                Reply::Output {
-                    code,
-                    stdout,
-                    stderr,
-                } => Ok(CommandOutput {
-                    success: *code == 0,
-                    code: Some(*code),
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
-                }),
-            }
-        }
-    }
-
-    fn clipboard(flavor: ClipboardFlavor, reply: Reply) -> (CommandClipboard, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner {
-            reply,
-            calls: Mutex::new(Vec::new()),
-        });
+    ) -> (CommandClipboard, Arc<FakeProcessRunner>) {
+        let runner = match reply {
+            Reply::Missing => FakeProcessRunner::with_run_error(io::ErrorKind::NotFound, "missing"),
+            Reply::Output {
+                code,
+                stdout,
+                stderr,
+            } => FakeProcessRunner::with_run_output(ProcessOutput {
+                success: code == 0,
+                code: Some(code),
+                stdout,
+                stderr,
+            }),
+        };
         let clipboard =
-            CommandClipboard::new(flavor, Arc::clone(&runner) as Arc<dyn CommandRunner>);
+            CommandClipboard::new(flavor, Arc::clone(&runner) as Arc<dyn ProcessRunner>);
         (clipboard, runner)
     }
 
-    fn call(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Call {
-        Call {
+    fn call(program: &str, args: &[&str], stdin: Option<&[u8]>) -> FakeCall {
+        FakeCall {
             program: program.to_string(),
-            args: args.iter().map(|arg| arg.to_string()).collect(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
             stdin: stdin.map(<[u8]>::to_vec),
         }
     }
@@ -537,10 +404,10 @@ mod tests {
     async fn write_does_not_wait_for_a_grandchild_holding_stderr() {
         // The background sleep inherits stderr and outlives the shell, which
         // matches the wl-copy and xclip selection owner.
-        let script = "(sleep 5) & cat >/dev/null";
+        let script = "(sleep 5) & cat >/dev/null".to_string();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            TokioRunner.run("sh", &["-c", script], Some(b"hi")),
+            StdProcessRunner::new().run("sh", &["-c".to_string(), script], Some(b"hi")),
         )
         .await
         .expect("write must return before the grandchild exits")

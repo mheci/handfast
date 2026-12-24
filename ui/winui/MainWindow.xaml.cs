@@ -39,7 +39,9 @@ public sealed partial class MainWindow : Window
 
         _appWindow = WindowInterop.GetAppWindow(this);
         WindowInterop.ApplyAppIcon(this);
+#if SMOKE_VIEWS
         if (!LaunchOptions.Current.SmokeViews)
+#endif
         {
             WindowInterop.SetInitialSizeAndCenter(this, 1180, 780);
         }
@@ -63,11 +65,17 @@ public sealed partial class MainWindow : Window
     public void InitializeLifecycle()
     {
         SelectNavItem(NavWorkspace.Overview);
+#if SMOKE_VIEWS
         if (!LaunchOptions.Current.StartMinimized || LaunchOptions.Current.SmokeViews)
+#else
+        if (!LaunchOptions.Current.StartMinimized)
+#endif
         {
             EnsureWorkspacePageLoaded(NavWorkspace.Overview);
             RefreshShellChrome();
+#if SMOKE_VIEWS
             if (!LaunchOptions.Current.SmokeViews)
+#endif
             {
                 WindowInterop.ScheduleStartupHeapCompaction();
             }
@@ -127,10 +135,12 @@ public sealed partial class MainWindow : Window
 
     private void ApplyWindowVisibility(bool visible)
     {
+#if SMOKE_VIEWS
         if (LaunchOptions.Current.SmokeViews)
         {
             return;
         }
+#endif
         if (visible)
         {
             RootGrid.Visibility = Visibility.Visible;
@@ -203,7 +213,11 @@ public sealed partial class MainWindow : Window
         SetTextIfChanged(HeaderTitleText, FormattingHelpers.WorkspaceTitle(workspace));
         SetTextIfChanged(HeaderSubtitleText, FormattingHelpers.WorkspaceSubtitle(workspace));
 
+#if SMOKE_VIEWS
         if (!_controller.WindowVisible && !LaunchOptions.Current.SmokeViews)
+#else
+        if (!_controller.WindowVisible)
+#endif
         {
             return;
         }
@@ -288,7 +302,11 @@ public sealed partial class MainWindow : Window
 
     private void RefreshShellChrome()
     {
+#if SMOKE_VIEWS
         if (!_controller.WindowVisible && !LaunchOptions.Current.SmokeViews)
+#else
+        if (!_controller.WindowVisible)
+#endif
         {
             return;
         }

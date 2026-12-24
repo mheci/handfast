@@ -9,13 +9,17 @@ namespace Handfast.WinUI;
 /// </summary>
 public partial class App : Application
 {
+#if SMOKE_VIEWS
     private static readonly List<string> SmokeErrors = [];
+#endif
 
     public static AppController Controller { get; private set; } = null!;
 
     public static MainWindow? MainWindowInstance { get; private set; }
 
+#if SMOKE_VIEWS
     public static IReadOnlyList<string> RecordedSmokeErrors => SmokeErrors;
+#endif
 
     public App()
     {
@@ -25,6 +29,7 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+#if SMOKE_VIEWS
         if (LaunchOptions.Current.SmokeViews)
         {
             string smokeDir = LaunchOptions.Current.DataDir
@@ -36,6 +41,7 @@ public partial class App : Application
             _ = SmokeViewsRunner.RunAsync(window, Controller, backend);
             return;
         }
+#endif
 
         Controller = new AppController(new HandfastBridgeBackend(LaunchOptions.Current.DataDir));
 
@@ -78,15 +84,18 @@ public partial class App : Application
         Exit();
     }
 
+#if SMOKE_VIEWS
     internal static void RecordSmokeError(string context, Exception ex)
     {
         string detail = $"[{context}] {ex.GetType().FullName}: {ex.Message}\n{ex}";
         SmokeErrors.Add(detail);
         Console.Error.WriteLine($"[smoke-views] ERROR {detail}");
     }
+#endif
 
     private static void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+#if SMOKE_VIEWS
         if (LaunchOptions.Current.SmokeViews)
         {
             string detail = e.Exception is not null
@@ -95,6 +104,7 @@ public partial class App : Application
             SmokeErrors.Add(detail);
             Console.Error.WriteLine($"[smoke-views] UNHANDLED XAML EXCEPTION: {detail}");
         }
+#endif
 
         // Prevent non-fatal XAML/UI exceptions from tearing down the tray host when recoverable.
         e.Handled = true;

@@ -644,21 +644,6 @@ public static class HandfastBridge
                 BridgeJsonContext.Default.DoctorReportEnvelope),
             ct);
 
-    public static Task WriteBrandIcoAsync(string path, string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
-        {
-            CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), Path: path),
-                static (w, s) =>
-                {
-                    w.WriteStartObject();
-                    w.WriteString("op"u8, "write_brand_ico"u8);
-                    w.WriteString("data_dir"u8, s.Dir);
-                    w.WriteString("path"u8, s.Path);
-                    w.WriteEndObject();
-                });
-        }, ct);
-
     // -----------------------------------------------------------------------
     // Zero-copy span helpers for benchmark & protocol envelope verification
     // -----------------------------------------------------------------------

@@ -2,7 +2,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -10,61 +9,14 @@ use crate::error::{DesktopError, Result};
 use crate::model::VolumeState;
 use crate::traits::{AudioSink, Volume};
 
+use super::process::{ProcessOutput, ProcessRunner, StdProcessRunner};
+
 const PROGRAM: &str = "wpctl";
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Captured result of a finished command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutput {
-    /// Whether the process exited with status zero.
-    pub success: bool,
-    /// Exit code, or `None` when the process ended without one.
-    pub code: Option<i32>,
-    /// Bytes written to stdout.
-    pub stdout: Vec<u8>,
-    /// Bytes written to stderr.
-    pub stderr: Vec<u8>,
-}
-
-/// Runs one `wpctl` command. Tests substitute a fake.
-#[async_trait]
-pub trait CommandRunner: Send + Sync {
-    /// Run `wpctl` with `args`.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started.
-    async fn run(&self, args: &[&str]) -> io::Result<CommandOutput>;
-}
-
-/// [`CommandRunner`] backed by [`tokio::process::Command`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioRunner;
-
-#[async_trait]
-impl CommandRunner for TokioRunner {
-    async fn run(&self, args: &[&str]) -> io::Result<CommandOutput> {
-        let output = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            tokio::process::Command::new(PROGRAM)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{PROGRAM} timed out")))??;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
-    }
-}
 
 /// System output volume through `wpctl`.
 pub struct WpctlVolume {
-    runner: Arc<dyn CommandRunner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl WpctlVolume {
@@ -72,27 +24,31 @@ impl WpctlVolume {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(TokioRunner),
+            runner: Arc::new(StdProcessRunner::new()),
         }
     }
 
     /// Build a volume adapter over a custom runner.
     #[must_use]
-    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
         Self { runner }
     }
 
-    async fn run(&self, args: &[&str]) -> Result<CommandOutput> {
-        let output = self.runner.run(args).await.map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                DesktopError::Unsupported("wpctl is not installed")
-            } else {
-                DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
-            }
-        })?;
+    async fn run(&self, args: &[&str]) -> Result<ProcessOutput> {
+        let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let output = self
+            .runner
+            .run(PROGRAM, &owned_args, None)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    DesktopError::Unsupported("wpctl is not installed")
+                } else {
+                    DesktopError::Backend(format!("failed to run {PROGRAM}: {error}"))
+                }
+            })?;
         if !output.success {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
+            let stderr = output.stderr_trimmed();
             let code = match output.code {
                 Some(code) => code.to_string(),
                 None => "a signal".to_string(),
@@ -273,9 +229,8 @@ fn parse_volume(stdout: &[u8]) -> Result<VolumeState> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::backends::process::fake::FakeProcessRunner;
 
     /// A trimmed capture of real `wpctl status` layout, box characters included.
     const STATUS_FIXTURE: &str =
@@ -290,51 +245,30 @@ mod tests {
         Missing,
     }
 
-    struct FakeRunner {
-        reply: Reply,
-        calls: Mutex<Vec<Vec<String>>>,
-    }
-
-    impl FakeRunner {
-        fn calls(&self) -> Vec<Vec<String>> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl CommandRunner for FakeRunner {
-        async fn run(&self, args: &[&str]) -> io::Result<CommandOutput> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(args.iter().map(|arg| arg.to_string()).collect());
-            match &self.reply {
-                Reply::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
-                Reply::Output {
-                    code,
-                    stdout,
-                    stderr,
-                } => Ok(CommandOutput {
-                    success: *code == 0,
-                    code: Some(*code),
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
-                }),
-            }
-        }
-    }
-
-    fn volume(reply: Reply) -> (WpctlVolume, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner {
-            reply,
-            calls: Mutex::new(Vec::new()),
-        });
-        let volume = WpctlVolume::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+    fn volume(reply: Reply) -> (WpctlVolume, Arc<FakeProcessRunner>) {
+        let runner = match reply {
+            Reply::Missing => FakeProcessRunner::with_run_error(io::ErrorKind::NotFound, "missing"),
+            Reply::Output {
+                code,
+                stdout,
+                stderr,
+            } => FakeProcessRunner::with_run_output(ProcessOutput {
+                success: code == 0,
+                code: Some(code),
+                stdout,
+                stderr,
+            }),
+        };
+        let volume = WpctlVolume::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
         (volume, runner)
     }
 
     fn call(args: &[&str]) -> Vec<String> {
-        args.iter().map(|arg| arg.to_string()).collect()
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    fn recorded_args(runner: &FakeProcessRunner) -> Vec<Vec<String>> {
+        runner.calls().into_iter().map(|call| call.args).collect()
     }
 
     #[tokio::test]
@@ -353,7 +287,7 @@ mod tests {
             }
         );
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![call(&["get-volume", "@DEFAULT_AUDIO_SINK@"])]
         );
     }
@@ -385,7 +319,7 @@ mod tests {
 
         volume.set(40, true).await.unwrap();
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![
                 call(&["set-volume", "@DEFAULT_AUDIO_SINK@", "40%"]),
                 call(&["set-mute", "@DEFAULT_AUDIO_SINK@", "1"]),
@@ -403,7 +337,7 @@ mod tests {
 
         volume.set(40, false).await.unwrap();
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![
                 call(&["set-volume", "@DEFAULT_AUDIO_SINK@", "40%"]),
                 call(&["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]),
@@ -441,56 +375,13 @@ mod tests {
         );
     }
 
-    struct ScriptedRunner {
-        replies: Mutex<Vec<Vec<u8>>>,
-        calls: Mutex<Vec<Vec<String>>>,
-    }
-
-    impl ScriptedRunner {
-        fn new(replies: Vec<&[u8]>) -> Arc<Self> {
-            Arc::new(Self {
-                replies: Mutex::new(replies.into_iter().map(<[u8]>::to_vec).collect()),
-                calls: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn calls(&self) -> Vec<Vec<String>> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl CommandRunner for ScriptedRunner {
-        async fn run(&self, args: &[&str]) -> io::Result<CommandOutput> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(args.iter().map(|arg| arg.to_string()).collect());
-            let stdout = {
-                let mut replies = self.replies.lock().unwrap();
-                if replies.is_empty() {
-                    Vec::new()
-                } else {
-                    replies.remove(0)
-                }
-            };
-            Ok(CommandOutput {
-                success: true,
-                code: Some(0),
-                stdout,
-                stderr: Vec::new(),
-            })
-        }
-    }
-
     #[tokio::test]
     async fn sinks_parse_the_status_block_and_read_each_sink() {
-        let runner = ScriptedRunner::new(vec![
-            STATUS_FIXTURE.as_bytes(),
-            b"Volume: 0.45\n",
-            b"Volume: 1.00 [MUTED]\n",
-        ]);
-        let volume = WpctlVolume::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+        let runner = FakeProcessRunner::new();
+        runner.push_run(Ok(ProcessOutput::ok(STATUS_FIXTURE.as_bytes())));
+        runner.push_run(Ok(ProcessOutput::ok(b"Volume: 0.45\n".as_slice())));
+        runner.push_run(Ok(ProcessOutput::ok(b"Volume: 1.00 [MUTED]\n".as_slice())));
+        let volume = WpctlVolume::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>);
 
         let sinks = volume.sinks().await.unwrap();
 
@@ -506,7 +397,7 @@ mod tests {
         assert_eq!(sinks[1].volume, 100);
         assert!(sinks[1].muted);
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![
                 call(&["status"]),
                 call(&["get-volume", "47"]),
@@ -526,7 +417,7 @@ mod tests {
         volume.set_sink("52", Some(30), Some(true)).await.unwrap();
 
         assert_eq!(
-            runner.calls(),
+            recorded_args(&runner),
             vec![
                 call(&["set-volume", "52", "30%"]),
                 call(&["set-mute", "52", "1"]),
@@ -544,7 +435,7 @@ mod tests {
 
         volume.set_sink("47", None, Some(false)).await.unwrap();
 
-        assert_eq!(runner.calls(), vec![call(&["set-mute", "47", "0"])]);
+        assert_eq!(recorded_args(&runner), vec![call(&["set-mute", "47", "0"])]);
     }
 
     #[tokio::test]

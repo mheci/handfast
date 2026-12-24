@@ -57,12 +57,13 @@ The wire contract is verified independently of the production codec:
 | `handfast-net` | UDP discovery, TCP/TLS links, link manager, v7/v8 `PairingSession`, `verification_key`, payload TLS | plugins, desktop |
 | `handfast-runtime` | `Plugin` trait, `PluginAction`, `PluginConfig` (`plugins.toml` grammar & `render_toml`), `Registry`, per-device `DeviceHost`, supervision | concrete plugins |
 | `handfast-plugins` | All 31 plugin implementations and roster | daemon, UI |
-| `handfast-desktop` | Desktop adapter traits, `Desktop::detect(DesktopOptions)`, `LocalFiles`, `winacl`, mock backend, Linux & native Windows backends | protocol |
+| `handfast-desktop` | Desktop adapter traits, shared `backends::process::ProcessRunner`, `Desktop::detect(DesktopOptions)`, `LocalFiles`, `winacl`, mock backend, Linux & native Windows backends | protocol |
 | `handfast-store` | `redb` tables, settings, device pins, per-device plugin enablement, migrations | runtime |
 | `handfast-testkit` | Independent wire/TLS/payload peers, 44 golden vectors, self-test CLI | production codec (dev-dep only) |
-| `handfast-daemon` | `handfast` binary, `handfast_daemon.dll` C-ABI JSON bridge, daemon composition root, `ControlClient`/`ControlPool` IPC, CLI, service, updater, Linux Rune GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
-| `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 1.6, `.NET 10`) 8-workspace Fluent desktop studio (`AppController`, `IDaemonBackend`, `IUiDispatcher`, `FluentCardBuilder`) calling `handfast_daemon.dll` | protocol internals |
-| `ui/winui-tests` | Headless `.NET 10` interface test runner exercising `AppController`, `InMemoryDaemonBackend`, `ImmediateUiDispatcher`, and `RevisionGate` | live XAML window / native DLL |
+| `handfast-daemon` | `handfast` binary, daemon composition root (`peer_registry`, `gui_cache`, `transfer_runner`), `ControlClient`/`ControlPool` IPC, `StudioClient`, CLI, service, updater, Linux Rune GUI (`cfg(not(windows))`), Windows WinUI 3 launcher | — |
+| `handfast-ffi` | Windows C-ABI JSON bridge (`handfast_daemon.dll` `cdylib`) sitting as a thin adapter over `handfast-daemon::studio_client` | protocol internals |
+| `ui/winui` | Native Windows 11 **WinUI 3** (Windows App SDK 2.x, `.NET 10`) 8-workspace Fluent desktop studio (`AppController`, `IDaemonBackend`, `IUiDispatcher`, `FluentCardBuilder`) calling `handfast_daemon.dll` | protocol internals |
+| `ui/winui-tests` | Headless `.NET 10` interface test runner split by domain (`DaemonAndTrayTests`, `PairingAndPluginsTests`, `ConfigDraftTests`, `WireActionsAndShareTests`, `FormattingAndUiTests`) | live XAML window / native DLL |
 | `xtask` | Format, lint, test, build, version bumping (`bump-version`), packaging (`.deb`, `.rpm`, `.pkg.tar.zst`, `.msi`, portable), `SHA256SUMS` | runtime |
 | `fuzz` | Separate `cargo-fuzz` workspace (6 targets) | — |
 
@@ -103,12 +104,12 @@ One `handfast daemon` process runs on a lean single-threaded Tokio runtime
   peer resumes announcing immediately);
 - one `LinkManager` actor owning the TCP listener, admission policy, trust
   snapshot, duplicate resolution, and link lifecycle;
-- one cohesive `PeerRegistry` (`PeerSlot` / `PeerLinkState`) in `daemon.rs`
+- one cohesive `PeerRegistry` (`peer_registry.rs`) and `DaemonGuiCache` (`gui_cache.rs`)
   keeping pending unpaired links, per-peer `PairingSession` state machines, open
   pairing prompts, and active paired `DeviceSession` (`DeviceHost` +
-  `TransferRunner`) instances mutually exclusive by construction while honoring
-  persisted global and per-device plugin overrides loaded in a single `redb`
-  transaction from `Store`;
+  `TransferRunner` in `transfer_runner.rs`) instances mutually exclusive by
+  construction while honoring persisted global and per-device plugin overrides
+  loaded in a single `redb` transaction from `Store`;
 - `pairing::{pin_peer, unpin_peer}` as the sole writer of peer certificate pins
   across durable `Store` and live `LinkManagerHandle` state (with automatic
   two-phase rollback if the link manager rejects a pin);

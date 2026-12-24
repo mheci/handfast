@@ -462,6 +462,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "handfast-ffi"
+version = "0.3.0"
+dependencies = [
+ "handfast-daemon",
+ "handfast-proto",
+ "handfast-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "handfast-net"
 version = "0.3.0"
 dependencies = [

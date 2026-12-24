@@ -12,6 +12,7 @@ pub mod lock;
 pub mod mpris;
 pub mod notifications;
 pub mod presenter;
+pub mod process;
 pub mod screensaver;
 pub mod sftp;
 pub mod shell;
@@ -85,6 +86,7 @@ fn install_host_adapters(desktop: &mut Desktop, _wayland: bool, _available: impl
     desktop.lock = Some(lock());
     desktop.input = Some(input());
     desktop.battery = Some(battery());
+    desktop.presenter = Some(presenter());
     desktop.change_watch = windows::events::shared_change_watch();
 }
 
@@ -121,10 +123,19 @@ fn install_host_adapters(desktop: &mut Desktop, wayland: bool, available: impl F
     if available("xdotool") {
         desktop.input = Some(input());
     }
+    if available(display::Backend::Wlay.program()) {
+        desktop.display = Some(Arc::new(display::HeadlessDisplay::new(
+            display::Backend::Wlay,
+        )));
+    } else if available(display::Backend::Weston.program()) {
+        desktop.display = Some(Arc::new(display::HeadlessDisplay::new(
+            display::Backend::Weston,
+        )));
+    }
     // Battery needs no external tool: sysfs is read directly, and a host
     // without a battery reports charge -1 rather than hiding the plugin.
-    // The presenter overlay stub is intentionally not installed.
     desktop.battery = Some(battery());
+    desktop.presenter = Some(presenter());
 }
 
 /// Whether `program` resolves to a regular file on `PATH`.

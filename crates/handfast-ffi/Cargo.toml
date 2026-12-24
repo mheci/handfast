@@ -1,0 +1,24 @@
+[package]
+name = "handfast-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "handfast_daemon"
+crate-type = ["cdylib"]
+
+[dependencies]
+handfast-daemon = { path = "../handfast-daemon", version = "0.3.0" }
+handfast-proto = { path = "../handfast-proto", version = "0.3.0" }
+handfast-runtime = { path = "../handfast-runtime", version = "0.3.0" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

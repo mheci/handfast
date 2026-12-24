@@ -15,9 +15,7 @@
 //! field name from each row rather than by position.
 
 use std::io;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -25,51 +23,10 @@ use crate::error::{DesktopError, Result};
 use crate::model::CallEvent;
 use crate::traits::Telephony;
 
+use super::process::{ProcessRunner, StdProcessRunner};
+
 /// The program used to query modems.
 pub const PROGRAM: &str = "mmcli";
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Runs one command and returns its standard output.
-#[async_trait]
-pub trait Runner: Send + Sync {
-    /// Run `program` with `args`.
-    ///
-    /// # Errors
-    /// Fails when the process cannot be started, exits non-zero, or its output
-    /// is not UTF-8.
-    async fn run(&self, program: &str, args: &[&str]) -> io::Result<String>;
-}
-
-/// [`Runner`] backed by [`tokio::process::Command`] with `kill_on_drop(true)`
-/// so a hung `mmcli` invocation is reaped if the plugin tick times out.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioRunner;
-
-#[async_trait]
-impl Runner for TokioRunner {
-    async fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
-        let output = tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            tokio::process::Command::new(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))??;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "{program} exited with {}",
-                output.status
-            )));
-        }
-        String::from_utf8(output.stdout)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "output is not UTF-8"))
-    }
-}
 
 /// Map a ModemManager call state onto the wire event name.
 ///
@@ -162,7 +119,7 @@ pub fn parse_calls(text: &str) -> Vec<CallEvent> {
 
 /// Polls ModemManager through `mmcli`.
 pub struct MmTelephony {
-    runner: Arc<dyn Runner>,
+    runner: Arc<dyn ProcessRunner>,
 }
 
 impl MmTelephony {
@@ -170,13 +127,13 @@ impl MmTelephony {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            runner: Arc::new(TokioRunner),
+            runner: Arc::new(StdProcessRunner::new()),
         }
     }
 
     /// Build an adapter over a custom runner.
     #[must_use]
-    pub fn with_runner(runner: Arc<dyn Runner>) -> Self {
+    pub fn with_runner(runner: Arc<dyn ProcessRunner>) -> Self {
         Self { runner }
     }
 }
@@ -190,49 +147,53 @@ impl Default for MmTelephony {
 #[async_trait]
 impl Telephony for MmTelephony {
     async fn poll(&self) -> Result<Vec<CallEvent>> {
-        let text = self
+        let args = [
+            "-m".to_string(),
+            "any".to_string(),
+            "--voice-list-calls".to_string(),
+        ];
+        let output = self
             .runner
-            .run(PROGRAM, &["-m", "any", "--voice-list-calls"])
+            .run(PROGRAM, &args, None)
             .await
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => DesktopError::Unsupported("mmcli is not installed"),
                 _ => DesktopError::Backend(error.to_string()),
             })?;
-        Ok(parse_calls(&text))
+        if !output.success {
+            let stderr = output.stderr_trimmed();
+            let code = match output.code {
+                Some(code) => code.to_string(),
+                None => "a signal".to_string(),
+            };
+            let detail = if stderr.is_empty() {
+                format!("{PROGRAM} exited with {code}")
+            } else {
+                format!("{PROGRAM} exited with {code}: {stderr}")
+            };
+            return Err(DesktopError::Backend(detail));
+        }
+        let text = output
+            .stdout_utf8()
+            .map_err(|_| DesktopError::Backend("output is not UTF-8".to_string()))?;
+        Ok(parse_calls(text))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::backends::process::fake::FakeProcessRunner;
+    use crate::backends::process::ProcessOutput;
 
-    struct FakeRunner {
-        output: io::Result<String>,
-        calls: Mutex<Vec<(String, Vec<String>)>>,
-    }
-
-    #[async_trait]
-    impl Runner for FakeRunner {
-        async fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
-            self.calls.lock().unwrap().push((
-                program.to_string(),
-                args.iter().map(|arg| (*arg).to_string()).collect(),
-            ));
-            match &self.output {
-                Ok(text) => Ok(text.clone()),
-                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-            }
+    fn adapter(output: io::Result<String>) -> (MmTelephony, Arc<FakeProcessRunner>) {
+        let runner = FakeProcessRunner::new();
+        match output {
+            Ok(text) => runner.push_run(Ok(ProcessOutput::ok(text.into_bytes()))),
+            Err(error) => runner.push_run(Err(error)),
         }
-    }
-
-    fn adapter(output: io::Result<String>) -> (MmTelephony, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner {
-            output,
-            calls: Mutex::new(Vec::new()),
-        });
         (
-            MmTelephony::with_runner(Arc::clone(&runner) as Arc<dyn Runner>),
+            MmTelephony::with_runner(Arc::clone(&runner) as Arc<dyn ProcessRunner>),
             runner,
         )
     }
@@ -306,8 +267,13 @@ mod tests {
         let (telephony, runner) = adapter(Ok("State: ringing-in\n".to_string()));
         let events = telephony.poll().await.unwrap();
         assert_eq!(events.len(), 1);
+        let calls: Vec<(String, Vec<String>)> = runner
+            .calls()
+            .into_iter()
+            .map(|call| (call.program, call.args))
+            .collect();
         assert_eq!(
-            runner.calls.lock().unwrap().clone(),
+            calls,
             vec![(
                 "mmcli".to_string(),
                 vec![

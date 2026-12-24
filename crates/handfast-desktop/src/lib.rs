@@ -339,9 +339,10 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn detect_selects_linux_adapters_by_session_and_available_tools() {
-        // Battery is tool-independent; presenter stub is never installed.
+        // Battery and presenter are tool-independent.
         let bare = DesktopCapabilities {
             battery: true,
+            presenter: true,
             ..DesktopCapabilities::default()
         };
 
@@ -362,12 +363,22 @@ mod tests {
                 shell: true,
                 files: false,
                 battery: true,
-                presenter: false,
+                presenter: true,
                 telephony: false,
                 contacts: false,
-                display: false,
+                display: true,
             }
         );
+
+        let wlay = Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
+            program == "wlay"
+        });
+        assert!(wlay.capabilities().display);
+
+        let weston = Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
+            program == "weston"
+        });
+        assert!(weston.capabilities().display);
 
         let wayland = Desktop::detect_with_probe(DesktopOptions::default(), true, |program| {
             program == "wl-paste" || program == "wl-copy"
@@ -394,7 +405,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn detect_installs_native_windows_adapters_without_presenter_stub() {
+    fn detect_installs_native_windows_adapters() {
         let detected = Desktop::detect(DesktopOptions::default());
         assert_eq!(
             detected.capabilities(),
@@ -409,7 +420,7 @@ mod tests {
                 shell: true,
                 files: false,
                 battery: true,
-                presenter: false,
+                presenter: true,
                 telephony: false,
                 contacts: false,
                 display: false,

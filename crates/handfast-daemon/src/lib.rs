@@ -3,26 +3,30 @@
 //! [`run`] is the daemon composition root.
 
 pub mod control;
+#[cfg(all(feature = "gui", not(windows)))]
 pub mod dialogs;
 pub mod doctor;
-pub mod ffi;
 #[cfg(all(feature = "gui", not(windows)))]
 pub mod gui;
 pub mod icon;
 pub mod log_tail;
 pub mod prefs;
 pub mod service;
+pub mod studio_client;
 pub mod tray;
 pub mod update;
 #[cfg(windows)]
 pub mod winui;
 
 mod daemon;
+mod gui_cache;
 mod identity;
 mod limits;
 mod pairing;
+mod peer_registry;
 mod redact;
 mod session;
+mod transfer_runner;
 
 pub use daemon::{parse_tcp_port, run, DaemonArgs, DEFAULT_TCP_PORT, SHUTDOWN_GRACE};
 

@@ -28,17 +28,19 @@ use handfast_proto::DeviceId;
 use handfast_runtime::{PluginAction, SftpCredentials};
 use serde::{Deserialize, Serialize};
 
-use crate::control::{ControlClient, ControlError, ControlPool, GuiSnapshot, SaveConfigRequest};
-use crate::default_data_dir;
-use crate::doctor::{run_doctor, DoctorReport};
-use crate::icon::{self, ICO_SIZES};
-use crate::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
-use crate::prefs::GuiPrefs;
-use crate::service::{
+use handfast_daemon::control::{GuiSnapshot, SaveConfigRequest};
+use handfast_daemon::default_data_dir;
+use handfast_daemon::doctor::{run_doctor, DoctorReport};
+use handfast_daemon::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
+use handfast_daemon::prefs::GuiPrefs;
+use handfast_daemon::service::{
     default_log_path, firewall_instructions, firewall_rules_present, Service, SystemCommands,
 };
-use crate::tray::{GuiSingleInstance, SingleInstanceStatus, TrayEvent, TrayHandle, TraySnapshot};
-use crate::update::{Authenticode, GitHub, Updater};
+use handfast_daemon::studio_client::{IncrementalSnapshotOutcome, SnapshotOutcome, StudioClient};
+use handfast_daemon::tray::{
+    GuiSingleInstance, SingleInstanceStatus, TrayEvent, TrayHandle, TraySnapshot,
+};
+use handfast_daemon::update::{Authenticode, GitHub, Updater};
 
 /// Maximum accepted C-ABI bridge JSON request size (`4 MiB`).
 const MAX_FFI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -179,9 +181,9 @@ struct DataDirHeader {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BridgeOp {
-    /// Poll enriched [`crate::control::GuiSnapshot`] (with automatic fallback to legacy `Status`).
+    /// Poll enriched [`handfast_daemon::control::GuiSnapshot`] (with automatic fallback to legacy `Status`).
     GuiSnapshot,
-    /// Poll [`crate::control::GuiSnapshot`] only when the daemon's state revision has advanced
+    /// Poll [`handfast_daemon::control::GuiSnapshot`] only when the daemon's state revision has advanced
     /// past `since_revision`, returning a tiny unchanged envelope on idle ticks.
     GuiSnapshotIfChanged {
         /// Last revision observed by the GUI (`None` or `Some(0)` forces a full snapshot).
@@ -317,11 +319,6 @@ pub enum BridgeOp {
     },
     /// Shut down the system-tray thread and remove the notification-area icon (`NIM_DELETE`).
     TrayShutdown,
-    /// Write the multi-size (`16`, `32`, `48`, `256`) Handfast brand `.ico` file to `path`.
-    WriteBrandIco {
-        /// Destination `.ico` file path.
-        path: PathBuf,
-    },
 }
 
 #[derive(Debug, Serialize)]
@@ -393,11 +390,6 @@ struct DispatchedResp {
 #[derive(Debug, Serialize)]
 struct BytesU64Resp {
     bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct BytesUsizeResp {
-    bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -783,9 +775,8 @@ fn parse_device_id(raw: &str) -> Result<DeviceId, String> {
     DeviceId::new(raw.trim()).map_err(|e| format!("invalid device ID '{raw}': {e}"))
 }
 
-fn checkout_control(data_dir: &Path) -> Result<crate::control::PooledControl, String> {
-    ControlPool::checkout(data_dir)
-        .map_err(|e| format!("cannot initialize local control client: {e}"))
+fn checkout_control(data_dir: &Path) -> Result<handfast_daemon::control::PooledControl, String> {
+    StudioClient::new(data_dir).checkout()
 }
 
 // ---------------------------------------------------------------------------
@@ -793,26 +784,28 @@ fn checkout_control(data_dir: &Path) -> Result<crate::control::PooledControl, St
 // ---------------------------------------------------------------------------
 
 fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
+    let studio = StudioClient::new(data_dir);
     match op {
         BridgeOp::GuiSnapshot => {
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let resp = match control.gui_snapshot_with_fallback() {
-                Ok(result) => GuiSnapshotResp {
+            let resp = match studio.gui_snapshot()? {
+                SnapshotOutcome::Running {
+                    snapshot,
+                    legacy_fallback,
+                } => GuiSnapshotResp {
                     daemon_state: "running",
                     error: None,
-                    snapshot: Some(result.snapshot),
-                    legacy_fallback: result.legacy_fallback,
+                    snapshot: Some(*snapshot),
+                    legacy_fallback,
                 },
-                Err(ControlError::NotRunning) => GuiSnapshotResp {
+                SnapshotOutcome::Stopped => GuiSnapshotResp {
                     daemon_state: "stopped",
                     error: None,
                     snapshot: None,
                     legacy_fallback: false,
                 },
-                Err(error) => GuiSnapshotResp {
+                SnapshotOutcome::Unreachable(error) => GuiSnapshotResp {
                     daemon_state: "unreachable",
-                    error: Some(error.to_string()),
+                    error: Some(error),
                     snapshot: None,
                     legacy_fallback: false,
                 },
@@ -821,19 +814,23 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         }
 
         BridgeOp::GuiSnapshotIfChanged { since_revision } => {
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let resp = match control.gui_snapshot_if_changed(since_revision) {
-                Ok(result) => GuiSnapshotIfChangedResp {
+            let resp = match studio.gui_snapshot_if_changed(since_revision)? {
+                IncrementalSnapshotOutcome::Running {
+                    revision,
+                    uptime_secs,
+                    changed,
+                    snapshot,
+                    legacy_fallback,
+                } => GuiSnapshotIfChangedResp {
                     daemon_state: "running",
                     error: None,
-                    revision: result.revision,
-                    uptime_secs: result.uptime_secs,
-                    changed: result.changed,
-                    snapshot: result.snapshot,
-                    legacy_fallback: result.legacy_fallback,
+                    revision,
+                    uptime_secs,
+                    changed,
+                    snapshot: snapshot.map(|s| *s),
+                    legacy_fallback,
                 },
-                Err(ControlError::NotRunning) => GuiSnapshotIfChangedResp {
+                IncrementalSnapshotOutcome::Stopped => GuiSnapshotIfChangedResp {
                     daemon_state: "stopped",
                     error: None,
                     revision: 0,
@@ -842,9 +839,9 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                     snapshot: None,
                     legacy_fallback: false,
                 },
-                Err(error) => GuiSnapshotIfChangedResp {
+                IncrementalSnapshotOutcome::Unreachable(error) => GuiSnapshotIfChangedResp {
                     daemon_state: "unreachable",
-                    error: Some(error.to_string()),
+                    error: Some(error),
                     revision: 0,
                     uptime_secs: 0,
                     changed: false,
@@ -857,57 +854,25 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
 
         BridgeOp::StartDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            service
-                .start_or_spawn_detached(control)
-                .map_err(|e| e.to_string())?;
+            studio.start_daemon(exe)?;
             serialize_ok(&StartedResp { started: true })
         }
 
         BridgeOp::StopDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            service.stop(control).map_err(|e| e.to_string())?;
+            studio.stop_daemon(exe)?;
             serialize_ok(&StoppedResp { stopped: true })
         }
 
         BridgeOp::RestartDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let _ = service.stop(control);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if matches!(control.status(), Err(ControlError::NotRunning)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            service
-                .start_or_spawn_detached(control)
-                .map_err(|e| e.to_string())?;
+            studio.restart_daemon(exe)?;
             serialize_ok(&RestartedResp { restarted: true })
         }
 
         BridgeOp::PairRequest { device_id } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            let key = pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .pair_request(&id)
-                .map_err(|e| e.to_string())?;
+            let key = studio.pair_request(&id)?;
             serialize_ok(&VerificationKeyResp {
                 verification_key: key,
             })
@@ -919,43 +884,25 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             fingerprint,
         } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .pairing_decision(&id, accept, &fingerprint)
-                .map_err(|e| e.to_string())?;
+            studio.pairing_decision(&id, accept, &fingerprint)?;
             serialize_ok(&DecidedResp { decided: true })
         }
 
         BridgeOp::Unpair { device_id } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .unpair(&id)
-                .map_err(|e| e.to_string())?;
+            studio.unpair(&id)?;
             serialize_ok(&UnpairedResp { unpaired: true })
         }
 
         BridgeOp::PluginAction { device_id, action } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .plugin_action(&id, action)
-                .map_err(|e| e.to_string())?;
+            studio.plugin_action(&id, action)?;
             serialize_ok(&DispatchedResp { dispatched: true })
         }
 
         BridgeOp::ShareFile { device_id, path } => {
             let id = parse_device_id(&device_id)?;
-            // Dedicated client so large file transfers never contend with pooled RPCs.
-            let client = ControlClient::new(data_dir.to_path_buf())
-                .map_err(|e| format!("cannot initialize share client: {e}"))?;
-            let bytes = client.share_file(&id, path).map_err(|e| e.to_string())?;
+            let bytes = studio.share_file(&id, path)?;
             serialize_ok(&BytesU64Resp { bytes })
         }
 
@@ -964,12 +911,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             transfer_id,
         } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            let cancelled = pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .cancel_transfer(&id, transfer_id)
-                .map_err(|e| e.to_string())?;
+            let cancelled = studio.cancel_transfer(&id, transfer_id)?;
             serialize_ok(&CancelledResp { cancelled })
         }
 
@@ -979,12 +921,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         }
 
         BridgeOp::SetGlobalPluginEnabled { plugin, enabled } => {
-            let pooled = checkout_control(data_dir)?;
-            pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .set_global_plugin_enabled(&plugin, enabled)
-                .map_err(|e| e.to_string())?;
+            studio.set_global_plugin_enabled(&plugin, enabled)?;
             serialize_ok(&UpdatedResp { updated: true })
         }
 
@@ -994,33 +931,18 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             enabled,
         } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .set_device_plugin_enabled(&id, &plugin, enabled)
-                .map_err(|e| e.to_string())?;
+            studio.set_device_plugin_enabled(&id, &plugin, enabled)?;
             serialize_ok(&UpdatedResp { updated: true })
         }
 
         BridgeOp::SaveConfig { config } => {
-            let pooled = checkout_control(data_dir)?;
-            let restart_required = pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .save_config(config)
-                .map_err(|e| e.to_string())?;
+            let restart_required = studio.save_config(config)?;
             serialize_ok(&RestartRequiredResp { restart_required })
         }
 
         BridgeOp::GetSftpCredentials { device_id } => {
             let id = parse_device_id(&device_id)?;
-            let pooled = checkout_control(data_dir)?;
-            let credentials = pooled
-                .client()
-                .map_err(|e| e.to_string())?
-                .get_sftp_credentials(&id)
-                .map_err(|e| e.to_string())?;
+            let credentials = studio.get_sftp_credentials(&id)?;
             serialize_ok(&CredentialsResp { credentials })
         }
 
@@ -1319,18 +1241,6 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             }
             serialize_ok(&StoppedResp { stopped: true })
         }
-
-        BridgeOp::WriteBrandIco { path } => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-            }
-            let bytes = icon::encode_ico(ICO_SIZES);
-            let len = bytes.len();
-            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-            serialize_ok(&BytesUsizeResp { bytes: len })
-        }
     }
 }
 
@@ -1415,17 +1325,6 @@ mod tests {
         }));
         assert_eq!(snap["ok"], true);
         assert_eq!(snap["data"]["daemon_state"], "stopped");
-
-        // 4. Brand `.ico` export
-        let ico_path = dir.path().join("assets").join("handfast.ico");
-        let ico_res = call_c_abi(&json!({
-            "op": "write_brand_ico",
-            "data_dir": data_dir,
-            "path": ico_path,
-        }));
-        assert_eq!(ico_res["ok"], true);
-        assert!(ico_path.is_file());
-        assert!(ico_res["data"]["bytes"].as_u64().unwrap() > 1024);
     }
 
     #[test]

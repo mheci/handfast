@@ -16,7 +16,7 @@ use handfast_daemon::control::{
     ControlClient, ControlResponse, ControlServer, DaemonCommand, DaemonConfigSnapshot,
     DaemonStatus, DeviceSummary, GuiSnapshot, IdentitySummary, PairedDevice, RunCommandEntry,
 };
-use handfast_daemon::ffi::bridge_call_json;
+use handfast_daemon::studio_client::StudioClient;
 use handfast_desktop::{Desktop, Input, KeyEvent, MockDesktop, PointerEvent};
 use handfast_net::{
     PayloadLimits, PayloadPeer, PayloadService, PayloadSource, PeerCertificate, TlsIdentity,
@@ -552,29 +552,23 @@ fn bench_control_ipc(base_telemetry: DeviceTelemetry) -> Result<(), Box<dyn Erro
         act_rps,
     );
 
-    // Direct C-ABI bridge (`bridge_call_json`) conditional unchanged round-trip
-    // against the live loopback pipe server.
-    let ffi_req = serde_json::to_vec(&json!({
-        "op": "gui_snapshot_if_changed",
-        "data_dir": data_dir.display().to_string(),
-        "since_revision": 1,
-    }))?;
-    let mut ffi_resp_bytes = 0usize;
+    // Direct StudioClient conditional unchanged round-trip against the live
+    // loopback control server.
+    let studio = StudioClient::new(data_dir);
     for _ in 0..10 {
-        let resp = bridge_call_json(black_box(&ffi_req));
-        ffi_resp_bytes = resp.len();
+        let resp = studio.gui_snapshot_if_changed(Some(1))?;
         black_box(resp);
     }
     let start_ffi = Instant::now();
     for _ in 0..FFI_ITERS {
-        let resp = bridge_call_json(black_box(&ffi_req));
+        let resp = studio.gui_snapshot_if_changed(Some(1))?;
         black_box(resp);
     }
     let ffi_elapsed = start_ffi.elapsed();
     let ffi_us = ffi_elapsed.as_secs_f64() * 1_000_000.0 / FFI_ITERS as f64;
     let ffi_rps = FFI_ITERS as f64 / ffi_elapsed.as_secs_f64();
     println!(
-        "BENCH|ffi.gui_snapshot_if_changed_c_abi|iters={FFI_ITERS}|elapsed_ms={:.2}|us_per_req={:.1}|req_per_sec={:.1}|resp_bytes={ffi_resp_bytes}",
+        "BENCH|studio_client.gui_snapshot_if_changed|iters={FFI_ITERS}|elapsed_ms={:.2}|us_per_req={:.1}|req_per_sec={:.1}",
         ffi_elapsed.as_secs_f64() * 1_000.0,
         ffi_us,
         ffi_rps,

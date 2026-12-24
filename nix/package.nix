@@ -72,10 +72,6 @@ rustPlatform.buildRustPackage {
   buildInputs = runtimeLibs ++ [ aws-lc ];
 
   postInstall = ''
-    # Only distribute the `handfast` executable; drop internal cdylib artifacts on Linux.
-    rm -f "$out"/lib/libhandfast_daemon.*
-    rmdir --ignore-fail-on-non-empty "$out/lib" 2>/dev/null || true
-
     install -Dm644 packaging/linux/handfast.service "$out/lib/systemd/user/handfast.service"
     substituteInPlace "$out/lib/systemd/user/handfast.service" \
       --replace-fail "/usr/bin/handfast" "$out/bin/handfast"
