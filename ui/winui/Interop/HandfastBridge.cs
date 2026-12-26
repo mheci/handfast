@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -12,7 +13,7 @@ namespace Handfast.WinUI.Interop;
 /// C-ABI JSON entrypoint (<c>handfast_ffi_call</c> / <c>handfast_ffi_free</c>), powered by
 /// pooled UTF-8 writers and source-generated <see cref="BridgeJsonContext"/> span deserialization.
 /// </summary>
-public static class HandfastBridge
+public static partial class HandfastBridge
 {
     private const string NativeDllName = "handfast_daemon";
     private const int InitialRequestBufferCapacity = 512;
@@ -252,7 +253,7 @@ public static class HandfastBridge
         RunAsync(() => GetGuiSnapshotIfChangedSync(sinceRevision, EffectiveDataDir(dataDir)), ct);
 
     private static GuiSnapshotResult GetGuiSnapshotSync(string dir) =>
-        CallBridge(
+        CallBridgeSpan(
             dir,
             static (w, d) =>
             {
@@ -261,7 +262,7 @@ public static class HandfastBridge
                 w.WriteString("data_dir"u8, d);
                 w.WriteEndObject();
             },
-            BridgeJsonContext.Default.GuiSnapshotEnvelope);
+            ParseGuiSnapshotEnvelope);
 
     private static GuiSnapshotIfChangedResult GetGuiSnapshotIfChangedSync(ulong? sinceRevision, string dir)
     {
@@ -653,9 +654,9 @@ public static class HandfastBridge
             new BridgeEnvelope<GuiSnapshotResult> { Ok = true, Data = result },
             BridgeJsonContext.Default.GuiSnapshotEnvelope);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static GuiSnapshotResult ParseGuiSnapshotEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
-        UnwrapEnvelope(
-            JsonSerializer.Deserialize(utf8Envelope, BridgeJsonContext.Default.GuiSnapshotEnvelope));
+        GuiSnapshotFastParser.ParseGuiSnapshotEnvelope(utf8Envelope);
 
     public static DoctorReport ParseDoctorReportEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
         UnwrapEnvelope(
@@ -664,152 +665,11 @@ public static class HandfastBridge
     /// <summary>
     /// Zero-heap-allocation <see cref="Utf8JsonReader"/> fast path for conditional snapshot polls:
     /// allocates 0 bytes when <c>changed == false</c> (skipping <c>ReadStack</c> and <c>GuiSnapshot</c>
-    /// entirely), and seamlessly streams into source-generated <c>GuiSnapshot</c> when <c>changed == true</c>.
+    /// entirely), and seamlessly streams into <see cref="GuiSnapshotFastParser"/> when <c>changed == true</c>.
     /// </summary>
-    public static GuiSnapshotIfChangedResult ParseGuiSnapshotIfChangedEnvelope(ReadOnlySpan<byte> utf8Envelope)
-    {
-        var reader = new Utf8JsonReader(utf8Envelope);
-        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-        {
-            throw new JsonException("Expected JSON object envelope.");
-        }
-
-        bool ok = false;
-        bool sawData = false;
-        string? envelopeError = null;
-
-        string daemonState = "stopped";
-        string? dataError = null;
-        ulong revision = 0;
-        ulong uptimeSecs = 0;
-        bool changed = true;
-        GuiSnapshot? snapshot = null;
-        bool legacyFallback = false;
-
-        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
-        {
-            if (reader.TokenType != JsonTokenType.PropertyName)
-            {
-                continue;
-            }
-            if (reader.ValueTextEquals("ok"u8))
-            {
-                reader.Read();
-                ok = reader.GetBoolean();
-            }
-            else if (reader.ValueTextEquals("error"u8))
-            {
-                reader.Read();
-                envelopeError = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
-            }
-            else if (reader.ValueTextEquals("data"u8))
-            {
-                reader.Read();
-                if (reader.TokenType == JsonTokenType.StartObject)
-                {
-                    sawData = true;
-                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
-                    {
-                        if (reader.TokenType != JsonTokenType.PropertyName)
-                        {
-                            continue;
-                        }
-                        if (reader.ValueTextEquals("daemon_state"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.String)
-                            {
-                                daemonState = reader.ValueTextEquals("running"u8)
-                                    ? "running"
-                                    : (reader.ValueTextEquals("stopped"u8)
-                                        ? "stopped"
-                                        : (reader.ValueTextEquals("unreachable"u8)
-                                            ? "unreachable"
-                                            : (reader.GetString() ?? "stopped")));
-                            }
-                        }
-                        else if (reader.ValueTextEquals("error"u8))
-                        {
-                            reader.Read();
-                            dataError = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
-                        }
-                        else if (reader.ValueTextEquals("revision"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.Number)
-                            {
-                                revision = reader.GetUInt64();
-                            }
-                        }
-                        else if (reader.ValueTextEquals("uptime_secs"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.Number)
-                            {
-                                uptimeSecs = reader.GetUInt64();
-                            }
-                        }
-                        else if (reader.ValueTextEquals("changed"u8))
-                        {
-                            reader.Read();
-                            changed = reader.GetBoolean();
-                        }
-                        else if (reader.ValueTextEquals("legacy_fallback"u8))
-                        {
-                            reader.Read();
-                            legacyFallback = reader.GetBoolean();
-                        }
-                        else if (reader.ValueTextEquals("snapshot"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.StartObject)
-                            {
-                                snapshot = JsonSerializer.Deserialize(ref reader, BridgeJsonContext.Default.GuiSnapshot);
-                            }
-                            else if (reader.TokenType != JsonTokenType.Null)
-                            {
-                                reader.Skip();
-                            }
-                        }
-                        else
-                        {
-                            reader.Read();
-                            reader.Skip();
-                        }
-                    }
-                }
-                else
-                {
-                    reader.Skip();
-                }
-            }
-            else
-            {
-                reader.Read();
-                reader.Skip();
-            }
-        }
-
-        if (!ok)
-        {
-            throw new HandfastBridgeException(envelopeError ?? "Bridge operation failed.");
-        }
-        if (!sawData)
-        {
-            throw new HandfastBridgeException("Native bridge returned null payload data.");
-        }
-
-        return new GuiSnapshotIfChangedResult
-        {
-            DaemonState = daemonState,
-            Error = dataError,
-            Revision = revision,
-            UptimeSecs = uptimeSecs,
-            Changed = changed,
-            Snapshot = snapshot,
-            LegacyFallback = legacyFallback,
-        };
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static GuiSnapshotIfChangedResult ParseGuiSnapshotIfChangedEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
+        GuiSnapshotFastParser.ParseGuiSnapshotIfChangedEnvelope(utf8Envelope);
 
     /// <summary>
     /// Zero-heap-allocation <see cref="Utf8JsonReader"/> fast path for <c>tray_wait_events</c>:
@@ -1321,9 +1181,22 @@ public static class HandfastBridge
         }
     }
 
-    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-    private static extern nint handfast_ffi_call(nint reqPtr, nuint reqLen, out nuint outLen);
+    /// <summary>
+    /// Run the full Handfast CLI &amp; daemon entrypoint inside <c>handfast_daemon.dll</c>
+    /// before WinRT/WinUI initializes so one single <c>Handfast.exe</c> serves GUI,
+    /// daemon, and CLI modes under one Windows Firewall identity.
+    /// </summary>
+    public static int RunCliMain() => handfast_cli_main();
 
-    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-    private static extern void handfast_ffi_free(nint ptr, nuint len);
+    [LibraryImport(NativeDllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int handfast_cli_main();
+
+    [LibraryImport(NativeDllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial nint handfast_ffi_call(nint reqPtr, nuint reqLen, out nuint outLen);
+
+    [LibraryImport(NativeDllName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void handfast_ffi_free(nint ptr, nuint len);
 }

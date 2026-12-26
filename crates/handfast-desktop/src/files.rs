@@ -389,10 +389,9 @@ impl LocalFiles {
         // Serialize the free-space check and the counter update, so two
         // concurrent opens cannot both pass against the same free space.
         let _gate = self.space_gate.lock().await;
-        // fs4 has no async API; the statvfs/GetDiskFreeSpace call runs off the
-        // runtime thread.
+        // Query available free space off the async runtime thread.
         let temp_dir = self.temp_dir.clone();
-        let available = tokio::task::spawn_blocking(move || fs4::available_space(&temp_dir))
+        let available = tokio::task::spawn_blocking(move || available_disk_space(&temp_dir))
             .await
             .map_err(io::Error::other)??;
         let reserved = self.reserved.load(Ordering::Acquire);
@@ -403,6 +402,57 @@ impl LocalFiles {
             bytes,
         })
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn available_disk_space(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_bytes_available: u64 = 0;
+    // SAFETY: `wide` is a valid null-terminated UTF-16 path and
+    // `free_bytes_available` is a valid writable `u64`.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(free_bytes_available)
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn available_disk_space(path: &Path) -> io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated string and `stat` is writable.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn available_disk_space(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "disk free space query unsupported on this platform",
+    ))
 }
 
 fn claimable_bytes(

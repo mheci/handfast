@@ -176,10 +176,10 @@ fn is_bidi_control(ch: char) -> bool {
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let trimmed = stem.trim_end_matches(|c: char| c.is_whitespace());
-    if matches!(
-        trimmed.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
-    ) {
+    if ["CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+    {
         return true;
     }
     let mut chars = trimmed.chars();
@@ -329,23 +329,44 @@ fn is_safe_url(url: &str) -> bool {
     {
         return false;
     }
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => {
-            let Some(rest) = after_colon.strip_prefix("//") else {
-                return false;
-            };
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            !authority.is_empty()
-                && !authority.starts_with('-')
-                && !authority.chars().any(char::is_whitespace)
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        let Some(rest) = after_colon.strip_prefix("//") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        !authority.is_empty()
+            && !authority.starts_with('-')
+            && !authority.chars().any(char::is_whitespace)
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        !after_colon.is_empty()
+            && !after_colon.starts_with('-')
+            && !after_colon.starts_with("//")
+            && !after_colon.chars().any(char::is_whitespace)
+    } else {
+        false
+    }
+}
+
+impl SharePlugin {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::ShareText { text } => {
+                let packet = text_request(text)
+                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::ShareUrl { url } => {
+                if !is_safe_url(url) {
+                    return Err(PluginError::InvalidAction(
+                        "share url must use http, https or mailto".to_string(),
+                    ));
+                }
+                let packet = url_request(url)
+                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
         }
-        "mailto" => {
-            !after_colon.is_empty()
-                && !after_colon.starts_with('-')
-                && !after_colon.starts_with("//")
-                && !after_colon.chars().any(char::is_whitespace)
-        }
-        _ => false,
     }
 }
 
@@ -361,6 +382,51 @@ impl Plugin for SharePlugin {
 
     fn has_telemetry(&self) -> bool {
         false
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        match packet.ptype.as_str() {
+            types::SHARE_REQUEST_UPDATE => {
+                if self.is_duplicate(packet) {
+                    return Some(Ok(PluginOutput::new()));
+                }
+                let output = match ShareRequest::update_from_packet(packet) {
+                    Ok(batch) => PluginOutput::new().with_event(PluginEvent::ShareBatch {
+                        number_of_files: batch.number_of_files,
+                        total_payload_size: batch.total_payload_size,
+                    }),
+                    Err(_) => malformed(MALFORMED_UPDATE),
+                };
+                Some(Ok(output))
+            }
+            types::SHARE_REQUEST => {
+                // Text and URL shares may await clipboard or shell adapters;
+                // handle file shares and malformed bodies synchronously.
+                if packet.body.contains_key("text") || packet.body.contains_key("url") {
+                    return None;
+                }
+                if self.is_duplicate(packet) {
+                    return Some(Ok(PluginOutput::new()));
+                }
+                let output = match ShareRequest::from_packet(packet) {
+                    Ok(ShareRequest::File(file)) => match packet.payload_offer() {
+                        Ok(offer) => PluginOutput::new().with_transfer(Transfer::ReceiveFile {
+                            filename: file.filename.as_deref().and_then(sanitize_share_filename),
+                            size: file.size,
+                            offer,
+                        }),
+                        Err(_) => malformed(MALFORMED_REQUEST),
+                    },
+                    _ => malformed(MALFORMED_REQUEST),
+                };
+                Some(Ok(output))
+            }
+            _ => Some(Ok(PluginOutput::new())),
+        }
     }
 
     async fn on_packet(
@@ -424,29 +490,20 @@ impl Plugin for SharePlugin {
         Ok(output)
     }
 
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
     async fn on_action(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::ShareText { text } => {
-                let packet = text_request(text)
-                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            PluginAction::ShareUrl { url } => {
-                if !is_safe_url(url) {
-                    return Err(PluginError::InvalidAction(
-                        "share url must use http, https or mailto".to_string(),
-                    ));
-                }
-                let packet = url_request(url)
-                    .map_err(|error| PluginError::InvalidAction(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 }
 

@@ -126,19 +126,22 @@ $ErrorActionPreference = 'Stop'
 #[must_use]
 pub fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
+    push_xml_escaped(&mut out, value);
+    out
+}
+
+fn push_xml_escaped(out: &mut String, input: &str) {
+    for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Strip illegal XML 1.0 control chars other than tab/LF/CR.
             c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
             other => out.push(other),
         }
     }
-    out
 }
 
 /// Build the WinRT ToastGeneric XML document for `notification`.
@@ -147,26 +150,29 @@ pub fn xml_escape(value: &str) -> String {
 /// `scenario="alarm"` so Windows keeps the banner prominent.
 #[must_use]
 pub fn build_toast_xml(notification: &Notification) -> String {
-    let app = xml_escape(&truncate_utf8(&notification.app_name, MAX_FIELD_BYTES));
-    let title = xml_escape(&truncate_utf8(&notification.title, MAX_FIELD_BYTES));
-    let body = xml_escape(&truncate_utf8(&notification.text, MAX_FIELD_BYTES));
-    let heading = if app.is_empty() {
-        title
-    } else if title.is_empty() {
-        app
-    } else {
-        format!("{app}: {title}")
-    };
+    let app = truncate_utf8(&notification.app_name, MAX_FIELD_BYTES);
+    let title = truncate_utf8(&notification.title, MAX_FIELD_BYTES);
+    let body = truncate_utf8(&notification.text, MAX_FIELD_BYTES);
     let open_tag = match notification.urgency {
         Urgency::Critical => "<toast scenario=\"alarm\">",
         Urgency::Low | Urgency::Normal => "<toast>",
     };
-    format!(
-        "{open_tag}<visual><binding template=\"ToastGeneric\">\
-         <text>{heading}</text>\
-         <text>{body}</text>\
-         </binding></visual></toast>"
-    )
+    let mut out = String::with_capacity(open_tag.len() + 96 + app.len() + title.len() + body.len());
+    out.push_str(open_tag);
+    out.push_str("<visual><binding template=\"ToastGeneric\"><text>");
+    if app.is_empty() {
+        push_xml_escaped(&mut out, title);
+    } else if title.is_empty() {
+        push_xml_escaped(&mut out, app);
+    } else {
+        push_xml_escaped(&mut out, app);
+        out.push_str(": ");
+        push_xml_escaped(&mut out, title);
+    }
+    out.push_str("</text><text>");
+    push_xml_escaped(&mut out, body);
+    out.push_str("</text></binding></visual></toast>");
+    out
 }
 
 /// Produce a deterministic WinRT toast tag (<= 16 hex chars, well within the
@@ -183,15 +189,15 @@ pub fn toast_tag(id: &str) -> String {
     format!("hf{hash:016x}")
 }
 
-fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
-        return value.to_string();
+        return value;
     }
     let mut end = max_bytes;
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
-    value[..end].to_string()
+    &value[..end]
 }
 
 /// Runs one toast script with explicit environment variables. Tests substitute

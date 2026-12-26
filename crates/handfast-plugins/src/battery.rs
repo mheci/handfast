@@ -19,7 +19,7 @@ use handfast_runtime::{
     BatteryState, BatteryTelemetry, DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError,
     PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -32,15 +32,17 @@ pub const LOW_CHARGE: i32 = 15;
 /// official clients send and expect.
 #[must_use]
 pub fn battery_packet(status: BatteryStatus) -> Packet {
-    let body = json!({
-        "currentCharge": status.charge,
-        "isCharging": status.charging,
-        "thresholdEvent": i64::from(status.threshold.min(1)),
-    });
-    Packet::new(types::BATTERY, body).unwrap_or_else(|_| Packet {
+    let mut body = Map::with_capacity(3);
+    body.insert("currentCharge".to_string(), Value::from(status.charge));
+    body.insert("isCharging".to_string(), Value::Bool(status.charging));
+    body.insert(
+        "thresholdEvent".to_string(),
+        Value::from(i64::from(status.threshold.min(1))),
+    );
+    Packet::from_map(types::BATTERY, body).unwrap_or_else(|_| Packet {
         id: 0,
         ptype: types::BATTERY.to_string(),
-        body: serde_json::Map::new(),
+        body: Map::new(),
         payload_size: None,
         payload_transfer_info: None,
     })
@@ -120,6 +122,25 @@ impl BatteryPlugin {
         self.unchanged_ticks = 0;
         Ok(Some(battery_packet(status)))
     }
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
+        if packet.ptype != types::BATTERY {
+            return PluginOutput::new();
+        }
+        match parse(packet) {
+            Some(state) => {
+                self.peer_battery = Some(BatteryTelemetry {
+                    charge: state.charge.map(i32::from),
+                    charging: state.charging,
+                    threshold_event: i32::from(state.threshold.unwrap_or(0)),
+                });
+                PluginOutput::new().with_event(PluginEvent::Battery(state))
+            }
+            None => PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: "discarding malformed battery report".to_string(),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -168,6 +189,38 @@ impl Plugin for BatteryPlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        let Some(battery) = ctx.desktop.battery.as_ref() else {
+            self.no_battery_host = true;
+            return Some(Ok(PluginOutput::new()));
+        };
+        let status = match battery.try_status()? {
+            Ok(status) => status,
+            Err(error) => {
+                return Some(Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("battery query failed: {error}"),
+                })));
+            }
+        };
+        if status.charge < 0 {
+            self.last_reported = Some(status);
+            self.no_battery_host = true;
+            return Some(Ok(PluginOutput::new()));
+        }
+        self.no_battery_host = false;
+        if self.last_reported == Some(status) {
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
+            return Some(Ok(PluginOutput::new()));
+        }
+        self.last_reported = Some(status);
+        self.unchanged_ticks = 0;
+        Some(Ok(PluginOutput::new().with_packet(battery_packet(status))))
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if ctx.desktop.battery.is_none() {
             self.no_battery_host = true;
@@ -183,28 +236,20 @@ impl Plugin for BatteryPlugin {
         }
     }
 
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
     async fn on_packet(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        if packet.ptype != types::BATTERY {
-            return Ok(PluginOutput::new());
-        }
-        match parse(packet) {
-            Some(state) => {
-                self.peer_battery = Some(BatteryTelemetry {
-                    charge: state.charge.map(i32::from),
-                    charging: state.charging,
-                    threshold_event: i32::from(state.threshold.unwrap_or(0)),
-                });
-                Ok(PluginOutput::new().with_event(PluginEvent::Battery(state)))
-            }
-            None => Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Warn,
-                message: "discarding malformed battery report".to_string(),
-            })),
-        }
+        Ok(self.handle_packet(packet))
     }
 
     async fn on_disconnect(
@@ -240,6 +285,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

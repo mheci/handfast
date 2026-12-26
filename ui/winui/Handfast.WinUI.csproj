@@ -16,6 +16,32 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SelfContained Condition="'$(SelfContained)' == ''">true</SelfContained>
     <PublishReadyToRun>false</PublishReadyToRun>
+    <PublishAot Condition="'$(SelfContained)' == 'true'">true</PublishAot>
+    <CsWinRTAotOptimizerEnabled>true</CsWinRTAotOptimizerEnabled>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <IlcTrimMetadata>true</IlcTrimMetadata>
+    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+    <StripSymbols>true</StripSymbols>
+    <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <CustomResourceTypesSupport>false</CustomResourceTypesSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <EnableUnsafeUTF7Encoding>false</EnableUnsafeUTF7Encoding>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <NullabilityInfoContextSupport>false</NullabilityInfoContextSupport>
+    <PredefinedCulturesOnly>true</PredefinedCulturesOnly>
+    <StackTraceSupport>false</StackTraceSupport>
+    <StartupHookSupport>false</StartupHookSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
+    <InvariantGlobalization>true</InvariantGlobalization>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -45,7 +71,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -71,6 +97,54 @@
       <_NonEnUsPublishMui Include="@(ResolvedFileToPublish)"
                           Condition="'%(ResolvedFileToPublish.Extension)' == '.mui' and !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('en-us\', System.StringComparison.OrdinalIgnoreCase)) and !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('en-us/', System.StringComparison.OrdinalIgnoreCase))" />
       <ResolvedFileToPublish Remove="@(_NonEnUsPublishMui)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- Split 70+ non-en-US WinUI control languages out of Handfast.pri while keeping en-US + all XBFs intact. -->
+  <Target Name="TrimNonEnUsPriLanguages"
+          AfterTargets="_GenerateProjectPriConfigurationFiles"
+          BeforeTargets="_GenerateProjectPriFileCore"
+          Condition="Exists('$(_PriConfigXmlPath)')">
+    <PropertyGroup>
+      <_PriConfigRaw>$([System.IO.File]::ReadAllText('$(_PriConfigXmlPath)'))</_PriConfigRaw>
+      <_PriConfigHasPackaging>$(_PriConfigRaw.Contains('&lt;packaging&gt;'))</_PriConfigHasPackaging>
+    </PropertyGroup>
+    <WriteLinesToFile
+        Condition="'$(_PriConfigHasPackaging)' != 'True'"
+        File="$(_PriConfigXmlPath)"
+        Lines="$(_PriConfigRaw.Replace('majorVersion=&quot;1&quot;&gt;', 'majorVersion=&quot;1&quot;&gt;&lt;packaging&gt;&lt;autoResourcePackage qualifier=&quot;Language&quot; /&gt;&lt;/packaging&gt;'))"
+        Overwrite="true"
+        Encoding="UTF-8" />
+  </Target>
+
+  <!-- Prune unused transitive WinAppSDK and CLR diagnostic payloads from published output. -->
+  <Target Name="PruneUnusedPublishPayloads" AfterTargets="ComputeFilesToPublish;PruneNonEnUsPublishMui" BeforeTargets="_CopyResolvedFilesToPublishPreserveNewest">
+    <ItemGroup>
+      <_UnusedPublishFiles Include="@(ResolvedFileToPublish)"
+                           Condition="$([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('WebView2', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.Web.WebView2.Core.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.WindowsAppRuntime.Bootstrap.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.UI.Designer.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.UI.Xaml.Internal.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.Graphics.Display.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.UI.Xaml.Phone.dll.mui', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('DeploymentAgent.exe', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('RestartAgent.exe', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('UniversalBGTask.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.Windows.ApplicationModel.Background.UniversalBGTask.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('PushNotificationsLongRunningTask.ProxyStub.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or '%(ResolvedFileToPublish.Extension)' == '.winmd'
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('createdump.exe', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('mscordaccore', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('mscordbi.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.DiaSymReader.Native.amd64.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('clretwrc.dll', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.UI.Xaml.Controls.pri', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.UI.pri', System.StringComparison.OrdinalIgnoreCase))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Microsoft.WindowsAppRuntime.pri', System.StringComparison.OrdinalIgnoreCase))
+                                   or ($([System.String]::Copy('%(ResolvedFileToPublish.Extension)').Equals('.pri', System.StringComparison.OrdinalIgnoreCase)) and $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').Contains('.language-')))
+                                   or $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('map.html', System.StringComparison.OrdinalIgnoreCase))" />
+      <ResolvedFileToPublish Remove="@(_UnusedPublishFiles)" />
     </ItemGroup>
   </Target>
 </Project>

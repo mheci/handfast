@@ -2,8 +2,7 @@
   lib,
   rustPlatform,
   pkg-config,
-  makeWrapper,
-  aws-lc,
+  makeBinaryWrapper,
   vulkan-loader,
   wayland,
   libxkbcommon,
@@ -30,7 +29,16 @@ rustPlatform.buildRustPackage {
   src = lib.cleanSourceWith {
     src = ./..;
     filter =
-      path: type: lib.cleanSourceFilter path type && builtins.baseNameOf (toString path) != "flake.lock";
+      path: type:
+      let
+        rel = lib.removePrefix (toString ./.. + "/") (toString path);
+      in
+      lib.cleanSourceFilter path type
+      && builtins.baseNameOf (toString path) != "flake.lock"
+      && !(lib.hasPrefix "ui" rel)
+      && !(lib.hasPrefix "docs" rel)
+      && !(lib.hasPrefix "fuzz" rel)
+      && !(lib.hasPrefix "packaging/windows" rel);
   };
 
   cargoLock = {
@@ -66,10 +74,10 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    makeWrapper
+    makeBinaryWrapper
   ];
 
-  buildInputs = runtimeLibs ++ [ aws-lc ];
+  buildInputs = runtimeLibs;
 
   postInstall = ''
     install -Dm644 packaging/linux/handfast.service "$out/lib/systemd/user/handfast.service"

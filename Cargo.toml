@@ -23,28 +23,25 @@ repository = "https://github.com/mheci/handfast"
 
 [workspace.dependencies]
 async-trait = "0.1.92"
-clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
-fs4 = "1.1.1"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 libc = "0.2.192"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
 redb = "5.0.1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
-sha2 = "0.11.3"
+sha2 = { version = "0.11.3", default-features = false }
 socket2 = "0.6.7"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-time = "0.3.55"
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "smallvec", "registry"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
-x509-parser = "0.18.1"
 zeroize = "1.9.2"
 
 [workspace.lints.rust]
@@ -61,10 +58,25 @@ panic = "warn"
 debug = 0
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[profile.release.package.handfast-proto]
+opt-level = 3
+
+[profile.release.package.handfast-net]
+opt-level = 3
+
+[profile.release.package.handfast-runtime]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
 
 [profile.bench]
 inherits = "release"

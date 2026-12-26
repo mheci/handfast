@@ -6,7 +6,10 @@
 //! excluded from [`DeviceTelemetry`] and exposed only on demand via
 //! [`SftpCredentials`].
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Complete live telemetry and 31-plugin health snapshot for one connected device.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -36,7 +39,7 @@ pub struct DeviceTelemetry {
     /// Whether the peer currently accepts shared desktop input (`kdeconnect.shareinputdevices`).
     pub input_share_granted: bool,
     /// Full 31-plugin roster inclusion, capability, and health snapshot for this device.
-    pub plugins: Vec<PluginSlotStatus>,
+    pub plugins: Arc<[PluginSlotStatus]>,
 }
 
 /// Peer battery report (`kdeconnect.battery`).
@@ -284,11 +287,7 @@ impl std::fmt::Debug for SftpCredentials {
 
 impl Drop for SftpCredentials {
     fn drop(&mut self) {
-        let len = self.password.len();
-        if len > 0 {
-            self.password.replace_range(.., &"\0".repeat(len));
-            self.password.clear();
-        }
+        self.password.zeroize();
     }
 }
 

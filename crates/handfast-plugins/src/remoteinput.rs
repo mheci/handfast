@@ -16,6 +16,7 @@
 //! [`RemoteKeyboardPlugin`] records the player as ready. `remotecontrol` never
 //! sets it, because the Android mouse receiver does not answer acks.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,7 +26,7 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput, RemoteClickButton,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -80,7 +81,7 @@ fn insert_modifiers(body: &mut Map<String, Value>, modifiers: Modifiers) {
 }
 
 fn wrap(body: Map<String, Value>) -> Result<Packet, RemoteInputError> {
-    Packet::new(types::MOUSEPAD_REQUEST, Value::Object(body)).map_err(|_| RemoteInputError::Packet)
+    Packet::from_map(types::MOUSEPAD_REQUEST, body).map_err(|_| RemoteInputError::Packet)
 }
 
 /// Build the request for a relative pointer movement.
@@ -96,8 +97,8 @@ pub fn movement_packet(dx: f64, dy: f64) -> Result<Packet, RemoteInputError> {
         return Err(RemoteInputError::InvalidDelta);
     }
     let mut body = Map::with_capacity(2);
-    body.insert("dx".to_string(), json!(dx));
-    body.insert("dy".to_string(), json!(dy));
+    body.insert("dx".to_string(), Value::from(dx));
+    body.insert("dy".to_string(), Value::from(dy));
     wrap(body)
 }
 
@@ -115,8 +116,8 @@ pub fn pointer_packet(event: &PointerEvent) -> Result<Packet, RemoteInputError> 
             }
             let mut body = Map::with_capacity(3);
             body.insert("scroll".to_string(), Value::Bool(true));
-            body.insert("dx".to_string(), json!(event.dx));
-            body.insert("dy".to_string(), json!(event.dy));
+            body.insert("dx".to_string(), Value::from(event.dx));
+            body.insert("dy".to_string(), Value::from(event.dy));
             wrap(body)
         }
         PointerAction::Click { button, count } => {
@@ -182,7 +183,7 @@ pub fn key_packet(
         body.insert("key".to_string(), Value::String(text.to_string()));
     }
     if let Some(code) = code {
-        body.insert("specialKey".to_string(), json!(code));
+        body.insert("specialKey".to_string(), Value::from(code));
     }
     insert_modifiers(&mut body, modifiers);
     if ack {
@@ -206,7 +207,7 @@ fn warn(message: String) -> PluginOutput {
 #[derive(Debug, Default)]
 pub struct RemoteControlPlugin {
     /// Requests queued for the next tick.
-    pending: Vec<Packet>,
+    pending: VecDeque<Packet>,
 }
 
 impl RemoteControlPlugin {
@@ -214,7 +215,7 @@ impl RemoteControlPlugin {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pending: Vec::new(),
+            pending: VecDeque::new(),
         }
     }
 
@@ -226,9 +227,9 @@ impl RemoteControlPlugin {
     pub fn move_cursor(&mut self, dx: f64, dy: f64) -> Result<(), RemoteInputError> {
         let pkt = movement_packet(dx, dy)?;
         if self.pending.len() >= MAX_PENDING_INPUT {
-            self.pending.remove(0);
+            self.pending.pop_front();
         }
-        self.pending.push(pkt);
+        self.pending.push_back(pkt);
         Ok(())
     }
 
@@ -240,9 +241,9 @@ impl RemoteControlPlugin {
     pub fn send_pointer(&mut self, event: &PointerEvent) -> Result<(), RemoteInputError> {
         let pkt = pointer_packet(event)?;
         if self.pending.len() >= MAX_PENDING_INPUT {
-            self.pending.remove(0);
+            self.pending.pop_front();
         }
-        self.pending.push(pkt);
+        self.pending.push_back(pkt);
         Ok(())
     }
 
@@ -251,54 +252,17 @@ impl RemoteControlPlugin {
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
-}
 
-#[async_trait]
-impl Plugin for RemoteControlPlugin {
-    fn meta(&self) -> &'static PluginMeta {
-        &roster::REMOTECONTROL
-    }
-
-    fn has_tick_work(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    fn next_tick_interval(&self) -> Option<Duration> {
+    fn handle_tick(&mut self) -> PluginOutput {
         if self.pending.is_empty() {
-            None
-        } else {
-            Some(Duration::ZERO)
-        }
-    }
-
-    fn has_telemetry(&self) -> bool {
-        false
-    }
-
-    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
+            return PluginOutput::new();
         }
         let mut output = PluginOutput::new();
-        output.packets = std::mem::take(&mut self.pending);
-        Ok(output)
+        output.packets = Vec::from(std::mem::take(&mut self.pending));
+        output
     }
 
-    async fn on_packet(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        _packet: &Packet,
-    ) -> Result<PluginOutput, PluginError> {
-        // The mouse direction is outbound only; the roster advertises no
-        // incoming type, so a peer sending one is confused rather than hostile.
-        Ok(PluginOutput::new())
-    }
-
-    async fn on_action(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        action: &PluginAction,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
         let packet = match action {
             PluginAction::RemoteMove { dx, dy } => {
                 let clamped_dx = f64::from((*dx).clamp(-2000, 2000));
@@ -332,6 +296,74 @@ impl Plugin for RemoteControlPlugin {
             _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
         };
         Ok(PluginOutput::new().with_packet(packet))
+    }
+}
+
+#[async_trait]
+impl Plugin for RemoteControlPlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &roster::REMOTECONTROL
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        false
+    }
+
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick()))
+    }
+
+    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+        Ok(self.handle_tick())
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(PluginOutput::new()))
+    }
+
+    async fn on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _packet: &Packet,
+    ) -> Result<PluginOutput, PluginError> {
+        // The mouse direction is outbound only; the roster advertises no
+        // incoming type, so a peer sending one is confused rather than hostile.
+        Ok(PluginOutput::new())
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        self.handle_action(action)
     }
 
     async fn on_disconnect(
@@ -368,7 +400,7 @@ impl PluginFactory for RemoteControlFactory {
 #[derive(Debug, Default)]
 pub struct RemoteKeyboardPlugin {
     /// Requests queued for the next tick.
-    pending: Vec<Packet>,
+    pending: VecDeque<Packet>,
     /// Whether the peer has confirmed it can receive key events.
     ready: bool,
     /// Whether the peer's keyboard service reported itself available.
@@ -380,7 +412,7 @@ impl RemoteKeyboardPlugin {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             ready: false,
             keyboard_state: None,
         }
@@ -392,8 +424,11 @@ impl RemoteKeyboardPlugin {
     ///
     /// Fails when the text is empty or oversized.
     pub fn type_text(&mut self, text: &str, modifiers: Modifiers) -> Result<(), RemoteInputError> {
-        self.pending
-            .push(key_packet(Some(text), None, modifiers, true)?);
+        let pkt = key_packet(Some(text), None, modifiers, true)?;
+        if self.pending.len() >= MAX_PENDING_INPUT {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(pkt);
         Ok(())
     }
 
@@ -407,8 +442,11 @@ impl RemoteKeyboardPlugin {
         code: u8,
         modifiers: Modifiers,
     ) -> Result<(), RemoteInputError> {
-        self.pending
-            .push(key_packet(None, Some(code), modifiers, true)?);
+        let pkt = key_packet(None, Some(code), modifiers, true)?;
+        if self.pending.len() >= MAX_PENDING_INPUT {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(pkt);
         Ok(())
     }
 
@@ -429,81 +467,50 @@ impl RemoteKeyboardPlugin {
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
-}
 
-#[async_trait]
-impl Plugin for RemoteKeyboardPlugin {
-    fn meta(&self) -> &'static PluginMeta {
-        &roster::REMOTEKEYBOARD
-    }
-
-    fn has_tick_work(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    fn next_tick_interval(&self) -> Option<Duration> {
+    fn handle_tick(&mut self) -> PluginOutput {
         if self.pending.is_empty() {
-            None
-        } else {
-            Some(Duration::ZERO)
-        }
-    }
-
-    fn has_telemetry(&self) -> bool {
-        true
-    }
-
-    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
+            return PluginOutput::new();
         }
         let mut output = PluginOutput::new();
-        output.packets = std::mem::take(&mut self.pending);
-        Ok(output)
+        output.packets = Vec::from(std::mem::take(&mut self.pending));
+        output
     }
 
-    async fn on_packet(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        packet: &Packet,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
         match packet.ptype.as_str() {
             types::MOUSEPAD_ECHO => {
                 // Upstream requires both fields before it trusts an echo.
                 if packet.body.get("isAck").and_then(Value::as_bool) != Some(true) {
-                    return Ok(warn("keyboard echo without isAck ignored".to_string()));
+                    return warn("keyboard echo without isAck ignored".to_string());
                 }
                 if !packet.body.contains_key("key") {
-                    return Ok(warn("keyboard echo without key ignored".to_string()));
+                    return warn("keyboard echo without key ignored".to_string());
                 }
                 self.ready = true;
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                PluginOutput::new().with_event(PluginEvent::Log {
                     level: LogLevel::Info,
                     message: "peer confirmed it can receive key events".to_string(),
-                }))
+                })
             }
             types::MOUSEPAD_KEYBOARDSTATE => {
                 let Some(state) = packet.body.get("state").and_then(Value::as_bool) else {
-                    return Ok(warn("keyboard state without a boolean ignored".to_string()));
+                    return warn("keyboard state without a boolean ignored".to_string());
                 };
                 if self.keyboard_state == Some(state) {
-                    return Ok(PluginOutput::new());
+                    return PluginOutput::new();
                 }
                 self.keyboard_state = Some(state);
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                PluginOutput::new().with_event(PluginEvent::Log {
                     level: LogLevel::Info,
                     message: format!("peer keyboard available: {state}"),
-                }))
+                })
             }
-            _ => Ok(PluginOutput::new()),
+            _ => PluginOutput::new(),
         }
     }
 
-    async fn on_action(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        action: &PluginAction,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
         match action {
             PluginAction::RemoteKeyPress {
                 key,
@@ -546,6 +553,72 @@ impl Plugin for RemoteKeyboardPlugin {
             _ => Err(PluginError::UnsupportedAction(self.meta().name)),
         }
     }
+}
+
+#[async_trait]
+impl Plugin for RemoteKeyboardPlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &roster::REMOTEKEYBOARD
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick()))
+    }
+
+    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+        Ok(self.handle_tick())
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
+    async fn on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Result<PluginOutput, PluginError> {
+        Ok(self.handle_packet(packet))
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        self.handle_action(action)
+    }
 
     async fn on_disconnect(
         &mut self,
@@ -581,6 +654,7 @@ mod tests {
     use super::*;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

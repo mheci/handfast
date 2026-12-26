@@ -91,6 +91,20 @@ impl WindowsBattery {
 
 #[async_trait]
 impl Battery for WindowsBattery {
+    fn try_status(&self) -> Option<Result<BatteryStatus>> {
+        Some(
+            query_power_status()
+                .map_err(|error| DesktopError::Backend(format!("GetSystemPowerStatus: {error}")))
+                .map(|status| {
+                    interpret_power_status(
+                        status.ACLineStatus,
+                        status.BatteryFlag,
+                        status.BatteryLifePercent,
+                    )
+                }),
+        )
+    }
+
     async fn status(&self) -> Result<BatteryStatus> {
         // `GetSystemPowerStatus` is a ~1 us non-blocking kernel-data query;
         // invoke inline instead of waking a Tokio blocking pool thread every tick.

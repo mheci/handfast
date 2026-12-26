@@ -208,18 +208,21 @@ pub fn read_log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> io::Resul
         &text
     };
 
-    let all_lines: Vec<&str> = aligned_slice
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-
-    let truncated_lines = all_lines.len() > max_lines;
-    let keep_from = all_lines.len().saturating_sub(max_lines);
-    let entries = all_lines[keep_from..]
-        .iter()
-        .map(|line| LogEntry::parse(line))
-        .collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(max_lines.min(64));
+    let mut truncated_lines = false;
+    for raw_line in aligned_slice.rsplit('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if kept.len() == max_lines {
+            truncated_lines = true;
+            break;
+        }
+        kept.push(line);
+    }
+    kept.reverse();
+    let entries = kept.into_iter().map(LogEntry::parse).collect();
 
     Ok(LogTailSnapshot {
         exists: true,

@@ -22,8 +22,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory,
     PluginMeta, PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Largest delta forwarded in one packet.
@@ -77,8 +78,7 @@ impl ShareInputDevicesRemotePlugin {
         } else {
             ShareState::Idle
         };
-        if let Ok(packet) = Packet::new(types::SHAREINPUTDEVICES_REQUEST, json!({ "share": share }))
-        {
+        if let Ok(packet) = helpers::packet_bool(types::SHAREINPUTDEVICES_REQUEST, "share", share) {
             self.pending.push(packet);
         }
     }
@@ -97,7 +97,10 @@ impl ShareInputDevicesRemotePlugin {
         if dx == 0.0 && dy == 0.0 {
             return false;
         }
-        match Packet::new(types::MOUSEPAD_REQUEST, json!({ "dx": dx, "dy": dy })) {
+        let mut body = Map::with_capacity(2);
+        body.insert("dx".to_string(), Value::from(dx));
+        body.insert("dy".to_string(), Value::from(dy));
+        match Packet::from_map(types::MOUSEPAD_REQUEST, body) {
             Ok(packet) => {
                 self.pending.push(packet);
                 true
@@ -116,9 +119,7 @@ impl ShareInputDevicesRemotePlugin {
             PointerButton::Middle => "middleclick",
             PointerButton::Right => "rightclick",
         };
-        let mut body = serde_json::Map::new();
-        body.insert(field.to_string(), Value::Bool(true));
-        match Packet::new(types::MOUSEPAD_REQUEST, Value::Object(body)) {
+        match helpers::packet_bool(types::MOUSEPAD_REQUEST, field, true) {
             Ok(packet) => {
                 self.pending.push(packet);
                 true
@@ -132,7 +133,7 @@ impl ShareInputDevicesRemotePlugin {
         if self.state != ShareState::Granted || text.is_empty() {
             return false;
         }
-        match Packet::new(types::MOUSEPAD_REQUEST, json!({ "key": text })) {
+        match helpers::packet_str(types::MOUSEPAD_REQUEST, "key", text.to_string()) {
             Ok(packet) => {
                 self.pending.push(packet);
                 true
@@ -140,21 +141,10 @@ impl ShareInputDevicesRemotePlugin {
             Err(_) => false,
         }
     }
-}
 
-#[async_trait]
-impl Plugin for ShareInputDevicesRemotePlugin {
-    fn meta(&self) -> &'static PluginMeta {
-        &roster::SHAREINPUTDEVICESREMOTE
-    }
-
-    async fn on_packet(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        packet: &Packet,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
         if packet.ptype != types::SHAREINPUTDEVICES {
-            return Ok(PluginOutput::new());
+            return PluginOutput::new();
         }
         // Upstream releases capture via `releaseDeltax` / `releaseDeltay`;
         // explicit `{"share": bool}` is also supported.
@@ -164,10 +154,10 @@ impl Plugin for ShareInputDevicesRemotePlugin {
             Some(share) => share,
             None if released => false,
             None => {
-                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                return PluginOutput::new().with_event(PluginEvent::Log {
                     level: LogLevel::Warn,
                     message: "peer answered a share request without a share flag".to_string(),
-                }));
+                });
             }
         };
         self.state = if share {
@@ -175,14 +165,46 @@ impl Plugin for ShareInputDevicesRemotePlugin {
         } else {
             ShareState::Idle
         };
-        Ok(PluginOutput::new().with_event(PluginEvent::Log {
+        PluginOutput::new().with_event(PluginEvent::Log {
             level: LogLevel::Info,
             message: if share {
                 "peer accepted desktop input sharing".to_string()
             } else {
                 "peer declined or stopped input sharing".to_string()
             },
-        }))
+        })
+    }
+
+    fn handle_tick(&mut self) -> PluginOutput {
+        if self.pending.is_empty() {
+            return PluginOutput::new();
+        }
+        let mut output = PluginOutput::new();
+        output.packets = std::mem::take(&mut self.pending);
+        output
+    }
+}
+
+#[async_trait]
+impl Plugin for ShareInputDevicesRemotePlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &roster::SHAREINPUTDEVICESREMOTE
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
+    async fn on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Result<PluginOutput, PluginError> {
+        Ok(self.handle_packet(packet))
     }
 
     async fn on_disconnect(
@@ -214,13 +236,15 @@ impl Plugin for ShareInputDevicesRemotePlugin {
         }
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick()))
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
-        }
-        let mut output = PluginOutput::new();
-        output.packets = std::mem::take(&mut self.pending);
-        Ok(output)
+        Ok(self.handle_tick())
     }
 }
 
@@ -246,10 +270,25 @@ impl PluginFactory for ShareInputDevicesRemoteFactory {
 pub fn body_for_pointer(event: PointerEvent) -> Option<Value> {
     match event.action {
         PointerAction::Move if event.scroll => {
-            Some(json!({ "dx": event.dx, "dy": event.dy, "scroll": true }))
+            let mut body = Map::with_capacity(3);
+            body.insert("dx".to_string(), Value::from(event.dx));
+            body.insert("dy".to_string(), Value::from(event.dy));
+            body.insert("scroll".to_string(), Value::Bool(true));
+            Some(Value::Object(body))
         }
-        PointerAction::Move => Some(json!({ "dx": event.dx, "dy": event.dy })),
-        PointerAction::Scroll => Some(json!({ "dx": event.dx, "dy": event.dy, "scroll": true })),
+        PointerAction::Move => {
+            let mut body = Map::with_capacity(2);
+            body.insert("dx".to_string(), Value::from(event.dx));
+            body.insert("dy".to_string(), Value::from(event.dy));
+            Some(Value::Object(body))
+        }
+        PointerAction::Scroll => {
+            let mut body = Map::with_capacity(3);
+            body.insert("dx".to_string(), Value::from(event.dx));
+            body.insert("dy".to_string(), Value::from(event.dy));
+            body.insert("scroll".to_string(), Value::Bool(true));
+            Some(Value::Object(body))
+        }
         PointerAction::Click { button, count } => {
             let field = match (button, count) {
                 (PointerButton::Left, count) if count >= 2 => "doubleclick",
@@ -257,18 +296,25 @@ pub fn body_for_pointer(event: PointerEvent) -> Option<Value> {
                 (PointerButton::Middle, _) => "middleclick",
                 (PointerButton::Right, _) => "rightclick",
             };
-            Some(json!({ field: true }))
+            let mut body = Map::with_capacity(1);
+            body.insert(field.to_string(), Value::Bool(true));
+            Some(Value::Object(body))
         }
-        PointerAction::Press(PointerButton::Left) => Some(json!({ "singlehold": true })),
-        PointerAction::Release(PointerButton::Left) => Some(json!({ "singlerelease": true })),
+        PointerAction::Press(PointerButton::Left) => {
+            let mut body = Map::with_capacity(1);
+            body.insert("singlehold".to_string(), Value::Bool(true));
+            Some(Value::Object(body))
+        }
+        PointerAction::Release(PointerButton::Left) => {
+            let mut body = Map::with_capacity(1);
+            body.insert("singlerelease".to_string(), Value::Bool(true));
+            Some(Value::Object(body))
+        }
         _ => None,
     }
 }
 
-fn insert_modifiers(
-    body: &mut serde_json::Map<String, Value>,
-    modifiers: handfast_desktop::Modifiers,
-) {
+fn insert_modifiers(body: &mut Map<String, Value>, modifiers: handfast_desktop::Modifiers) {
     if modifiers.alt {
         body.insert("alt".to_string(), Value::Bool(true));
     }
@@ -288,14 +334,14 @@ fn insert_modifiers(
 pub fn body_for_key(event: &KeyEvent) -> Option<Value> {
     match event {
         KeyEvent::Text { text, modifiers } if !text.is_empty() => {
-            let mut body = serde_json::Map::new();
+            let mut body = Map::with_capacity(5);
             body.insert("key".to_string(), Value::String(text.clone()));
             insert_modifiers(&mut body, *modifiers);
             Some(Value::Object(body))
         }
         KeyEvent::Special { code, modifiers } if (1..=32).contains(code) => {
-            let mut body = serde_json::Map::new();
-            body.insert("specialKey".to_string(), json!(*code));
+            let mut body = Map::with_capacity(5);
+            body.insert("specialKey".to_string(), Value::from(*code));
             insert_modifiers(&mut body, *modifiers);
             Some(Value::Object(body))
         }
@@ -310,6 +356,7 @@ mod tests {
     use handfast_desktop::{Modifiers, PointerEvent};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

@@ -17,22 +17,36 @@ use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+};
 
 use handfast_desktop::winacl::current_user_sid_string;
 
 use super::{serve, ControlError, ControlServerHandle, DaemonCommand, CONTROL_IO_TIMEOUT};
+
+const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 
 /// Named-pipe path prefix. The rest of the name is the current-user SID and a
 /// hash of the normalized data directory.
@@ -100,6 +114,8 @@ pub(super) async fn start(
     let mut options = ServerOptions::new();
     options.first_pipe_instance(true);
     options.reject_remote_clients(true);
+    options.in_buffer_size(PIPE_BUFFER_BYTES);
+    options.out_buffer_size(PIPE_BUFFER_BYTES);
     let mut server = match create_server(&options, &name, &security) {
         Ok(server) => server,
         Err(error)
@@ -117,10 +133,12 @@ pub(super) async fn start(
     let (shutdown, mut shutdown_rx) = oneshot::channel();
     let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
+        options.first_pipe_instance(false);
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 connected = server.connect() => {
+                    let next_server = create_server(&options, &name, &security);
                     match connected {
                         Ok(()) => {
                             let connected = server;
@@ -133,8 +151,7 @@ pub(super) async fn start(
                             drop(server);
                         }
                     }
-                    options.first_pipe_instance(false);
-                    match create_server(&options, &name, &security) {
+                    match next_server {
                         Ok(next) => server = next,
                         Err(error) => {
                             tracing::warn!(%error, "failed to create the next control pipe instance");
@@ -149,6 +166,230 @@ pub(super) async fn start(
     Ok(ControlServerHandle { task, shutdown })
 }
 
+/// Synchronous overlapped Win32 named-pipe client used by `ControlClient`.
+///
+/// Completes synchronous pipe writes/reads in one OS call without a Tokio
+/// runtime or timer-wheel allocation, while still enforcing bounded timeouts
+/// via `GetOverlappedResultEx` + `CancelIoEx`.
+pub(super) struct SyncPipeClient {
+    handle: HANDLE,
+    event: HANDLE,
+}
+
+// SAFETY: `SyncPipeClient` exclusively owns both Win32 kernel handles (`handle`
+// and `event`) and is only accessed under `ControlClient`'s `Mutex`.
+#[allow(unsafe_code)]
+unsafe impl Send for SyncPipeClient {}
+
+impl Drop for SyncPipeClient {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: Both handles were created by `CreateEventW` / `CreateFileW`
+        // and are closed once here.
+        unsafe {
+            if !self.event.is_null() {
+                CloseHandle(self.event);
+            }
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+impl SyncPipeClient {
+    #[allow(unsafe_code)]
+    pub(super) fn connect_named(name: &str, timeout: Duration) -> Result<Self, ControlError> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                // SAFETY: Manual-reset unnamed event with no security attributes.
+                let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                if event.is_null() {
+                    let err = io::Error::last_os_error();
+                    unsafe { CloseHandle(handle) };
+                    return Err(err.into());
+                }
+                return Ok(Self { handle, event });
+            }
+            // SAFETY: `GetLastError` reads thread-local Win32 error code.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_FILE_NOT_FOUND {
+                return Err(ControlError::NotRunning);
+            }
+            if code == ERROR_PIPE_BUSY {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ControlError::Timeout("connect"));
+                }
+                let wait_ms = u32::try_from(remaining.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .clamp(1, 500);
+                // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name.
+                let _ = unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(code as i32).into());
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn write_all_timeout(
+        &mut self,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<(), ControlError> {
+        let deadline = Instant::now() + timeout;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = &data[offset..];
+            let chunk_len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            // SAFETY: `OVERLAPPED` is plain-old-data; Win32 `WriteFile`
+            // automatically resets `hEvent` to nonsignaled when starting I/O.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event;
+            let mut written: u32 = 0;
+            // SAFETY: `chunk` and `ov` stay pinned/valid until I/O finishes or
+            // `CancelIoEx` + `GetOverlappedResult` completes below.
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    chunk.as_ptr(),
+                    chunk_len,
+                    &mut written,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                if written == 0 {
+                    return Err(ControlError::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "control pipe wrote 0 bytes",
+                    )));
+                }
+                offset += written as usize;
+                continue;
+            }
+            let code = unsafe { GetLastError() };
+            if code == ERROR_IO_PENDING {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: `self.handle` and `ov` are live.
+                let done =
+                    unsafe { GetOverlappedResultEx(self.handle, &ov, &mut written, wait_ms, 0) };
+                if done != 0 {
+                    offset += written as usize;
+                    continue;
+                }
+                let wait_err = unsafe { GetLastError() };
+                // SAFETY: Cancel and drain overlapped I/O before `ov` leaves stack.
+                unsafe {
+                    CancelIoEx(self.handle, &ov);
+                    let mut cancelled_bytes: u32 = 0;
+                    let _ = GetOverlappedResult(self.handle, &ov, &mut cancelled_bytes, 1);
+                }
+                if wait_err == WAIT_TIMEOUT {
+                    return Err(ControlError::Timeout("write"));
+                }
+                return Err(map_pipe_os_error(wait_err));
+            }
+            return Err(map_pipe_os_error(code));
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn read_some_timeout(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<Instant>,
+        timeout_label: &'static str,
+    ) -> Result<usize, ControlError> {
+        let chunk_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `OVERLAPPED` is plain-old-data; Win32 `ReadFile`
+        // automatically resets `hEvent` to nonsignaled when starting I/O.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.event;
+        let mut read_bytes: u32 = 0;
+        // SAFETY: `buf` and `ov` remain valid until I/O finishes or cancel drains.
+        let ok = unsafe {
+            ReadFile(
+                self.handle,
+                buf.as_mut_ptr(),
+                chunk_len,
+                &mut read_bytes,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(read_bytes as usize);
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            let wait_ms = match deadline {
+                Some(dl) => {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        unsafe {
+                            CancelIoEx(self.handle, &ov);
+                            let mut cancelled_bytes: u32 = 0;
+                            let _ = GetOverlappedResult(self.handle, &ov, &mut cancelled_bytes, 1);
+                        }
+                        return Err(ControlError::Timeout(timeout_label));
+                    }
+                    u32::try_from(remaining.as_millis())
+                        .unwrap_or(u32::MAX)
+                        .max(1)
+                }
+                None => windows_sys::Win32::System::Threading::INFINITE,
+            };
+            // SAFETY: `self.handle` and `ov` are live.
+            let done =
+                unsafe { GetOverlappedResultEx(self.handle, &ov, &mut read_bytes, wait_ms, 0) };
+            if done != 0 {
+                return Ok(read_bytes as usize);
+            }
+            let wait_err = unsafe { GetLastError() };
+            // SAFETY: Always drain cancelled overlapped I/O before returning.
+            unsafe {
+                CancelIoEx(self.handle, &ov);
+                let mut cancelled_bytes: u32 = 0;
+                let _ = GetOverlappedResult(self.handle, &ov, &mut cancelled_bytes, 1);
+            }
+            if wait_err == WAIT_TIMEOUT {
+                return Err(ControlError::Timeout(timeout_label));
+            }
+            return Err(map_pipe_os_error(wait_err));
+        }
+        Err(map_pipe_os_error(code))
+    }
+}
+
+fn map_pipe_os_error(code: u32) -> ControlError {
+    if code == ERROR_BROKEN_PIPE {
+        ControlError::Io(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "control pipe closed",
+        ))
+    } else {
+        ControlError::Io(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
 pub(super) async fn connect_named(name: &str) -> Result<NamedPipeClient, ControlError> {
     let deadline = tokio::time::Instant::now() + CONTROL_IO_TIMEOUT;
     loop {
@@ -161,7 +402,7 @@ pub(super) async fn connect_named(name: &str) -> Result<NamedPipeClient, Control
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
                     && tokio::time::Instant::now() < deadline =>
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             Err(error) => return Err(error.into()),
         }

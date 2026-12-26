@@ -38,6 +38,59 @@ pub mod systemvolume;
 pub mod telephony;
 pub mod virtualmonitor;
 
+pub(crate) mod helpers {
+    use handfast_proto::Packet;
+    use handfast_runtime::PluginError;
+    use serde_json::{Map, Value};
+
+    #[inline]
+    pub(crate) fn packet_from_map(
+        ptype: &'static str,
+        body: Map<String, Value>,
+    ) -> Result<Packet, PluginError> {
+        Packet::from_map(ptype, body).map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    }
+
+    #[inline]
+    pub(crate) fn packet_empty(ptype: &'static str) -> Result<Packet, PluginError> {
+        packet_from_map(ptype, Map::new())
+    }
+
+    #[inline]
+    pub(crate) fn packet_bool(
+        ptype: &'static str,
+        key: &'static str,
+        value: bool,
+    ) -> Result<Packet, PluginError> {
+        let mut map = Map::with_capacity(1);
+        map.insert(key.to_string(), Value::Bool(value));
+        packet_from_map(ptype, map)
+    }
+
+    #[inline]
+    pub(crate) fn packet_str(
+        ptype: &'static str,
+        key: &'static str,
+        value: String,
+    ) -> Result<Packet, PluginError> {
+        let mut map = Map::with_capacity(1);
+        map.insert(key.to_string(), Value::String(value));
+        packet_from_map(ptype, map)
+    }
+
+    #[inline]
+    pub(crate) fn packet_str_opt(
+        ptype: &'static str,
+        key: &'static str,
+        value: Option<&str>,
+    ) -> Result<Packet, PluginError> {
+        match value {
+            Some(text) => packet_str(ptype, key, text.to_string()),
+            None => packet_empty(ptype),
+        }
+    }
+}
+
 use handfast_runtime::{PluginMeta, Registry};
 
 pub use battery::{BatteryFactory, BatteryPlugin};

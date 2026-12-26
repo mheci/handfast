@@ -19,7 +19,7 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -140,30 +140,36 @@ impl VirtualMonitorPlugin {
         failed: Option<&str>,
         stopped: bool,
     ) -> Option<Packet> {
-        let mut body = Map::new();
-        body.insert("enabled".to_string(), json!(enabled));
-        body.insert("supports_rdp".to_string(), json!(false));
-        body.insert("supports_virt_mon".to_string(), json!(supports_virt_mon));
+        let mut body = Map::with_capacity(8);
+        body.insert("enabled".to_string(), Value::Bool(enabled));
+        body.insert("supports_rdp".to_string(), Value::Bool(false));
+        body.insert(
+            "supports_virt_mon".to_string(),
+            Value::Bool(supports_virt_mon),
+        );
         if stopped {
-            body.insert("stop".to_string(), json!(true));
+            body.insert("stop".to_string(), Value::Bool(true));
         }
         if let Some(reason) = failed {
-            body.insert("failed".to_string(), json!(reason));
+            body.insert("failed".to_string(), Value::String(reason.to_string()));
         }
         if let Some(display) = display {
             let scale_ratio = f64::from(display.scale) / 100.0;
+            let mut res_entry = Map::with_capacity(2);
+            res_entry.insert(
+                "resolution".to_string(),
+                Value::String(format!("{}x{}", display.width, display.height)),
+            );
+            res_entry.insert("scale".to_string(), Value::from(scale_ratio));
             body.insert(
                 "resolutions".to_string(),
-                json!([{
-                    "resolution": format!("{}x{}", display.width, display.height),
-                    "scale": scale_ratio,
-                }]),
+                Value::Array(vec![Value::Object(res_entry)]),
             );
-            body.insert("width".to_string(), json!(display.width));
-            body.insert("height".to_string(), json!(display.height));
-            body.insert("scale".to_string(), json!(display.scale));
+            body.insert("width".to_string(), Value::from(display.width));
+            body.insert("height".to_string(), Value::from(display.height));
+            body.insert("scale".to_string(), Value::from(display.scale));
         }
-        Packet::new(types::VIRTUALMONITOR, Value::Object(body)).ok()
+        Packet::from_map(types::VIRTUALMONITOR, body).ok()
     }
 }
 
@@ -351,6 +357,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

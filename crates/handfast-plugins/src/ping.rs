@@ -7,8 +7,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
     PluginMeta, PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::helpers;
 use crate::roster;
 
 /// Emits a typed event for every inbound ping.
@@ -20,6 +21,16 @@ impl PingPlugin {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::Ping { message } => {
+                let packet = helpers::packet_str_opt(types::PING, "message", message.as_deref())?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
     }
 }
 
@@ -35,6 +46,27 @@ impl Plugin for PingPlugin {
 
     fn has_telemetry(&self) -> bool {
         false
+    }
+
+    fn try_on_packet(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if packet.ptype != types::PING {
+            return Some(Ok(PluginOutput::new()));
+        }
+        if ctx.desktop.notifier.is_none() {
+            let message = packet
+                .body
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            return Some(Ok(
+                PluginOutput::new().with_event(PluginEvent::Ping { message })
+            ));
+        }
+        None
     }
 
     async fn on_packet(
@@ -68,23 +100,20 @@ impl Plugin for PingPlugin {
         Ok(output)
     }
 
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
     async fn on_action(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::Ping { message } => {
-                let body = match message {
-                    Some(message) => json!({ "message": message }),
-                    None => json!({}),
-                };
-                let packet = Packet::new(types::PING, body)
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 }
 

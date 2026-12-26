@@ -317,6 +317,10 @@ impl MockBackend {
 
 #[async_trait]
 impl Clipboard for MockBackend {
+    fn try_read_text(&self) -> Option<Result<Option<String>>> {
+        Some(self.lock(&self.0.clipboard).map(|g| g.clone()))
+    }
+
     async fn read_text(&self) -> Result<Option<String>> {
         Ok(self.lock(&self.0.clipboard)?.clone())
     }
@@ -413,6 +417,24 @@ impl Volume for MockBackend {
 
 #[async_trait]
 impl Input for MockBackend {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
+    fn try_pointer(&self, event: PointerEvent) -> Option<Result<()>> {
+        Some(
+            self.lock(&self.0.input)
+                .map(|mut g| g.push(InputEvent::Pointer(event))),
+        )
+    }
+
+    fn try_key(&self, event: &KeyEvent) -> Option<Result<()>> {
+        Some(
+            self.lock(&self.0.input)
+                .map(|mut g| g.push(InputEvent::Key(event.clone()))),
+        )
+    }
+
     async fn pointer(&self, event: PointerEvent) -> Result<()> {
         self.lock(&self.0.input)?.push(InputEvent::Pointer(event));
         Ok(())
@@ -445,6 +467,10 @@ impl Screensaver for MockBackend {
 
 #[async_trait]
 impl Battery for MockBackend {
+    fn try_status(&self) -> Option<Result<BatteryStatus>> {
+        Some(self.lock(&self.0.battery).map(|g| *g))
+    }
+
     async fn status(&self) -> Result<BatteryStatus> {
         Ok(*self.lock(&self.0.battery)?)
     }
@@ -465,6 +491,13 @@ impl Presenter for MockBackend {
 
 #[async_trait]
 impl Telephony for MockBackend {
+    fn try_poll(&self) -> Option<Result<Vec<CallEvent>>> {
+        Some(
+            self.lock(&self.0.calls)
+                .map(|mut g| std::mem::take(&mut *g)),
+        )
+    }
+
     async fn poll(&self) -> Result<Vec<CallEvent>> {
         // Polling consumes the queue, like a real modem event stream.
         Ok(std::mem::take(&mut *self.lock(&self.0.calls)?))

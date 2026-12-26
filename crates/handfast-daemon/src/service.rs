@@ -955,6 +955,11 @@ fn windows_delete_task() -> Cmd {
 #[cfg(any(windows, test))]
 fn resolve_sibling_winui_exe(handfast_exe: &Path) -> Option<PathBuf> {
     let exe_dir = handfast_exe.parent()?;
+    // Unified single-binary Windows install: `Handfast.exe` sits alongside
+    // `Microsoft.ui.xaml.dll` and serves both the WinUI 3 tray app and CLI/daemon.
+    if exe_dir.join("Microsoft.ui.xaml.dll").is_file() {
+        return Some(handfast_exe.to_path_buf());
+    }
     let staged = exe_dir.join("winui").join("Handfast.exe");
     if staged.is_file() {
         return Some(staged);
@@ -1774,6 +1779,54 @@ WantedBy=default.target
                 .iter()
                 .any(|call| call.0 == "schtasks" && matches!(call.1[0].as_str(), "/Create" | "/Run")),
             "desktop installs must never create or run a console-spawning scheduled task: {calls:?}"
+        );
+        assert_eq!(
+            notes,
+            vec![format!("registered tray autostart {TASK_NAME}")]
+        );
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn install_registers_tray_autostart_for_unified_single_binary_install() {
+        let directory = tempfile::tempdir().unwrap();
+        let install_dir = directory.path().join("Handfast");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let unified_exe = install_dir.join("Handfast.exe");
+        std::fs::write(&unified_exe, b"pe").unwrap();
+        std::fs::write(install_dir.join("Microsoft.ui.xaml.dll"), b"pe").unwrap();
+
+        let runner = FakeCommands::default();
+        let data_dir = directory.path().join("data");
+        let service = Service {
+            exe: unified_exe.clone(),
+            data_dir: data_dir.clone(),
+            log: data_dir.join("handfast.log"),
+            unit_path: directory.path().join(UNIT_NAME),
+            runner: &runner,
+            stop_timeout: Duration::from_millis(1),
+        };
+
+        let notes = service
+            .install_task_with_sid("S-1-5-21-1-2-3-1001", &FakeControl::stopped())
+            .unwrap();
+
+        let expected_cmd = tray_autostart_command(&unified_exe, &data_dir);
+        let calls = runner.calls();
+        assert_eq!(calls[0].0, "reg.exe");
+        assert_eq!(
+            calls[0].1,
+            [
+                "add",
+                RUN_REGISTRY_KEY,
+                "/v",
+                TASK_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &expected_cmd,
+                "/f"
+            ]
         );
         assert_eq!(
             notes,

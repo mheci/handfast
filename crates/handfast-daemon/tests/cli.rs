@@ -181,7 +181,7 @@ fn print_identity_keeps_share_out_of_capabilities() {
 
 fn occupy_tcp_port() -> (TcpListener, u16) {
     for port in MIN_TCP_PORT..=MAX_TCP_PORT {
-        if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
             return (listener, port);
         }
     }

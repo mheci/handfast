@@ -45,6 +45,28 @@ use handfast_daemon::update::{Authenticode, GitHub, Updater};
 /// Maximum accepted C-ABI bridge JSON request size (`4 MiB`).
 const MAX_FFI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
+/// Run the full Handfast CLI & daemon entrypoint in-process from the unified
+/// Windows `Handfast.exe` executable.
+///
+/// Called directly by `Program.Main` before WinRT/WinUI initialization whenever
+/// CLI or daemon arguments (such as `daemon`, `status`, `doctor`, `service`,
+/// `update`, `share`, `pair`, `--version`, or `--help`) are passed, merging the
+/// GUI, daemon, and CLI under one single Windows executable and one Windows
+/// Defender Firewall identity.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "C" fn handfast_cli_main() -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handfast_daemon::cli::run_cli_exit_code(true)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("handfast: internal panic caught at handfast_cli_main boundary");
+            1
+        }
+    }
+}
+
 /// Execute a UTF-8 JSON bridge request (`req_ptr..req_ptr + req_len`) and
 /// return a Rust-allocated UTF-8 JSON response buffer of length `*out_len`.
 ///
@@ -513,16 +535,11 @@ pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
     if req_bytes.len() > MAX_FFI_REQUEST_BYTES {
         return serialize_error("bridge request exceeds 4 MiB limit");
     }
-    let header: DataDirHeader = match serde_json::from_slice(req_bytes) {
-        Ok(h) => h,
-        Err(error) => return serialize_error(&format!("invalid JSON request: {error}")),
-    };
     let op: BridgeOp = match serde_json::from_slice(req_bytes) {
         Ok(op) => op,
         Err(error) => return serialize_error(&format!("invalid bridge operation: {error}")),
     };
-    let data_dir = header
-        .data_dir
+    let data_dir = extract_data_dir(req_bytes)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(default_data_dir);
 
@@ -530,6 +547,16 @@ pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
         Ok(bytes) => bytes,
         Err(message) => serialize_error(&message),
     }
+}
+
+fn extract_data_dir(req_bytes: &[u8]) -> Option<PathBuf> {
+    const NEEDLE: &[u8] = b"\"data_dir\"";
+    if !req_bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+        return None;
+    }
+    serde_json::from_slice::<DataDirHeader>(req_bytes)
+        .ok()
+        .and_then(|h| h.data_dir)
 }
 
 fn serialize_ok<T: Serialize>(data: &T) -> Result<Vec<u8>, String> {
@@ -704,21 +731,38 @@ fn normalize_dir_key(data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Return `true` when `path` is the WinUI 3 GUI executable (`winui\Handfast.exe`
-/// or `ui\winui\bin\...\Handfast.exe`) rather than the Rust daemon/CLI binary.
-fn is_winui_gui_exe(path: &Path) -> bool {
+/// Return `true` when `path` is a legacy split WinUI 3 GUI executable
+/// (`winui\Handfast.exe` or `ui\winui\bin\...\Handfast.exe`) that needs a
+/// separate Rust `handfast.exe` to run the daemon.
+///
+/// Unified single-binary installs place `Handfast.exe`, `handfast_daemon.dll`,
+/// and `Microsoft.ui.xaml.dll` together in `INSTALLFOLDER` (no `winui\`
+/// subfolder and no CoreCLR `*.runtimeconfig.json`), so `Handfast.exe` itself
+/// handles `daemon` and all CLI subcommands in-process.
+fn is_split_winui_gui_exe(path: &Path) -> bool {
     let Some(dir) = path.parent() else {
         return false;
     };
-    dir.file_name()
+    if dir
+        .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("winui"))
         || dir.join("Handfast.runtimeconfig.json").is_file()
         || dir.join("Handfast.WinUI.runtimeconfig.json").is_file()
-        || dir.join("Microsoft.ui.xaml.dll").is_file()
+    {
+        return true;
+    }
+    // Unified NativeAOT single-binary install has `handfast_daemon.dll` directly
+    // alongside `Handfast.exe` and serves both GUI and daemon/CLI.
+    if dir.join("handfast_daemon.dll").is_file() {
+        return false;
+    }
+    dir.join("Microsoft.ui.xaml.dll").is_file()
 }
 
-/// Resolve the path to the Rust `handfast(.exe)` daemon/CLI executable even when
-/// `handfast_daemon.dll` is loaded inside `winui\Handfast.exe`.
+/// Resolve the executable used to spawn `daemon` and register service/firewall
+/// rules. In unified single-binary Windows installs this is `current_exe()`
+/// (`Handfast.exe`) itself; in legacy split or `ui\winui\bin` dev layouts it
+/// resolves to the sibling/workspace `handfast.exe`.
 fn resolve_daemon_exe() -> io::Result<PathBuf> {
     if let Some(override_exe) = std::env::var_os("HANDFAST_DAEMON_EXE") {
         let candidate = PathBuf::from(override_exe);
@@ -733,9 +777,9 @@ fn resolve_daemon_exe() -> io::Result<PathBuf> {
 
 fn resolve_daemon_exe_from(current: &Path) -> PathBuf {
     let bin_name = format!("handfast{}", std::env::consts::EXE_SUFFIX);
-    let current_is_winui = is_winui_gui_exe(current);
+    let current_is_split_winui = is_split_winui_gui_exe(current);
 
-    if !current_is_winui
+    if !current_is_split_winui
         && current
             .file_name()
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&bin_name))
@@ -744,15 +788,15 @@ fn resolve_daemon_exe_from(current: &Path) -> PathBuf {
     }
 
     if let Some(dir) = current.parent() {
-        if !current_is_winui {
+        if !current_is_split_winui {
             let sibling = dir.join(&bin_name);
-            if sibling.is_file() && !is_winui_gui_exe(&sibling) {
+            if sibling.is_file() && !is_split_winui_gui_exe(&sibling) {
                 return sibling;
             }
         }
         if let Some(parent) = dir.parent() {
             let parent_bin = parent.join(&bin_name);
-            if parent_bin.is_file() && !is_winui_gui_exe(&parent_bin) {
+            if parent_bin.is_file() && !is_split_winui_gui_exe(&parent_bin) {
                 return parent_bin;
             }
         }
@@ -1750,5 +1794,15 @@ mod tests {
         std::fs::write(&target_daemon, b"daemon").expect("touch target daemon");
 
         assert_eq!(resolve_daemon_exe_from(&dev_gui_exe), target_daemon);
+
+        // Unified single-binary NativeAOT install: <install>\Handfast.exe + handfast_daemon.dll
+        // + Microsoft.ui.xaml.dll resolves to itself so Windows Firewall sees ONE binary.
+        let unified = root.path().join("Unified");
+        std::fs::create_dir_all(&unified).expect("mkdir unified");
+        let unified_exe = unified.join(format!("Handfast{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&unified_exe, b"unified").expect("touch unified");
+        std::fs::write(unified.join("handfast_daemon.dll"), b"dll").expect("touch dll");
+        std::fs::write(unified.join("Microsoft.ui.xaml.dll"), b"xaml").expect("touch xaml");
+        assert_eq!(resolve_daemon_exe_from(&unified_exe), unified_exe);
     }
 }

@@ -175,10 +175,16 @@ pub struct GitHub {
 impl GitHub {
     #[must_use]
     pub fn new() -> Self {
+        #[allow(deprecated)]
+        let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(crypto)
+            .build();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(UPDATE_TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
+            .tls_config(tls)
             .user_agent(concat!("handfast/", env!("CARGO_PKG_VERSION")))
             .build();
         Self {

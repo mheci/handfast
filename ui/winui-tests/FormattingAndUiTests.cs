@@ -130,6 +130,21 @@ internal static class FormattingAndUiTests
         AssertEqual(@"C:\Temp\Smoke", parsed.DataDir, "LaunchOptions DataDir");
         Assert(parsed.StartMinimized, "LaunchOptions StartMinimized");
         Assert(parsed.SmokeViews, "LaunchOptions SmokeViews");
+
+        // Unified single-binary CLI vs GUI routing (one Handfast.exe for GUI + daemon + CLI)
+        Assert(!LaunchOptions.ShouldDispatchToCli([]), "Empty args launches WinUI GUI");
+        Assert(!LaunchOptions.ShouldDispatchToCli(["--minimized"]), "--minimized launches WinUI GUI");
+        Assert(!LaunchOptions.ShouldDispatchToCli(["--data-dir", @"C:\Temp\Data", "--tray"]), "--data-dir + --tray launches WinUI GUI");
+        Assert(!LaunchOptions.ShouldDispatchToCli(["gui", "--minimized"]), "gui --minimized launches WinUI GUI");
+        Assert(!LaunchOptions.ShouldDispatchToCli(["--data-dir=C:\\Temp", "gui", "--smoke-views"]), "gui --smoke-views launches WinUI GUI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["daemon", "--data-dir", @"C:\Temp"]), "daemon dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["--data-dir", @"C:\Temp", "status", "--json"]), "--data-dir + status dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["doctor", "--json"]), "doctor dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["service", "install", "--no-start"]), "service install dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["--version"]), "--version dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["--help"]), "--help dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["gui", "--help"]), "gui --help dispatches to CLI");
+        Assert(LaunchOptions.ShouldDispatchToCli(["--data-dir"]), "dangling --data-dir dispatches to CLI for usage error");
     }
 
     // -----------------------------------------------------------------------
@@ -255,6 +270,22 @@ internal static class FormattingAndUiTests
         }
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         AssertEqual(0L, allocated, "1,000 iterations of steady-state request format + unchanged parse + empty tray parse + memoized plugin rows MUST allocate 0 bytes");
+
+        // Verify direct Utf8JsonReader GuiSnapshotFastParser round-trip fidelity against original fixture
+        GuiSnapshotResult original = BuildFull31PluginBenchmarkSnapshot();
+        byte[] richUtf8 = BuildBridgeOkEnvelopeUtf8(original);
+        GuiSnapshotResult parsed = HandfastBridge.ParseGuiSnapshotEnvelope(richUtf8);
+        byte[] reserialized = BuildBridgeOkEnvelopeUtf8(parsed);
+        Assert(richUtf8.AsSpan().SequenceEqual(reserialized), "GuiSnapshotFastParser must preserve 100% byte-identical JSON round-trip fidelity");
+
+        // Verify non-canonical key order & whitespace fallback path in ParseGuiSnapshotIfChangedEnvelope
+        byte[] reorderedIfChanged = Encoding.UTF8.GetBytes(
+            "{ \"data\" : { \"legacy_fallback\" : true , \"uptime_secs\" : 77 , \"changed\" : false , \"revision\" : 19 , \"daemon_state\" : \"running\" , \"error\" : null , \"snapshot\" : null } , \"ok\" : true }");
+        GuiSnapshotIfChangedResult reordered = HandfastBridge.ParseGuiSnapshotIfChangedEnvelope(reorderedIfChanged);
+        AssertEqual("running", reordered.DaemonState, "Reordered daemon_state");
+        AssertEqual(19UL, reordered.Revision, "Reordered revision");
+        AssertEqual(77UL, reordered.UptimeSecs, "Reordered uptime_secs");
+        Assert(!reordered.Changed && reordered.LegacyFallback && reordered.Snapshot is null, "Reordered flags");
     }
 
     // -----------------------------------------------------------------------
@@ -385,6 +416,15 @@ internal static class FormattingAndUiTests
         AssertEqual("+15559990000", FormattingHelpers.ResolveContactDisplayName("+15559990000", contacts), "Unmatched number returns raw address");
         AssertEqual("Alice Carter, Omar Hassan", FormattingHelpers.ResolveConversationTitle(["555-123-4567", "+201009876543"], 88, contacts), "Group MMS resolves all matched participants");
         AssertEqual("Conversation #88", FormattingHelpers.ResolveConversationTitle([], 88, contacts), "Empty address list falls back to thread ID");
+
+        var idx = new FormattingHelpers.ContactLookupIndex(contacts);
+        AssertEqual("Alice Carter", idx.ResolveDisplayName("15551234567"), "ContactLookupIndex matches E.164 without plus");
+        AssertEqual("Alice Carter (+15551234567)", idx.ResolveDisplayName("+15551234567", includeAddressWhenResolved: true), "ContactLookupIndex includes raw address when requested");
+        AssertEqual("Alice Carter", idx.ResolveDisplayName("ALICE@example.org"), "ContactLookupIndex case-insensitive email match");
+        AssertEqual("Omar Hassan", idx.ResolveDisplayName("0100-987-6543"), "ContactLookupIndex matches national trunk format");
+        AssertEqual("+15559990000", idx.ResolveDisplayName("+15559990000"), "ContactLookupIndex unmatched returns raw address");
+        AssertEqual("Alice Carter, Omar Hassan", idx.ResolveConversationTitle(["555-123-4567", "+201009876543"], 88), "ContactLookupIndex group MMS resolves all participants");
+        AssertEqual("Conversation #88", idx.ResolveConversationTitle([], 88), "ContactLookupIndex empty addresses fallback");
     }
 
     // -----------------------------------------------------------------------

@@ -26,8 +26,10 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput, SftpCredentials, SftpTelemetry,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
+use zeroize::Zeroize;
 
+use crate::helpers;
 use crate::roster;
 
 /// Key under `[sftp]` naming the served directory.
@@ -89,14 +91,7 @@ impl std::fmt::Debug for SftpRemoteSession {
 
 impl Drop for SftpRemoteSession {
     fn drop(&mut self) {
-        // Overwrite password bytes in safe Rust before releasing capacity.
-        // SAFETY: safe slice fill on owned Vec<u8> via String::as_mut_vec is unsafe,
-        // so replace contents with zeros of equal length before clearing.
-        let len = self.password.len();
-        if len > 0 {
-            self.password.replace_range(.., &"\0".repeat(len));
-            self.password.clear();
-        }
+        self.password.zeroize();
     }
 }
 
@@ -224,32 +219,37 @@ impl SftpPlugin {
     }
 
     fn browse_request_packet() -> Result<Packet, PluginError> {
-        Packet::new(types::SFTP_REQUEST, json!({ "startBrowsing": true }))
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+        helpers::packet_bool(types::SFTP_REQUEST, "startBrowsing", true)
     }
 
     /// Build the reply for an inbound start or stop request.
     fn reply(state: &Option<SftpStart>) -> Option<Packet> {
-        let mut body = Map::new();
+        let mut body = Map::with_capacity(6);
         match state {
             Some(SftpStart::Running { user, port, path }) => {
-                body.insert("serverRunning".to_string(), json!(true));
-                body.insert("user".to_string(), json!(user));
-                body.insert("port".to_string(), json!(port));
-                body.insert("path".to_string(), json!(path));
-                body.insert("multiPaths".to_string(), json!([path]));
-                body.insert("pathNames".to_string(), json!(["Handfast"]));
+                body.insert("serverRunning".to_string(), Value::Bool(true));
+                body.insert("user".to_string(), Value::String(user.clone()));
+                body.insert("port".to_string(), Value::from(*port));
+                body.insert("path".to_string(), Value::String(path.clone()));
+                body.insert(
+                    "multiPaths".to_string(),
+                    Value::Array(vec![Value::String(path.clone())]),
+                );
+                body.insert(
+                    "pathNames".to_string(),
+                    Value::Array(vec![Value::String("Handfast".to_string())]),
+                );
             }
             Some(SftpStart::Failed(message)) => {
-                body.insert("serverRunning".to_string(), json!(false));
+                body.insert("serverRunning".to_string(), Value::Bool(false));
                 let message: String = message.chars().take(MAX_ERROR_BYTES).collect();
-                body.insert("errorMessage".to_string(), json!(message));
+                body.insert("errorMessage".to_string(), Value::String(message));
             }
             None => {
-                body.insert("serverRunning".to_string(), json!(false));
+                body.insert("serverRunning".to_string(), Value::Bool(false));
             }
         }
-        Packet::new(types::SFTP, Value::Object(body)).ok()
+        Packet::from_map(types::SFTP, body).ok()
     }
 
     fn handle_incoming_sftp(&mut self, body: &Map<String, Value>) -> PluginOutput {
@@ -398,12 +398,36 @@ impl Plugin for SftpPlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if !self.browse_queued {
+            return Some(Ok(PluginOutput::new()));
+        }
+        self.browse_queued = false;
+        Some(Self::browse_request_packet().map(|p| PluginOutput::new().with_packet(p)))
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if !self.browse_queued {
             return Ok(PluginOutput::new());
         }
         self.browse_queued = false;
         Ok(PluginOutput::new().with_packet(Self::browse_request_packet()?))
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(match action {
+            PluginAction::SftpStartBrowsing => {
+                Self::browse_request_packet().map(|p| PluginOutput::new().with_packet(p))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        })
     }
 
     async fn on_action(
@@ -467,6 +491,20 @@ impl Plugin for SftpPlugin {
             password: session.password().to_string(),
             paths: Self::session_display_paths(session),
         })
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if packet.ptype == types::SFTP {
+            return Some(Ok(self.handle_incoming_sftp(&packet.body)));
+        }
+        if packet.ptype != types::SFTP_REQUEST {
+            return Some(Ok(PluginOutput::new()));
+        }
+        None
     }
 
     async fn on_packet(
@@ -650,6 +688,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

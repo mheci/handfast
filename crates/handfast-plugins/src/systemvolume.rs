@@ -17,8 +17,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Largest sink list sent in one packet.
@@ -101,18 +102,22 @@ fn sink_list_packet(sinks: &[AudioSink]) -> Result<Packet, PluginError> {
         .iter()
         .take(MAX_SINKS)
         .map(|sink| {
-            json!({
-                "name": sink.name,
-                "description": sink.description,
-                "volume": sink.volume,
-                "maxVolume": sink.max_volume,
-                "muted": sink.muted,
-                "enabled": sink.enabled,
-            })
+            let mut item = Map::with_capacity(6);
+            item.insert("name".to_string(), Value::String(sink.name.clone()));
+            item.insert(
+                "description".to_string(),
+                Value::String(sink.description.clone()),
+            );
+            item.insert("volume".to_string(), Value::from(sink.volume));
+            item.insert("maxVolume".to_string(), Value::from(sink.max_volume));
+            item.insert("muted".to_string(), Value::Bool(sink.muted));
+            item.insert("enabled".to_string(), Value::Bool(sink.enabled));
+            Value::Object(item)
         })
         .collect();
-    Packet::new(types::SYSTEMVOLUME, json!({ "sinkList": list }))
-        .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    let mut body = Map::with_capacity(1);
+    body.insert("sinkList".to_string(), Value::Array(list));
+    helpers::packet_from_map(types::SYSTEMVOLUME, body)
 }
 
 async fn current_sinks(
@@ -180,17 +185,25 @@ impl Plugin for SystemVolumePlugin {
                 message: "changing the default output sink is not supported".to_string(),
             }));
         }
-        let known = current_sinks(backend.as_ref()).await?;
-        if !known.iter().any(|sink| sink.name == control.name) {
+        let mut sinks = current_sinks(backend.as_ref()).await?;
+        let Some(target_idx) = sinks.iter().position(|sink| sink.name == control.name) else {
             return Ok(warn(&format!("unknown audio sink {}", control.name)));
-        }
+        };
         backend
             .set_sink(&control.name, control.volume, control.muted)
             .await
             .map_err(|error| PluginError::Backend(error.to_string()))?;
 
-        // Push the new state so the peer's sliders follow the change.
-        let sinks = current_sinks(backend.as_ref()).await?;
+        // Update the already-fetched sink snapshot in place instead of querying
+        // the audio backend a second time on every slider event.
+        if let Some(target) = sinks.get_mut(target_idx) {
+            if let Some(vol) = control.volume {
+                target.volume = vol.clamp(0, target.max_volume);
+            }
+            if let Some(muted) = control.muted {
+                target.muted = muted;
+            }
+        }
         let mut output = PluginOutput::new().with_packet(sink_list_packet(&sinks)?);
         output.events.push(PluginEvent::Log {
             level: LogLevel::Info,
@@ -220,6 +233,7 @@ mod tests {
     use handfast_desktop::{Desktop, MockDesktop, VolumeState};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

@@ -16,8 +16,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::helpers;
 use crate::roster;
 
 /// Locks the desktop when a paired device asks, and reports its state.
@@ -56,16 +57,24 @@ fn requested_lock(packet: &Packet) -> Result<bool, ()> {
     }
 }
 
-fn lock_packet(body: Value) -> Result<Packet, PluginError> {
-    Packet::new(types::LOCK, body).map_err(|error| PluginError::InvalidPacket(error.to_string()))
-}
-
 fn state_packet(locked: bool) -> Result<Packet, PluginError> {
-    lock_packet(json!({ "isLocked": locked }))
+    helpers::packet_bool(types::LOCK, "isLocked", locked)
 }
 
 fn result_packet(success: bool) -> Result<Packet, PluginError> {
-    lock_packet(json!({ "lockResult": success }))
+    helpers::packet_bool(types::LOCK, "lockResult", success)
+}
+
+impl LockDevicePlugin {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::RemoteLock { lock } => {
+                let packet = helpers::packet_bool(types::LOCK_REQUEST, "setLocked", *lock)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
 }
 
 #[async_trait]
@@ -92,50 +101,70 @@ impl Plugin for LockDevicePlugin {
         Ok(PluginOutput::new().with_packet(state_packet(self.locked)?))
     }
 
-    async fn on_packet(
+    fn try_on_packet(
         &mut self,
         ctx: &mut PluginContext<'_>,
         packet: &Packet,
-    ) -> Result<PluginOutput, PluginError> {
+    ) -> Option<Result<PluginOutput, PluginError>> {
         if packet.ptype == types::LOCK {
             if let Some(is_locked) = packet.body.get("isLocked").and_then(Value::as_bool) {
                 self.peer_locked = Some(is_locked);
-                return Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                return Some(Ok(PluginOutput::new().with_event(PluginEvent::Log {
                     level: LogLevel::Info,
                     message: format!("peer reported lock state: locked={is_locked}"),
-                }));
+                })));
             }
-            return Ok(PluginOutput::new());
+            return Some(Ok(PluginOutput::new()));
         }
         if packet.ptype != types::LOCK_REQUEST {
-            return Ok(PluginOutput::new());
+            return Some(Ok(PluginOutput::new()));
         }
-
-        // A bare `requestLocked` asks for the current state.
         if packet
             .body
             .get("requestLocked")
             .is_some_and(|value| value.is_boolean() || matches!(value, Value::Null))
         {
-            return Ok(PluginOutput::new().with_packet(state_packet(self.locked)?));
+            return Some(state_packet(self.locked).map(|p| PluginOutput::new().with_packet(p)));
         }
-
         let locked = match requested_lock(packet) {
             Ok(locked) => locked,
-            Err(()) => return Ok(warn("lock request with a malformed setLocked")),
+            Err(()) => return Some(Ok(warn("lock request with a malformed setLocked"))),
         };
         if !locked {
-            // Report the refusal either way, so the peer's UI does not show a
-            // successful unlock.
-            let mut output = PluginOutput::new().with_packet(result_packet(false)?);
-            output.packets.push(state_packet(self.locked)?);
-            output.events.push(PluginEvent::Log {
-                level: LogLevel::Warn,
-                message: "refusing to unlock because remote unlock is not supported".to_string(),
-            });
-            return Ok(output);
+            let res = (|| {
+                let mut output = PluginOutput::new().with_packet(result_packet(false)?);
+                output.packets.push(state_packet(self.locked)?);
+                output.events.push(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: "refusing to unlock because remote unlock is not supported"
+                        .to_string(),
+                });
+                Ok(output)
+            })();
+            return Some(res);
         }
+        if ctx.desktop.lock.is_none() {
+            let res = (|| {
+                let mut output = PluginOutput::new().with_packet(result_packet(false)?);
+                output.events.push(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: "lock request without a lock adapter".to_string(),
+                });
+                Ok(output)
+            })();
+            return Some(res);
+        }
+        None
+    }
 
+    async fn on_packet(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Result<PluginOutput, PluginError> {
+        if let Some(res) = self.try_on_packet(ctx, packet) {
+            return res;
+        }
         let Some(lock) = ctx.desktop.lock.as_ref() else {
             let mut output = PluginOutput::new().with_packet(result_packet(false)?);
             output.events.push(PluginEvent::Log {
@@ -165,19 +194,20 @@ impl Plugin for LockDevicePlugin {
             }))
     }
 
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
     async fn on_action(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::RemoteLock { lock } => {
-                let packet = Packet::new(types::LOCK_REQUEST, json!({ "setLocked": lock }))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 
     async fn on_disconnect(
@@ -213,6 +243,7 @@ mod tests {
     use handfast_desktop::{Desktop, MockDesktop};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

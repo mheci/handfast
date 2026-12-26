@@ -14,13 +14,18 @@
 //! [`PayloadService::receive_pending`] starts the TLS handshake when the
 //! previous file finishes.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use handfast_proto::{DeviceId, PayloadOffer, PayloadSize};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -28,7 +33,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::error::TlsError;
 use crate::identity::{PeerCertificate, TlsIdentity};
-use crate::link::{bind_tcp_in_range, peer_certificate_der};
+use crate::link::{bind_tcp_in_range, bind_tcp_in_range_on, peer_certificate_der};
 use crate::tls::{client_config, server_config};
 
 /// The authenticated peer for one payload transfer.
@@ -176,10 +181,13 @@ pub enum PayloadError {
 }
 
 /// Default streaming slab when `PayloadLimits::buffer_size` uses the 64 KiB
-/// baseline, batching 16 TLS records per read/write syscall while keeping
-/// `PayloadLimits::default()` backward-compatible with `ShareLimits` tests.
+/// baseline: 256 KiB stays hot in L2 cache between source reads and rustls
+/// AES-GCM encryption while batching 16 TLS records per burst.
 const DEFAULT_BASELINE_BUFFER: usize = 64 * 1024;
 const STREAM_FAST_BUFFER: usize = 256 * 1024;
+/// rustls internal send/receive plaintext & ciphertext buffer limit for bulk
+/// payload streams (up from rustls's 64 KiB default).
+const TLS_PAYLOAD_BUFFER_LIMIT: usize = 512 * 1024;
 const MAX_POOLED_BUFFERS: usize = 16;
 
 #[inline]
@@ -188,6 +196,34 @@ fn effective_io_buffer_len(configured: usize) -> usize {
         STREAM_FAST_BUFFER
     } else {
         configured.max(1)
+    }
+}
+
+fn configure_payload_socket(tcp: &TcpStream) -> std::io::Result<()> {
+    tcp.set_nodelay(true)?;
+    // On Linux and Windows, explicitly setting SO_SNDBUF/SO_RCVBUF disables
+    // kernel TCP auto-tuning / Winsock Dynamic Send Buffering. Only raise the
+    // small default buffers on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let sock = socket2::SockRef::from(tcp);
+        let _ = sock.set_send_buffer_size(1024 * 1024);
+        let _ = sock.set_recv_buffer_size(1024 * 1024);
+    }
+    Ok(())
+}
+
+#[inline]
+fn configure_payload_tls(stream: &mut TlsStream<TcpStream>) {
+    match stream {
+        TlsStream::Client(s) => s
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(TLS_PAYLOAD_BUFFER_LIMIT)),
+        TlsStream::Server(s) => s
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(TLS_PAYLOAD_BUFFER_LIMIT)),
     }
 }
 
@@ -253,20 +289,32 @@ impl Drop for PooledBuffer<'_> {
     }
 }
 
-async fn poll_once_or_timeout<F, T>(duration: Duration, fut: F) -> std::result::Result<T, ()>
+/// Poll `fut` to completion, arming the single reusable `sleep` timer ONLY
+/// when `fut` actually returns [`Poll::Pending`].
+async fn await_with_sleep<F, T>(
+    mut sleep: Pin<&mut tokio::time::Sleep>,
+    duration: Duration,
+    fut: F,
+) -> std::result::Result<T, ()>
 where
     F: std::future::Future<Output = T>,
 {
     let mut pinned = std::pin::pin!(fut);
-    let first = std::future::poll_fn(|cx| match pinned.as_mut().poll(cx) {
-        std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
-        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    let mut armed = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(val) = pinned.as_mut().poll(cx) {
+            return Poll::Ready(Ok(val));
+        }
+        if !armed {
+            sleep.as_mut().reset(tokio::time::Instant::now() + duration);
+            armed = true;
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
     })
-    .await;
-    if let Some(val) = first {
-        return Ok(val);
-    }
-    timeout(duration, pinned).await.map_err(|_| ())
+    .await
 }
 
 /// The payload byte mover.
@@ -319,8 +367,12 @@ impl PayloadService {
             "payload active pool",
         )
         .await?;
-        let listener = bind_tcp_in_range(self.limits.port_min, self.limits.port_max)
-            .map_err(|_| PayloadError::NoPort)?;
+        let listener = if self.limits.port_min == 0 && self.limits.port_max == 0 {
+            bind_tcp_in_range_on(std::net::Ipv4Addr::LOCALHOST, 0, 0)
+        } else {
+            bind_tcp_in_range(self.limits.port_min, self.limits.port_max)
+        }
+        .map_err(|_| PayloadError::NoPort)?;
         let port = listener.local_addr()?.port();
         tracing::debug!(peer = %peer.device_id, port, "payload listener bound");
         Ok(PreparedSend {
@@ -366,7 +418,7 @@ impl PayloadService {
         let tcp = timeout(self.limits.connect_timeout, TcpStream::connect(address))
             .await
             .map_err(|_| PayloadError::Timeout("payload connect"))??;
-        tcp.set_nodelay(true)?;
+        configure_payload_socket(&tcp)?;
         Ok(PendingPayload {
             tcp,
             peer,
@@ -414,28 +466,20 @@ impl PayloadService {
         .await?;
         let connector = TlsConnector::from(client_config(&self.tls)?);
         let server_name = ServerName::IpAddress(peer.address.ip().into());
-        let mut stream = timeout(
+        let stream = timeout(
             self.limits.handshake_timeout,
             connector.connect(server_name, tcp),
         )
         .await
         .map_err(|_| PayloadError::Timeout("payload handshake"))??;
-        let io_buf_len = effective_io_buffer_len(self.limits.buffer_size);
-        stream.get_mut().1.set_buffer_limit(Some(io_buf_len));
         let mut stream: TlsStream<TcpStream> = stream.into();
+        configure_payload_tls(&mut stream);
         let certificate = peer_certificate_der(&stream)?;
         if certificate != peer.certificate.der() {
             return Err(PayloadError::PeerCertificate);
         }
-        let outcome = read_payload(
-            &mut stream,
-            sink,
-            offer,
-            &self.limits,
-            &self.buffers,
-            progress.as_ref(),
-        )
-        .await?;
+        let outcome =
+            read_payload(&mut stream, sink, offer, &self.limits, progress.as_ref()).await?;
         tracing::debug!(
             peer = %peer.device_id,
             bytes = outcome.bytes,
@@ -545,13 +589,12 @@ impl PreparedSend {
         tcp: TcpStream,
         acceptor: &TlsAcceptor,
     ) -> Result<TlsStream<TcpStream>, PayloadError> {
-        tcp.set_nodelay(true)?;
-        let mut stream = timeout(self.limits.handshake_timeout, acceptor.accept(tcp))
+        configure_payload_socket(&tcp)?;
+        let stream = timeout(self.limits.handshake_timeout, acceptor.accept(tcp))
             .await
             .map_err(|_| PayloadError::Timeout("payload handshake"))??;
-        let io_buf_len = effective_io_buffer_len(self.limits.buffer_size);
-        stream.get_mut().1.set_buffer_limit(Some(io_buf_len));
-        let stream: TlsStream<TcpStream> = stream.into();
+        let mut stream: TlsStream<TcpStream> = stream.into();
+        configure_payload_tls(&mut stream);
         let certificate = peer_certificate_der(&stream)?;
         if certificate != self.peer.certificate.der() {
             return Err(PayloadError::PeerCertificate);
@@ -708,22 +751,27 @@ async fn write_source(
     let io_len = effective_io_buffer_len(limits.buffer_size);
     let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
+    let mut sleep = std::pin::pin!(tokio::time::sleep(limits.io_timeout));
     let mut written = 0u64;
     loop {
-        let read = poll_once_or_timeout(limits.io_timeout, reader.read(&mut buffer))
+        let read = await_with_sleep(sleep.as_mut(), limits.io_timeout, reader.read(&mut buffer))
             .await
             .map_err(|()| PayloadError::Timeout("payload source read"))??;
         if read == 0 {
             break;
         }
-        poll_once_or_timeout(limits.io_timeout, stream.write_all(&buffer[..read]))
-            .await
-            .map_err(|()| PayloadError::Timeout("payload write"))??;
+        await_with_sleep(
+            sleep.as_mut(),
+            limits.io_timeout,
+            stream.write_all(&buffer[..read]),
+        )
+        .await
+        .map_err(|()| PayloadError::Timeout("payload write"))??;
         written += read as u64;
         progress.update(written);
     }
     progress.finish(written).await;
-    poll_once_or_timeout(limits.io_timeout, stream.shutdown())
+    await_with_sleep(sleep.as_mut(), limits.io_timeout, stream.shutdown())
         .await
         .map_err(|()| PayloadError::Timeout("payload close"))??;
     Ok(TransferOutcome {
@@ -732,34 +780,89 @@ async fn write_source(
     })
 }
 
+async fn drain_rustls_buffered(
+    stream: &mut TlsStream<TcpStream>,
+    sink: &mut (dyn AsyncWrite + Unpin + Send),
+    total: &mut u64,
+    cap: u64,
+) -> Result<(), PayloadError> {
+    loop {
+        let consumed = match stream {
+            TlsStream::Client(s) => {
+                let mut reader = s.get_mut().1.reader();
+                match std::io::BufRead::fill_buf(&mut reader) {
+                    Ok([]) => 0,
+                    Ok(bytes) => {
+                        let next_total = *total + bytes.len() as u64;
+                        if next_total > cap {
+                            return Err(PayloadError::TooLarge(cap));
+                        }
+                        sink.write_all(bytes).await?;
+                        bytes.len()
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => 0,
+                    Err(err) => return Err(PayloadError::Io(err)),
+                }
+            }
+            TlsStream::Server(s) => {
+                let mut reader = s.get_mut().1.reader();
+                match std::io::BufRead::fill_buf(&mut reader) {
+                    Ok([]) => 0,
+                    Ok(bytes) => {
+                        let next_total = *total + bytes.len() as u64;
+                        if next_total > cap {
+                            return Err(PayloadError::TooLarge(cap));
+                        }
+                        sink.write_all(bytes).await?;
+                        bytes.len()
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => 0,
+                    Err(err) => return Err(PayloadError::Io(err)),
+                }
+            }
+        };
+        if consumed == 0 {
+            return Ok(());
+        }
+        Pin::new(&mut *stream).consume(consumed);
+        *total += consumed as u64;
+    }
+}
+
 async fn read_payload(
     stream: &mut TlsStream<TcpStream>,
     sink: &mut (dyn AsyncWrite + Unpin + Send),
     offer: PayloadOffer,
     limits: &PayloadLimits,
-    buffers: &IoBufferPool,
     progress: Option<&mpsc::Sender<u64>>,
 ) -> Result<TransferOutcome, PayloadError> {
     let cap = match offer.size {
         PayloadSize::Known(size) => size.saturating_add(limits.max_extra).min(limits.max_size),
         PayloadSize::Unknown => limits.max_size,
     };
-    let io_len = effective_io_buffer_len(limits.buffer_size);
-    let mut buffer = buffers.checkout(io_len);
     let mut progress = ProgressThrottle::new(progress);
+    let mut sleep = std::pin::pin!(tokio::time::sleep(limits.io_timeout));
     let mut total = 0u64;
     loop {
-        let read = poll_once_or_timeout(limits.io_timeout, stream.read(&mut buffer))
-            .await
-            .map_err(|()| PayloadError::Timeout("payload read"))??;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        if total > cap {
-            return Err(PayloadError::TooLarge(cap));
-        }
-        sink.write_all(&buffer[..read]).await?;
+        // Zero-copy, zero-allocation receive path: stream decrypted TLS
+        // records directly out of rustls's plaintext queue into `sink`.
+        let first_len = {
+            let chunk = await_with_sleep(sleep.as_mut(), limits.io_timeout, stream.fill_buf())
+                .await
+                .map_err(|()| PayloadError::Timeout("payload read"))??;
+            if chunk.is_empty() {
+                break;
+            }
+            let next_total = total + chunk.len() as u64;
+            if next_total > cap {
+                return Err(PayloadError::TooLarge(cap));
+            }
+            sink.write_all(chunk).await?;
+            chunk.len()
+        };
+        Pin::new(&mut *stream).consume(first_len);
+        total += first_len as u64;
+        drain_rustls_buffered(stream, sink, &mut total, cap).await?;
         progress.update(total);
     }
     progress.finish(total).await;

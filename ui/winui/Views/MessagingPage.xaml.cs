@@ -22,7 +22,9 @@ public sealed partial class MessagingPage : Page
     private bool _syncingInputs;
     private bool _stackedSmsSplit;
     private string _activeThreadsDeviceId = string.Empty;
-    private IReadOnlyList<ContactSummary> _activeContacts = [];
+    private IReadOnlyList<ContactSummary>? _cachedContactsSource;
+    private int _cachedContactsCount = -1;
+    private FormattingHelpers.ContactLookupIndex _contactIndex = new(null);
 
     public MessagingPage()
     {
@@ -426,13 +428,24 @@ public sealed partial class MessagingPage : Page
         SendSmsButton.IsEnabled = ready;
     }
 
+    private FormattingHelpers.ContactLookupIndex GetContactIndex(List<ContactSummary> contacts)
+    {
+        if (!ReferenceEquals(_cachedContactsSource, contacts) || _cachedContactsCount != contacts.Count)
+        {
+            _cachedContactsSource = contacts;
+            _cachedContactsCount = contacts.Count;
+            _contactIndex = new FormattingHelpers.ContactLookupIndex(contacts);
+        }
+        return _contactIndex;
+    }
+
     private void RenderSmsThreads(
         string deviceId,
         List<SmsConversationSummary> convs,
         List<ContactSummary> contacts)
     {
         _activeThreadsDeviceId = deviceId;
-        _activeContacts = contacts;
+        FormattingHelpers.ContactLookupIndex contactIndex = GetContactIndex(contacts);
 
         string needle = _controller.SmsSearch.Trim();
         List<SmsConversationSummary> filtered = convs
@@ -447,7 +460,7 @@ public sealed partial class MessagingPage : Page
                 {
                     return true;
                 }
-                string resolved = FormattingHelpers.ResolveConversationTitle(c.Addresses, c.ThreadId, contacts);
+                string resolved = contactIndex.ResolveConversationTitle(c.Addresses, c.ThreadId);
                 return resolved.Contains(needle, StringComparison.OrdinalIgnoreCase);
             })
             .ToList();
@@ -466,7 +479,7 @@ public sealed partial class MessagingPage : Page
 
         string key = $"{deviceId}#sel={_controller.SelectedSmsThreadId}#c={contacts.Count}||"
             + string.Join("|", filtered.Select(c =>
-                $"{c.ThreadId}:{FormattingHelpers.ResolveConversationTitle(c.Addresses, c.ThreadId, contacts)}:{c.Snippet}:{c.Unread}:{c.TimestampMs}"));
+                $"{c.ThreadId}:{contactIndex.ResolveConversationTitle(c.Addresses, c.ThreadId)}:{c.Snippet}:{c.Unread}:{c.TimestampMs}"));
 
         if (!_threadsGate.TryAdvance(ActualTheme, key))
         {
@@ -493,10 +506,9 @@ public sealed partial class MessagingPage : Page
         args.ItemContainer.Padding = new Thickness(0, 3, 0, 3);
 
         string deviceId = _activeThreadsDeviceId;
-        IReadOnlyList<ContactSummary> contacts = _activeContacts;
         long threadId = conv.ThreadId;
         bool selected = _controller.SelectedSmsThreadId == threadId;
-        string title = FormattingHelpers.ResolveConversationTitle(conv.Addresses, threadId, contacts);
+        string title = _contactIndex.ResolveConversationTitle(conv.Addresses, threadId);
         var accent = SemanticPalette.Resolve(StatusTone.Accent, ActualTheme);
 
         var rowBtn = new Button
@@ -581,9 +593,10 @@ public sealed partial class MessagingPage : Page
         }
 
         LoadThreadMessagesButton.Visibility = Visibility.Visible;
+        FormattingHelpers.ContactLookupIndex contactIndex = GetContactIndex(contacts);
         SmsConversationSummary? conv = convs.FirstOrDefault(c => c.ThreadId == threadId);
         IReadOnlyList<string> convAddrs = conv?.Addresses ?? [];
-        string resolvedHeader = FormattingHelpers.ResolveConversationTitle(convAddrs, threadId, contacts);
+        string resolvedHeader = contactIndex.ResolveConversationTitle(convAddrs, threadId);
         TimelineHeaderText.Text = resolvedHeader;
 
         List<SmsMessageItem> threadMsgs = allMessages
@@ -632,7 +645,7 @@ public sealed partial class MessagingPage : Page
             string who = msg.Sent
                 ? "You"
                 : (!string.IsNullOrWhiteSpace(msg.Address)
-                    ? FormattingHelpers.ResolveContactDisplayName(msg.Address, contacts)
+                    ? contactIndex.ResolveDisplayName(msg.Address)
                     : "Received");
             string when = FormattingHelpers.FormatTimestampMs(msg.DateMs);
             bStack.Children.Add(FluentCardBuilder.CaptionText(

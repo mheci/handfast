@@ -15,6 +15,7 @@ serde_json.workspace = true
 # `runcommand` spawns processes and streams their output; `sftp` is async only
 # through the runtime, so the plugin crate needs the same tokio features.
 tokio = { workspace = true, features = ["process", "io-util", "sync"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

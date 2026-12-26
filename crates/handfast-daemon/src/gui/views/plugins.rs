@@ -314,7 +314,7 @@ pub fn resolve_scope_slots<'a>(
             let dev_overrides = device_override_map(snapshot, dev_id);
             let live_tel = device_telemetry(snapshot, dev_id);
             let base_slots = live_tel
-                .map(|t| t.plugins.as_slice())
+                .map(|t| t.plugins.as_ref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&snapshot.roster_plugins);
 

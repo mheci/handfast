@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Windows.Graphics;
 using Color = Windows.UI.Color;
@@ -99,15 +100,7 @@ public static partial class WindowInterop
     private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
     private const nuint MinSizeSubclassId = 0x4846_4D49; // "HFMI"
 
-    private delegate nint SubclassProc(
-        nint hWnd,
-        uint uMsg,
-        nuint wParam,
-        nint lParam,
-        nuint uIdSubclass,
-        nuint dwRefData);
-
-    private sealed record MinSizeEntry(int MinWidthDip, int MinHeightDip, SubclassProc Callback);
+    private readonly record struct MinSizeEntry(int MinWidthDip, int MinHeightDip);
 
     private static readonly ConcurrentDictionary<nint, MinSizeEntry> Subclasses = new();
     private static long s_lastWorkingSetTrimTickMs;
@@ -236,15 +229,20 @@ public static partial class WindowInterop
             return;
         }
 
-        if (Subclasses.TryRemove(hwnd, out MinSizeEntry? previous))
+        nint procPtr;
+        unsafe
         {
-            RemoveWindowSubclass(hwnd, previous.Callback, MinSizeSubclassId);
+            delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> fn = &MinSizeSubclassProc;
+            procPtr = (nint)fn;
         }
 
-        SubclassProc proc = MinSizeSubclassProc;
-        var entry = new MinSizeEntry(minWidthDip, minHeightDip, proc);
-        Subclasses[hwnd] = entry;
-        if (!SetWindowSubclass(hwnd, proc, MinSizeSubclassId, 0))
+        if (Subclasses.TryRemove(hwnd, out _))
+        {
+            RemoveWindowSubclass(hwnd, procPtr, MinSizeSubclassId);
+        }
+
+        Subclasses[hwnd] = new MinSizeEntry(minWidthDip, minHeightDip);
+        if (!SetWindowSubclass(hwnd, procPtr, MinSizeSubclassId, 0))
         {
             Subclasses.TryRemove(hwnd, out _);
         }
@@ -382,7 +380,8 @@ public static partial class WindowInterop
         return dpi == 0 ? 1.0 : dpi / 96.0;
     }
 
-    private static nint MinSizeSubclassProc(
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe nint MinSizeSubclassProc(
         nint hWnd,
         uint uMsg,
         nuint wParam,
@@ -390,21 +389,19 @@ public static partial class WindowInterop
         nuint uIdSubclass,
         nuint dwRefData)
     {
-        if (uMsg == WmGetMinMaxInfo && lParam != 0 && Subclasses.TryGetValue(hWnd, out MinSizeEntry? entry))
+        if (uMsg == WmGetMinMaxInfo && lParam != 0 && Subclasses.TryGetValue(hWnd, out MinSizeEntry entry))
         {
             double scale = GetDpiScale(hWnd);
-            unsafe
-            {
-                MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-                mmi->ptMinTrackSize.X = Math.Max(mmi->ptMinTrackSize.X, (int)Math.Round(entry.MinWidthDip * scale));
-                mmi->ptMinTrackSize.Y = Math.Max(mmi->ptMinTrackSize.Y, (int)Math.Round(entry.MinHeightDip * scale));
-            }
+            MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+            mmi->ptMinTrackSize.X = Math.Max(mmi->ptMinTrackSize.X, (int)Math.Round(entry.MinWidthDip * scale));
+            mmi->ptMinTrackSize.Y = Math.Max(mmi->ptMinTrackSize.Y, (int)Math.Round(entry.MinHeightDip * scale));
         }
         else if (uMsg == WmNcDestroy)
         {
-            if (Subclasses.TryRemove(hWnd, out MinSizeEntry? removed))
+            if (Subclasses.TryRemove(hWnd, out _))
             {
-                RemoveWindowSubclass(hWnd, removed.Callback, MinSizeSubclassId);
+                delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> fn = &MinSizeSubclassProc;
+                RemoveWindowSubclass(hWnd, (nint)fn, MinSizeSubclassId);
             }
         }
 
@@ -428,60 +425,60 @@ public static partial class WindowInterop
         public POINT ptMaxTrackSize;
     }
 
-    [DllImport("comctl32.dll", SetLastError = true)]
+    [LibraryImport("comctl32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowSubclass(
+    private static partial bool SetWindowSubclass(
         nint hWnd,
-        SubclassProc pfnSubclass,
+        nint pfnSubclass,
         nuint uIdSubclass,
         nuint dwRefData);
 
-    [DllImport("comctl32.dll", SetLastError = true)]
+    [LibraryImport("comctl32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RemoveWindowSubclass(
+    private static partial bool RemoveWindowSubclass(
         nint hWnd,
-        SubclassProc pfnSubclass,
+        nint pfnSubclass,
         nuint uIdSubclass);
 
-    [DllImport("comctl32.dll")]
-    private static extern nint DefSubclassProc(
+    [LibraryImport("comctl32.dll")]
+    private static partial nint DefSubclassProc(
         nint hWnd,
         uint uMsg,
         nuint wParam,
         nint lParam);
 
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint hWnd);
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(nint hWnd);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsIconic(nint hWnd);
+    private static partial bool IsIconic(nint hWnd);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
 
-    [DllImport("user32.dll")]
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetForegroundWindow(nint hWnd);
+    private static partial bool SetForegroundWindow(nint hWnd);
 
-    [DllImport("kernel32.dll")]
-    private static extern nint GetCurrentProcess();
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetCurrentProcess();
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(
         nint hwnd,
         int dwAttribute,
         ref int pvAttribute,
         int cbAttribute);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool K32EmptyWorkingSet(nint hProcess);
+    private static partial bool K32EmptyWorkingSet(nint hProcess);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetProcessWorkingSetSizeEx(
+    private static partial bool SetProcessWorkingSetSizeEx(
         nint hProcess,
         nint dwMinimumWorkingSetSize,
         nint dwMaximumWorkingSetSize,

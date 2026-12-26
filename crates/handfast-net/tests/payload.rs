@@ -43,7 +43,15 @@ fn payload_service(limits: PayloadLimits) -> (Arc<PayloadService>, Vec<u8>) {
     (Arc::new(PayloadService::new(identity, limits)), certificate)
 }
 
+fn enable_loopback_only() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        std::env::set_var("HANDFAST_LOOPBACK_ONLY", "1");
+    });
+}
+
 fn limits() -> PayloadLimits {
+    enable_loopback_only();
     PayloadLimits {
         connect_timeout: Duration::from_secs(2),
         handshake_timeout: Duration::from_secs(2),
@@ -55,6 +63,7 @@ fn limits() -> PayloadLimits {
 }
 
 fn production_port_limits() -> PayloadLimits {
+    enable_loopback_only();
     PayloadLimits {
         connect_timeout: Duration::from_secs(2),
         handshake_timeout: Duration::from_secs(2),
@@ -853,7 +862,7 @@ async fn no_port_when_the_only_port_is_taken() {
     let _ports = ports().await;
     let port = free_port();
     let occupied =
-        std::net::TcpListener::bind(("0.0.0.0", port)).expect("occupy the only payload port");
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("occupy the only payload port");
     let mut limits = limits();
     limits.port_min = port;
     limits.port_max = port;

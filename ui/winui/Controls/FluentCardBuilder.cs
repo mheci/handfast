@@ -313,7 +313,7 @@ public static class FluentCardBuilder
     }
 
     public static FontFamily MonoFontFamily() =>
-        t_monoFontFamily ??= (FontFamily)Application.Current.Resources["HandfastMonoFont"];
+        t_monoFontFamily ??= new FontFamily("Cascadia Mono, Consolas");
 
     public static Button AccentButton(string content, RoutedEventHandler? onClick = null)
     {

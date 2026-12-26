@@ -61,4 +61,4 @@ Description: KDE Connect compatible client
 EOF
 
 mkdir -p "$out"
-dpkg-deb --build --root-owner-group "$root" "$out/handfast_${version}_${label}_${arch}.deb"
+dpkg-deb --build --root-owner-group -Zxz -z9 "$root" "$out/handfast_${version}_${label}_${arch}.deb"

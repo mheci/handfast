@@ -796,7 +796,9 @@ impl ManagerState {
             if active.generation != generation {
                 return;
             }
-            active.last_activity = Instant::now();
+            if !active.paired {
+                active.last_activity = Instant::now();
+            }
             if is_unpaired_allowed(packet.ptype.as_str()) {
                 match PairingRequest::from_packet(&packet) {
                     Ok(request) => GateAction::Pair(request),
@@ -936,17 +938,10 @@ impl ManagerState {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        let idle: Vec<DeviceId> = self
-            .active
-            .iter()
-            .filter(|(_, active)| {
-                !active.paired
-                    && now.duration_since(active.last_activity) > self.limits.unpaired_idle_timeout
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in idle {
-            if let Some(active) = self.active.get(&id) {
+        for (id, active) in &self.active {
+            if !active.paired
+                && now.duration_since(active.last_activity) > self.limits.unpaired_idle_timeout
+            {
                 info!(%id, "closing an idle unpaired link");
                 active.close("unpaired idle timeout");
             }
@@ -988,6 +983,12 @@ impl ManagerState {
     }
 }
 
+/// Maximum outbound packets coalesced into one TLS write + flush.
+const MAX_OUTBOUND_BATCH_PACKETS: usize = 32;
+
+/// Soft byte cap for one coalesced outbound packet batch.
+const MAX_OUTBOUND_BATCH_BYTES: usize = 16 * 1024;
+
 async fn run_link(
     device_id: Arc<DeviceId>,
     generation: u64,
@@ -998,6 +999,7 @@ async fn run_link(
     messages: mpsc::Sender<ManagerMessage>,
 ) {
     let mut outbound_open = true;
+    let mut batch: Vec<Packet> = Vec::with_capacity(MAX_OUTBOUND_BATCH_PACKETS);
     let reason = loop {
         tokio::select! {
             packet = reader.recv() => {
@@ -1019,7 +1021,31 @@ async fn run_link(
             packet = outbound.recv(), if outbound_open => {
                 match packet {
                     Some(packet) => {
-                        if let Err(error) = writer.send(&packet).await {
+                        batch.clear();
+                        let mut est_bytes = 64 + packet.ptype.len() + packet.body.len().saturating_mul(32);
+                        batch.push(packet);
+                        while batch.len() < MAX_OUTBOUND_BATCH_PACKETS
+                            && est_bytes < MAX_OUTBOUND_BATCH_BYTES
+                        {
+                            match outbound.try_recv() {
+                                Ok(next) => {
+                                    est_bytes += 64 + next.ptype.len() + next.body.len().saturating_mul(32);
+                                    batch.push(next);
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    outbound_open = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let send_res = if batch.len() == 1 {
+                            writer.send(&batch[0]).await
+                        } else {
+                            writer.send_batch(&batch).await
+                        };
+                        batch.clear();
+                        if let Err(error) = send_res {
                             break format!("write: {error}");
                         }
                     }

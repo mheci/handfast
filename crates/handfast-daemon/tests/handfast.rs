@@ -520,7 +520,7 @@ fn wait_for_log(log: &Path, needle: &str, daemon: &mut std::process::Child) {
 
 fn free_tcp_port() -> u16 {
     for port in handfast_proto::MIN_TCP_PORT..=handfast_proto::MAX_TCP_PORT {
-        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }

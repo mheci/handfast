@@ -6,7 +6,7 @@
 //! and volume requests back. It never touches a local media adapter: the phone
 //! owns the players, and the desktop only needs to remember what it was told.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,8 +15,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput, RemotePlayerTelemetry,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Longest accepted player name, in bytes.
@@ -194,27 +195,57 @@ enum Outgoing {
 impl Outgoing {
     /// Render the request as a `kdeconnect.mpris.request` packet.
     fn packet(&self) -> Result<Packet, PluginError> {
-        let body = match self {
-            Self::PlayerList => json!({ "requestPlayerList": true }),
-            Self::NowPlaying { player } => json!({
-                "player": player,
-                "requestNowPlaying": true,
-                "requestVolume": true,
-            }),
-            Self::Action { player, action } => json!({ "player": player, "action": action }),
-            Self::Volume { player, volume } => json!({ "player": player, "setVolume": volume }),
-            Self::Seek { player, offset_ms } => json!({ "player": player, "Seek": offset_ms }),
+        match self {
+            Self::PlayerList => {
+                helpers::packet_bool(types::MPRIS_REQUEST, "requestPlayerList", true)
+            }
+            Self::NowPlaying { player } => {
+                let mut body = Map::with_capacity(3);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("requestNowPlaying".to_string(), Value::Bool(true));
+                body.insert("requestVolume".to_string(), Value::Bool(true));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
+            Self::Action { player, action } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("action".to_string(), Value::String(action.clone()));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
+            Self::Volume { player, volume } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("setVolume".to_string(), Value::from(*volume));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
+            Self::Seek { player, offset_ms } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("Seek".to_string(), Value::from(*offset_ms));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
             Self::SetPosition {
                 player,
                 position_ms,
-            } => json!({ "player": player, "SetPosition": position_ms }),
-            Self::LoopStatus { player, status } => {
-                json!({ "player": player, "loopStatus": status })
+            } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("SetPosition".to_string(), Value::from(*position_ms));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
             }
-            Self::Shuffle { player, shuffle } => json!({ "player": player, "shuffle": shuffle }),
-        };
-        Packet::new(types::MPRIS_REQUEST, body)
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+            Self::LoopStatus { player, status } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("loopStatus".to_string(), Value::String(status.clone()));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
+            Self::Shuffle { player, shuffle } => {
+                let mut body = Map::with_capacity(2);
+                body.insert("player".to_string(), Value::String(player.clone()));
+                body.insert("shuffle".to_string(), Value::Bool(*shuffle));
+                helpers::packet_from_map(types::MPRIS_REQUEST, body)
+            }
+        }
     }
 }
 
@@ -428,16 +459,20 @@ impl MprisRemotePlugin {
     fn apply(&mut self, packet: &Packet) -> PluginOutput {
         let mut output = PluginOutput::new();
         if let Some(list) = packet.body.get("playerList").and_then(Value::as_array) {
-            let mut announced = BTreeSet::new();
+            let mut announced: HashSet<&str> = HashSet::with_capacity(list.len().min(MAX_PLAYERS));
             for name in list.iter().filter_map(Value::as_str) {
                 if valid_player(name).is_err() || announced.len() >= MAX_PLAYERS {
                     continue;
                 }
-                self.players.entry(name.to_string()).or_default();
-                announced.insert(name.to_string());
+                if !self.players.contains_key(name) {
+                    self.players
+                        .insert(name.to_string(), RemotePlayer::default());
+                }
+                announced.insert(name);
             }
             // A player list is authoritative: players missing from it are gone.
-            self.players.retain(|name, _| announced.contains(name));
+            self.players
+                .retain(|name, _| announced.contains(name.as_str()));
             output = output.with_event(PluginEvent::Log {
                 level: LogLevel::Info,
                 message: format!("phone reports {} players", announced.len()),
@@ -456,38 +491,18 @@ impl MprisRemotePlugin {
                     message: format!("mpris player cache limit of {MAX_PLAYERS} reached"),
                 });
             }
-            self.players
-                .entry(name.to_string())
-                .or_default()
-                .merge(&packet.body);
+            if let Some(player) = self.players.get_mut(name) {
+                player.merge(&packet.body);
+            } else {
+                let mut player = RemotePlayer::default();
+                player.merge(&packet.body);
+                self.players.insert(name.to_string(), player);
+            }
         }
         output
     }
-}
 
-#[async_trait]
-impl Plugin for MprisRemotePlugin {
-    fn meta(&self) -> &'static PluginMeta {
-        &roster::MPRISREMOTE
-    }
-
-    fn has_tick_work(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    fn next_tick_interval(&self) -> Option<Duration> {
-        if self.pending.is_empty() {
-            None
-        } else {
-            Some(Duration::ZERO)
-        }
-    }
-
-    fn has_telemetry(&self) -> bool {
-        true
-    }
-
-    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+    fn handle_tick(&mut self) -> Result<PluginOutput, PluginError> {
         if self.pending.is_empty() {
             return Ok(PluginOutput::new());
         }
@@ -498,55 +513,14 @@ impl Plugin for MprisRemotePlugin {
         Ok(output)
     }
 
-    async fn on_packet(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        packet: &Packet,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
         if packet.ptype != types::MPRIS {
-            return Ok(PluginOutput::new());
+            return PluginOutput::new();
         }
-        Ok(self.apply(packet))
+        self.apply(packet)
     }
 
-    async fn on_disconnect(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-    ) -> Result<PluginOutput, PluginError> {
-        self.players.clear();
-        self.pending.clear();
-        Ok(PluginOutput::new())
-    }
-
-    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
-        telemetry.players = self
-            .players
-            .iter()
-            .map(|(name, player)| RemotePlayerTelemetry {
-                player: name.clone(),
-                title: player.title.clone(),
-                artist: player.artist.clone(),
-                album: player.album.clone(),
-                is_playing: player.playing,
-                pos_ms: player.position_ms,
-                length_ms: player.length_ms,
-                volume: player.volume,
-                can_play: player.can_play,
-                can_pause: player.can_pause,
-                can_go_next: player.can_go_next,
-                can_go_previous: player.can_go_previous,
-                can_seek: player.can_seek,
-                loop_status: player.loop_status.clone(),
-                shuffle: player.shuffle,
-            })
-            .collect();
-    }
-
-    async fn on_action(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        action: &PluginAction,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
         let outgoing = match action {
             PluginAction::MprisListPlayers => Outgoing::PlayerList,
             PluginAction::MprisRequestNowPlaying { player } => {
@@ -630,6 +604,105 @@ impl Plugin for MprisRemotePlugin {
     }
 }
 
+#[async_trait]
+impl Plugin for MprisRemotePlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &roster::MPRISREMOTE
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_tick())
+    }
+
+    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+        self.handle_tick()
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
+    async fn on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Result<PluginOutput, PluginError> {
+        Ok(self.handle_packet(packet))
+    }
+
+    async fn on_disconnect(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.players.clear();
+        self.pending.clear();
+        Ok(PluginOutput::new())
+    }
+
+    fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        telemetry.players = self
+            .players
+            .iter()
+            .map(|(name, player)| RemotePlayerTelemetry {
+                player: name.clone(),
+                title: player.title.clone(),
+                artist: player.artist.clone(),
+                album: player.album.clone(),
+                is_playing: player.playing,
+                pos_ms: player.position_ms,
+                length_ms: player.length_ms,
+                volume: player.volume,
+                can_play: player.can_play,
+                can_pause: player.can_pause,
+                can_go_next: player.can_go_next,
+                can_go_previous: player.can_go_previous,
+                can_seek: player.can_seek,
+                loop_status: player.loop_status.clone(),
+                shuffle: player.shuffle,
+            })
+            .collect();
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        self.handle_action(action)
+    }
+}
+
 /// Builds MPRIS remote plugin instances.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MprisRemoteFactory;
@@ -650,6 +723,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

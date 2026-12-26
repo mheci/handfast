@@ -21,7 +21,7 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -132,9 +132,12 @@ impl SendNotificationsPlugin {
     fn packet(&mut self, device_id: &str, notification: &OutgoingNotification) -> Option<Packet> {
         let id = format!("{device_id}|{}", self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let mut body = Map::new();
+        let mut body = Map::with_capacity(7);
         body.insert("id".to_string(), Value::String(id));
-        body.insert("appName".to_string(), json!(notification.app_name));
+        body.insert(
+            "appName".to_string(),
+            Value::String(notification.app_name.clone()),
+        );
         let mut ticker = notification.title.clone();
         if let Some(text) = &notification.text {
             if !text.is_empty() {
@@ -142,16 +145,62 @@ impl SendNotificationsPlugin {
                 ticker.push_str(text);
             }
         }
-        body.insert("ticker".to_string(), json!(ticker));
-        body.insert("isClearable".to_string(), json!(notification.is_clearable));
-        body.insert("title".to_string(), json!(notification.title));
-        body.insert("silent".to_string(), json!(false));
+        body.insert("ticker".to_string(), Value::String(ticker));
+        body.insert(
+            "isClearable".to_string(),
+            Value::Bool(notification.is_clearable),
+        );
+        body.insert(
+            "title".to_string(),
+            Value::String(notification.title.clone()),
+        );
+        body.insert("silent".to_string(), Value::Bool(false));
         if let Some(text) = &notification.text {
             if !text.is_empty() {
-                body.insert("text".to_string(), json!(text));
+                body.insert("text".to_string(), Value::String(text.clone()));
             }
         }
-        Packet::new(types::NOTIFICATION, Value::Object(body)).ok()
+        Packet::from_map(types::NOTIFICATION, body).ok()
+    }
+
+    fn handle_tick(&mut self, ctx: &PluginContext<'_>) -> PluginOutput {
+        let filtered = std::mem::take(&mut self.filtered);
+        let mut output = PluginOutput::new();
+        if filtered > 0 {
+            output = output.with_event(PluginEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "dropped {filtered} notification(s) not named in the \
+                     sendnotifications allowlist"
+                ),
+            });
+        }
+        if self.pending.is_empty() {
+            return output;
+        }
+        let notifications = std::mem::take(&mut self.pending);
+        let device_id = ctx.device.id.to_string();
+        for notification in &notifications {
+            if let Some(packet) = self.packet(&device_id, notification) {
+                output.packets.push(packet);
+            }
+        }
+        output
+    }
+
+    fn handle_packet(packet: &Packet) -> PluginOutput {
+        if packet.ptype != types::NOTIFICATION_REQUEST {
+            return PluginOutput::new();
+        }
+        // The phone asks the desktop to resend its active list. Handfast has no
+        // persistent view of what it forwarded, so it answers with a note
+        // rather than pretending to have one.
+        PluginOutput::new().with_event(PluginEvent::Log {
+            level: LogLevel::Info,
+            message: "peer requested the notification list; Handfast forwards live \
+                      notifications only"
+                .to_string(),
+        })
     }
 }
 
@@ -177,29 +226,23 @@ impl Plugin for SendNotificationsPlugin {
         false
     }
 
+    fn try_on_tick(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick(ctx)))
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        let filtered = std::mem::take(&mut self.filtered);
-        let mut output = PluginOutput::new();
-        if filtered > 0 {
-            output = output.with_event(PluginEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "dropped {filtered} notification(s) not named in the \
-                     sendnotifications allowlist"
-                ),
-            });
-        }
-        if self.pending.is_empty() {
-            return Ok(output);
-        }
-        let notifications = std::mem::take(&mut self.pending);
-        let device_id = ctx.device.id.to_string();
-        for notification in &notifications {
-            if let Some(packet) = self.packet(&device_id, notification) {
-                output.packets.push(packet);
-            }
-        }
-        Ok(output)
+        Ok(self.handle_tick(ctx))
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(Self::handle_packet(packet)))
     }
 
     async fn on_packet(
@@ -207,18 +250,7 @@ impl Plugin for SendNotificationsPlugin {
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        if packet.ptype != types::NOTIFICATION_REQUEST {
-            return Ok(PluginOutput::new());
-        }
-        // The phone asks the desktop to resend its active list. Handfast has no
-        // persistent view of what it forwarded, so it answers with a note
-        // rather than pretending to have one.
-        Ok(PluginOutput::new().with_event(PluginEvent::Log {
-            level: LogLevel::Info,
-            message: "peer requested the notification list; Handfast forwards live \
-                      notifications only"
-                .to_string(),
-        }))
+        Ok(Self::handle_packet(packet))
     }
 }
 
@@ -242,6 +274,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

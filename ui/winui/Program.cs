@@ -12,6 +12,11 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (LaunchOptions.ShouldDispatchToCli(args))
+        {
+            return HandfastBridge.RunCliMain();
+        }
+
         LaunchOptions.Current = LaunchOptions.Parse(args);
 
 #if SMOKE_VIEWS

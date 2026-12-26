@@ -167,8 +167,9 @@ fn encode_dib_frame(image: &RgbaImage) -> Vec<u8> {
     }
 
     // AND mask: bottom-up 1-bpp (1 = transparent, 0 = opaque)
+    let mut mask_row = vec![0u8; and_stride];
     for row in (0..h).rev() {
-        let mut mask_row = vec![0u8; and_stride];
+        mask_row.fill(0);
         let row_start = row * w * 4;
         for col in 0..w {
             let a = image.rgba[row_start + col * 4 + 3];
@@ -211,48 +212,55 @@ fn sample_emblem(nx: f32, ny: f32, aa: f32, badge: Option<BadgeSpec>) -> [f32; 4
     }
 
     // 2. Twin rotational-symmetric bright flame ribbons curving around the core.
-    let left_ribbon_d = sd_flame_ribbon(nx, ny);
-    let right_ribbon_d = sd_flame_ribbon(-nx, -ny);
-
-    let left_cov = smoothstep(aa, -aa, left_ribbon_d);
-    if left_cov > 0.0 {
-        let rgb = flame_ribbon_color(nx, ny);
-        color = blend_over(color, [rgb[0], rgb[1], rgb[2], left_cov]);
+    if (-0.54..=0.16).contains(&nx) && (-0.76..=0.56).contains(&ny) {
+        let left_ribbon_d = sd_flame_ribbon(nx, ny);
+        let left_cov = smoothstep(aa, -aa, left_ribbon_d);
+        if left_cov > 0.0 {
+            let rgb = flame_ribbon_color(nx, ny);
+            color = blend_over(color, [rgb[0], rgb[1], rgb[2], left_cov]);
+        }
     }
 
-    let right_cov = smoothstep(aa, -aa, right_ribbon_d);
-    if right_cov > 0.0 {
-        let rgb = flame_ribbon_color(-nx, -ny);
-        color = blend_over(color, [rgb[0], rgb[1], rgb[2], right_cov]);
+    if (-0.54..=0.16).contains(&(-nx)) && (-0.76..=0.56).contains(&(-ny)) {
+        let right_ribbon_d = sd_flame_ribbon(-nx, -ny);
+        let right_cov = smoothstep(aa, -aa, right_ribbon_d);
+        if right_cov > 0.0 {
+            let rgb = flame_ribbon_color(-nx, -ny);
+            color = blend_over(color, [rgb[0], rgb[1], rgb[2], right_cov]);
+        }
     }
 
     // 3. Radiant central 4-point solar spark.
-    let spark_d = sd_four_point_spark(nx, ny, 0.23);
-    let spark_cov = smoothstep(aa, -aa, spark_d);
-    if spark_cov > 0.0 {
-        let core_t = (nx.hypot(ny) / 0.23).clamp(0.0, 1.0);
-        let r = lerp(1.00, 1.00, core_t);
-        let g = lerp(0.98, 0.62, core_t * core_t);
-        let b = lerp(0.84, 0.10, core_t);
-        color = blend_over(color, [r, g, b, spark_cov]);
+    if nx.abs() <= 0.30 && ny.abs() <= 0.30 {
+        let spark_d = sd_four_point_spark(nx, ny, 0.23);
+        let spark_cov = smoothstep(aa, -aa, spark_d);
+        if spark_cov > 0.0 {
+            let core_t = (nx.hypot(ny) / 0.23).clamp(0.0, 1.0);
+            let r = lerp(1.00, 1.00, core_t);
+            let g = lerp(0.98, 0.62, core_t * core_t);
+            let b = lerp(0.84, 0.10, core_t);
+            color = blend_over(color, [r, g, b, spark_cov]);
+        }
     }
 
     // 4. Optional bottom-right tray status badge with dark contrast cutout ring.
     if let Some(spec) = badge {
         let bx = nx - 0.56;
         let by = ny - 0.56;
-        let bd = bx.hypot(by);
-        let cutout_cov = smoothstep(aa, -aa, bd - 0.41);
-        if cutout_cov > 0.0 {
-            color = blend_over(color, [0.06, 0.045, 0.04, cutout_cov]);
-        }
-        let dot_cov = smoothstep(aa, -aa, bd - 0.31);
-        if dot_cov > 0.0 {
-            let dot_t = ((by + 0.31) / 0.62).clamp(0.0, 1.0);
-            let r = lerp(spec.highlight[0] as f32, spec.fill[0] as f32, dot_t) / 255.0;
-            let g = lerp(spec.highlight[1] as f32, spec.fill[1] as f32, dot_t) / 255.0;
-            let b = lerp(spec.highlight[2] as f32, spec.fill[2] as f32, dot_t) / 255.0;
-            color = blend_over(color, [r, g, b, dot_cov]);
+        if bx.abs() <= 0.48 && by.abs() <= 0.48 {
+            let bd = bx.hypot(by);
+            let cutout_cov = smoothstep(aa, -aa, bd - 0.41);
+            if cutout_cov > 0.0 {
+                color = blend_over(color, [0.06, 0.045, 0.04, cutout_cov]);
+            }
+            let dot_cov = smoothstep(aa, -aa, bd - 0.31);
+            if dot_cov > 0.0 {
+                let dot_t = ((by + 0.31) / 0.62).clamp(0.0, 1.0);
+                let r = lerp(spec.highlight[0] as f32, spec.fill[0] as f32, dot_t) / 255.0;
+                let g = lerp(spec.highlight[1] as f32, spec.fill[1] as f32, dot_t) / 255.0;
+                let b = lerp(spec.highlight[2] as f32, spec.fill[2] as f32, dot_t) / 255.0;
+                color = blend_over(color, [r, g, b, dot_cov]);
+            }
         }
     }
 

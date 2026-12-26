@@ -22,8 +22,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Longest accepted phone number, in bytes.
@@ -75,19 +76,19 @@ impl MmTelephonyEvent {
         Ok(())
     }
 
-    fn to_body(&self) -> Value {
-        let mut body = Map::new();
-        body.insert("event".to_string(), json!(self.event));
+    fn to_map(&self) -> Map<String, Value> {
+        let mut body = Map::with_capacity(4);
+        body.insert("event".to_string(), Value::String(self.event.clone()));
         if let Some(number) = &self.phone_number {
-            body.insert("phoneNumber".to_string(), json!(number));
+            body.insert("phoneNumber".to_string(), Value::String(number.clone()));
         }
         if let Some(name) = &self.contact_name {
-            body.insert("contactName".to_string(), json!(name));
+            body.insert("contactName".to_string(), Value::String(name.clone()));
         }
         if self.is_cancel {
-            body.insert("isCancel".to_string(), json!(true));
+            body.insert("isCancel".to_string(), Value::Bool(true));
         }
-        Value::Object(body)
+        body
     }
 }
 
@@ -100,6 +101,8 @@ pub struct MmTelephonyPlugin {
     mute_available: bool,
     /// Telephony adapter is present.
     available: bool,
+    /// Latched when the host lacks a desktop telephony adapter so idle ticks stop.
+    adapter_missing: bool,
 }
 
 impl MmTelephonyPlugin {
@@ -110,6 +113,7 @@ impl MmTelephonyPlugin {
             pending: Vec::new(),
             mute_available: false,
             available: false,
+            adapter_missing: false,
         }
     }
 
@@ -136,6 +140,42 @@ impl MmTelephonyPlugin {
     pub fn events(&self) -> &[MmTelephonyEvent] {
         &self.pending
     }
+
+    fn drain_pending(&mut self, mut output: PluginOutput) -> Result<PluginOutput, PluginError> {
+        for event in std::mem::take(&mut self.pending) {
+            output =
+                output.with_packet(helpers::packet_from_map(types::TELEPHONY, event.to_map())?);
+        }
+        Ok(output)
+    }
+
+    fn handle_packet(&self, packet: &Packet) -> PluginOutput {
+        match packet.ptype.as_str() {
+            // The phone asks us to silence the ringer.
+            types::TELEPHONY_REQUEST_MUTE => PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: if self.mute_available {
+                    "peer asked to mute the call; this backend cannot mute".to_string()
+                } else {
+                    "peer asked to mute the call but no telephony backend is active".to_string()
+                },
+            }),
+            // The phone reports its own call state. Handfast is the desktop
+            // side, so this is informational only.
+            types::TELEPHONY => PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "peer telephony event: {}",
+                    packet
+                        .body
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                ),
+            }),
+            _ => PluginOutput::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -144,13 +184,29 @@ impl Plugin for MmTelephonyPlugin {
         &roster::MMTELEPHONY
     }
 
+    async fn on_connect(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Result<PluginOutput, PluginError> {
+        if ctx.desktop.telephony.is_none() {
+            self.adapter_missing = true;
+            self.available = false;
+        } else {
+            self.adapter_missing = false;
+            self.available = true;
+        }
+        Ok(PluginOutput::new())
+    }
+
     fn has_tick_work(&self) -> bool {
-        true
+        !self.pending.is_empty() || !self.adapter_missing
     }
 
     fn next_tick_interval(&self) -> Option<std::time::Duration> {
         if !self.pending.is_empty() {
             Some(std::time::Duration::ZERO)
+        } else if self.adapter_missing {
+            None
         } else {
             Some(std::time::Duration::from_secs(2))
         }
@@ -158,6 +214,41 @@ impl Plugin for MmTelephonyPlugin {
 
     fn has_telemetry(&self) -> bool {
         false
+    }
+
+    fn try_on_tick(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        let Some(telephony) = ctx.desktop.telephony.as_ref() else {
+            self.adapter_missing = true;
+            self.available = false;
+            return Some(self.drain_pending(PluginOutput::new()));
+        };
+        let events = match telephony.try_poll()? {
+            Ok(events) => events,
+            Err(error) => {
+                let output = PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: format!("telephony poll failed: {error}"),
+                });
+                return Some(self.drain_pending(output));
+            }
+        };
+        self.available = true;
+        self.adapter_missing = false;
+        for event in events {
+            let reported = MmTelephonyEvent {
+                event: event.event,
+                phone_number: event.phone_number,
+                contact_name: event.contact_name,
+                is_cancel: event.is_cancel,
+            };
+            if reported.validate().is_ok() {
+                self.pending.push(reported);
+            }
+        }
+        Some(self.drain_pending(PluginOutput::new()))
     }
 
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
@@ -168,6 +259,7 @@ impl Plugin for MmTelephonyPlugin {
         // requirement-gated rather than erroring here.
         if let Some(telephony) = &ctx.desktop.telephony {
             self.available = true;
+            self.adapter_missing = false;
             match telephony.poll().await {
                 Ok(events) => {
                     for event in events {
@@ -191,15 +283,20 @@ impl Plugin for MmTelephonyPlugin {
                     });
                 }
             }
+        } else {
+            self.adapter_missing = true;
+            self.available = false;
         }
 
-        for event in std::mem::take(&mut self.pending) {
-            output = output.with_packet(
-                Packet::new(types::TELEPHONY, event.to_body())
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?,
-            );
-        }
-        Ok(output)
+        self.drain_pending(output)
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
     }
 
     async fn on_packet(
@@ -207,31 +304,7 @@ impl Plugin for MmTelephonyPlugin {
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        match packet.ptype.as_str() {
-            // The phone asks us to silence the ringer.
-            types::TELEPHONY_REQUEST_MUTE => Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Warn,
-                message: if self.mute_available {
-                    "peer asked to mute the call; this backend cannot mute".to_string()
-                } else {
-                    "peer asked to mute the call but no telephony backend is active".to_string()
-                },
-            })),
-            // The phone reports its own call state. Handfast is the desktop
-            // side, so this is informational only.
-            types::TELEPHONY => Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "peer telephony event: {}",
-                    packet
-                        .body
-                        .get("event")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                ),
-            })),
-            _ => Ok(PluginOutput::new()),
-        }
+        Ok(self.handle_packet(packet))
     }
 }
 
@@ -255,6 +328,7 @@ mod tests {
     use handfast_desktop::{CallEvent, MockDesktop};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

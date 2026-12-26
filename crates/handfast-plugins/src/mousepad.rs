@@ -7,8 +7,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 const SPECIAL_KEY_MAX: u8 = 32;
@@ -152,12 +153,7 @@ fn parse(packet: &Packet) -> Result<Action, &'static str> {
     let special = special_key(body)?;
     let key = match body.get("key") {
         None => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or("mousepad key is not a string")?
-                .to_string(),
-        ),
+        Some(value) => Some(value.as_str().ok_or("mousepad key is not a string")?),
     };
     let ack = bool_field(body, "sendAck")?.unwrap_or(false);
 
@@ -169,7 +165,10 @@ fn parse(packet: &Packet) -> Result<Action, &'static str> {
     }
     if let Some(text) = key.filter(|text| !text.is_empty()) {
         return Ok(Action::Key {
-            event: KeyEvent::Text { text, modifiers },
+            event: KeyEvent::Text {
+                text: text.to_string(),
+                modifiers,
+            },
             ack,
         });
     }
@@ -183,17 +182,17 @@ fn parse(packet: &Packet) -> Result<Action, &'static str> {
 }
 
 fn echo_packet(event: &KeyEvent) -> Result<Packet, PluginError> {
-    let mut body = Map::new();
+    let mut body = Map::with_capacity(7);
     body.insert("isAck".to_string(), Value::Bool(true));
     let modifiers = match event {
         KeyEvent::Text { text, modifiers } => {
             body.insert("key".to_string(), Value::String(text.clone()));
-            body.insert("specialKey".to_string(), json!(0));
+            body.insert("specialKey".to_string(), Value::from(0u8));
             modifiers
         }
         KeyEvent::Special { code, modifiers } => {
             body.insert("key".to_string(), Value::String(String::new()));
-            body.insert("specialKey".to_string(), json!(code));
+            body.insert("specialKey".to_string(), Value::from(*code));
             modifiers
         }
     };
@@ -201,8 +200,7 @@ fn echo_packet(event: &KeyEvent) -> Result<Packet, PluginError> {
     body.insert("ctrl".to_string(), Value::Bool(modifiers.ctrl));
     body.insert("shift".to_string(), Value::Bool(modifiers.shift));
     body.insert("super".to_string(), Value::Bool(modifiers.sup));
-    Packet::new(types::MOUSEPAD_ECHO, Value::Object(body))
-        .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    helpers::packet_from_map(types::MOUSEPAD_ECHO, body)
 }
 
 #[async_trait]
@@ -226,9 +224,57 @@ impl Plugin for MousepadPlugin {
         if ctx.desktop.input.is_none() {
             return Ok(warn("input adapter unavailable"));
         }
-        let packet = Packet::new(types::MOUSEPAD_KEYBOARDSTATE, json!({ "state": true }))
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+        let packet = helpers::packet_bool(types::MOUSEPAD_KEYBOARDSTATE, "state", true)?;
         Ok(PluginOutput::new().with_packet(packet))
+    }
+
+    fn try_on_packet(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if packet.ptype != types::MOUSEPAD_REQUEST {
+            return Some(Ok(PluginOutput::new()));
+        }
+        let Some(input) = ctx.desktop.input.as_ref() else {
+            return Some(Ok(match parse(packet) {
+                Ok(_) => warn("input adapter unavailable"),
+                Err(message) => warn(message),
+            }));
+        };
+        if !input.supports_sync() {
+            return None;
+        }
+        let action = match parse(packet) {
+            Ok(action) => action,
+            Err(message) => return Some(Ok(warn(message))),
+        };
+        match action {
+            Action::Pointer(event) => {
+                let res = input.try_pointer(event)?;
+                Some(Ok(match res {
+                    Ok(()) => PluginOutput::new(),
+                    Err(error) => warn(&format!("pointer injection failed: {error}")),
+                }))
+            }
+            Action::Key { event, ack } => {
+                let res = input.try_key(&event)?;
+                let echo = if ack {
+                    match echo_packet(&event) {
+                        Ok(pkt) => Some(pkt),
+                        Err(err) => return Some(Err(err)),
+                    }
+                } else {
+                    None
+                };
+                Some(Ok(match res {
+                    Ok(()) => echo.map_or_else(PluginOutput::new, |pkt| {
+                        PluginOutput::new().with_packet(pkt)
+                    }),
+                    Err(error) => warn(&format!("key injection failed: {error}")),
+                }))
+            }
+        }
     }
 
     async fn on_packet(
@@ -291,6 +337,7 @@ mod tests {
     use handfast_desktop::{Desktop, MockDesktop};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

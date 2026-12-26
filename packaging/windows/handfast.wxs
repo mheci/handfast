@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Per-user install. A per-machine install puts the exe in Program Files, which
-  the user cannot write, so `handfast update apply` would need elevation on every
-  update.
+  Per-user single-binary install. A per-machine install puts the exe in Program
+  Files, which the user cannot write, so `handfast update apply` would need
+  elevation on every update.
 
-  The UpgradeCode is the 0.2.0 one, so 0.3.0 and later upgrade in place. Windows
-  Installer cannot upgrade the 0.2.0 per-machine install from a per-user package
-  without elevation, so 0.2.0 must be uninstalled once by hand. See
-  docs/RELEASING.md.
+  The UpgradeCode is the 0.2.0 one, so 0.3.0 and later upgrade in place. All
+  Windows modes (WinUI 3 desktop app, tray icon, background daemon, and CLI)
+  run from ONE unified `[INSTALLFOLDER]Handfast.exe` binary so Windows Defender
+  Firewall only ever sees one executable identity.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
@@ -39,7 +39,8 @@
     <Property Id="ENABLE_AUTOSTART" Value="1" Secure="yes" />
 
     <!-- CloseApplication's parents are Product, Fragment and Module, not
-         Component. It sends WM_CLOSE so an upgrade can replace running exes. -->
+         Component. It sends WM_CLOSE so an upgrade can replace running exes
+         (including legacy 0.2.x Handfast.WinUI.exe). -->
     <util:CloseApplication Id="CloseHandfast" Target="handfast.exe"
                            CloseMessage="yes" PromptToContinue="no" RebootPrompt="no" />
     <util:CloseApplication Id="CloseHandfastWinUI" Target="Handfast.WinUI.exe"
@@ -49,7 +50,7 @@
          flashing any console window) before replacing or removing files,
          register autostart without spawning a pipe-inheriting child inside
          WixQuietExec64 when ENABLE_AUTOSTART="1", remove autostart only on a
-         real uninstall (not during a major upgrade), and launch the pure-GUI
+         real uninstall (not during a major upgrade), and launch the unified
          WinUI 3 tray app asynchronously after InstallFinalize so it starts
          the background daemon silently without blocking msiexec. -->
     <SetProperty Id="ServiceStop" Value="&quot;[#HandfastExe]&quot; service stop"
@@ -67,8 +68,8 @@
     <CustomAction Id="ServiceInstall" BinaryKey="WixCA" DllEntry="WixQuietExec64"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
-    <CustomAction Id="LaunchHandfast" Directory="WINUIDIR"
-                  ExeCommand="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
+    <CustomAction Id="LaunchHandfast" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Handfast.exe&quot; --minimized"
                   Execute="immediate" Return="asyncNoWait" />
 
     <InstallExecuteSequence>
@@ -87,9 +88,7 @@
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="Handfast">
-          <Directory Id="WINUIDIR" Name="winui" />
-        </Directory>
+        <Directory Id="INSTALLFOLDER" Name="Handfast" />
       </Directory>
       <Directory Id="ProgramMenuFolder" />
     </Directory>
@@ -100,7 +99,6 @@
         <File Id="HandfastDaemonDll" Source="$(var.DllPath)" />
         <File Id="ThirdPartyNotices" Source="$(var.NoticesPath)" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
-        <RemoveFolder Id="RemoveWinUiDir" Directory="WINUIDIR" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\Handfast" Name="InstallDir"
                        Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       </Component>
@@ -110,7 +108,7 @@
                Guid="B2A5B0A4-6E39-4F6B-9F0C-7A2C8B3D9E41">
       <Shortcut Id="HandfastShortcut" Name="Handfast"
                 Description="Handfast"
-                Target="[WINUIDIR]Handfast.exe" WorkingDirectory="WINUIDIR"
+                Target="[INSTALLFOLDER]Handfast.exe" WorkingDirectory="INSTALLFOLDER"
                 Icon="HandfastIcon.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Handfast" />
       </Shortcut>
@@ -127,7 +125,7 @@
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Handfast"
                      Type="string"
-                     Value="&quot;[WINUIDIR]Handfast.exe&quot; --minimized"
+                     Value="&quot;[INSTALLFOLDER]Handfast.exe&quot; --minimized"
                      KeyPath="yes" />
       <RemoveRegistryValue Root="HKCU"
                            Key="Software\Microsoft\Windows\CurrentVersion\Run"

@@ -16,6 +16,18 @@ pub trait Clipboard: Send + Sync {
 
     /// Replace the clipboard text.
     async fn write_text(&self, text: &str) -> Result<()>;
+
+    /// Fast synchronous check whether the OS clipboard sequence counter is
+    /// unchanged since `*last_seq` (avoiding async boxing and multi-MB text
+    /// clones on idle Windows ticks). Updates `*last_seq` when observed.
+    fn try_is_unchanged(&self, _last_seq: &mut u32) -> bool {
+        false
+    }
+
+    /// Optional synchronous fast path for [`Self::read_text`].
+    fn try_read_text(&self) -> Option<Result<Option<String>>> {
+        None
+    }
 }
 
 /// Desktop notification delivery.
@@ -143,6 +155,12 @@ impl Default for BatteryStatus {
 pub trait Battery: Send + Sync {
     /// Read the current host battery state.
     async fn status(&self) -> Result<BatteryStatus>;
+
+    /// Optional synchronous fast path for [`Self::status`] (e.g. Win32
+    /// `GetSystemPowerStatus`), avoiding async future boxing.
+    fn try_status(&self) -> Option<Result<BatteryStatus>> {
+        None
+    }
 }
 
 /// A fullscreen presentation view for the presenter plugin.
@@ -183,6 +201,23 @@ pub trait Input: Send + Sync {
 
     /// Inject a key press and release.
     async fn key(&self, event: KeyEvent) -> Result<()>;
+
+    /// Whether [`Self::try_pointer`] and [`Self::try_key`] are supported
+    /// synchronously without falling back to the async trait methods.
+    fn supports_sync(&self) -> bool {
+        false
+    }
+
+    /// Optional synchronous fast path for [`Self::pointer`] (e.g. Win32
+    /// `SendInput`), avoiding per-event async future boxing at 60-240 Hz.
+    fn try_pointer(&self, _event: PointerEvent) -> Option<Result<()>> {
+        None
+    }
+
+    /// Optional synchronous fast path for [`Self::key`].
+    fn try_key(&self, _event: &KeyEvent) -> Option<Result<()>> {
+        None
+    }
 
     /// Move the pointer to an absolute position, expressed as a fraction of
     /// the screen in 0.0-1.0.
@@ -243,6 +278,11 @@ pub trait Telephony: Send + Sync {
     /// Polled once per plugin tick rather than pushed, so the backend never
     /// has to hold a reference into the plugin.
     async fn poll(&self) -> Result<Vec<CallEvent>>;
+
+    /// Optional synchronous fast path for [`Self::poll`].
+    fn try_poll(&self) -> Option<Result<Vec<CallEvent>>> {
+        None
+    }
 }
 
 /// Address book storage.

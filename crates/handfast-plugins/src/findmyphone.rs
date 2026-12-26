@@ -16,6 +16,7 @@ use handfast_runtime::{
     PluginOutput,
 };
 
+use crate::helpers;
 use crate::roster;
 
 /// Requests the peer ring itself.
@@ -46,12 +47,51 @@ impl FindMyPhonePlugin {
     pub const fn pending(&self) -> usize {
         self.pending
     }
+
+    fn handle_tick(&mut self) -> Result<PluginOutput, PluginError> {
+        if self.pending == 0 {
+            return Ok(PluginOutput::new());
+        }
+        let rings = self.pending;
+        self.pending = 0;
+        let mut output = PluginOutput::new();
+        for _ in 0..rings {
+            output = output.with_packet(helpers::packet_empty(types::FINDMYPHONE_REQUEST)?);
+        }
+        Ok(output.with_event(PluginEvent::Log {
+            level: handfast_runtime::LogLevel::Info,
+            message: format!("asked the peer to ring {rings} time(s)"),
+        }))
+    }
+
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::FindMyPhone => {
+                let packet = helpers::packet_empty(types::FINDMYPHONE_REQUEST)?;
+                Ok(PluginOutput::new()
+                    .with_packet(packet)
+                    .with_event(PluginEvent::Log {
+                        level: handfast_runtime::LogLevel::Info,
+                        message: "asked the peer to ring 1 time(s)".to_string(),
+                    }))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
 }
 
 #[async_trait]
 impl Plugin for FindMyPhonePlugin {
     fn meta(&self) -> &'static PluginMeta {
         &roster::FINDMYPHONE
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(PluginOutput::new()))
     }
 
     async fn on_packet(
@@ -80,23 +120,23 @@ impl Plugin for FindMyPhonePlugin {
         false
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_tick())
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending == 0 {
-            return Ok(PluginOutput::new());
-        }
-        let rings = self.pending;
-        self.pending = 0;
-        let mut output = PluginOutput::new();
-        for _ in 0..rings {
-            output = output.with_packet(
-                Packet::new(types::FINDMYPHONE_REQUEST, serde_json::json!({}))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?,
-            );
-        }
-        Ok(output.with_event(PluginEvent::Log {
-            level: handfast_runtime::LogLevel::Info,
-            message: format!("asked the peer to ring {rings} time(s)"),
-        }))
+        self.handle_tick()
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
     }
 
     async fn on_action(
@@ -104,19 +144,7 @@ impl Plugin for FindMyPhonePlugin {
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::FindMyPhone => {
-                let packet = Packet::new(types::FINDMYPHONE_REQUEST, serde_json::json!({}))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new()
-                    .with_packet(packet)
-                    .with_event(PluginEvent::Log {
-                        level: handfast_runtime::LogLevel::Info,
-                        message: "asked the peer to ring 1 time(s)".to_string(),
-                    }))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 }
 

@@ -250,7 +250,7 @@ pub fn file_request(file: &ShareFile, port: Option<u16>) -> Result<Packet, Proto
         );
     }
 
-    let mut packet = Packet::new(types::SHARE_REQUEST, Value::Object(body))?;
+    let mut packet = Packet::from_map(types::SHARE_REQUEST, body)?;
     match file.size {
         PayloadSize::Known(0) => {}
         PayloadSize::Known(size) => {

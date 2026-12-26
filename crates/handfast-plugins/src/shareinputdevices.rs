@@ -21,8 +21,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::helpers;
 use crate::roster;
 
 /// Largest accepted pointer delta, in pixels.
@@ -90,7 +91,7 @@ impl ShareInputDevicesPlugin {
     }
 
     fn reply(sharing: bool) -> Option<Packet> {
-        Packet::new(types::SHAREINPUTDEVICES, json!({ "share": sharing })).ok()
+        helpers::packet_bool(types::SHAREINPUTDEVICES, "share", sharing).ok()
     }
 
     /// Convert a mousepad pointer body into a desktop pointer event.
@@ -305,6 +306,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

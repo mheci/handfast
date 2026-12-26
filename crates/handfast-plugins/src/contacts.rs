@@ -30,8 +30,9 @@ use handfast_runtime::{
     ContactSummary, ContactsTelemetry, DeviceTelemetry, LogLevel, Plugin, PluginAction,
     PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Most uids honoured or requested in one batch.
@@ -80,6 +81,19 @@ fn decode_quoted_printable(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const QP_MARKER: &[u8] = b"ENCODING=QUOTED-PRINTABLE";
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    bytes
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Parse display fields (`FN`, fallback `N`, `TEL`, `EMAIL`) from a vCard payload.
 #[must_use]
 pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
@@ -108,8 +122,7 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
             }
         }
         let mut owned = line.to_string();
-        let upper = owned.to_ascii_uppercase();
-        if upper.contains("ENCODING=QUOTED-PRINTABLE") && owned.ends_with('=') {
+        if owned.ends_with('=') && contains_ascii_ignore_case(&owned, QP_MARKER) {
             owned.pop();
             qp_continuation = true;
         }
@@ -128,12 +141,34 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
         let Some((raw_prop, raw_val)) = line.split_once(':') else {
             continue;
         };
-        let prop_upper = raw_prop.to_ascii_uppercase();
-        let is_qp = prop_upper.contains("ENCODING=QUOTED-PRINTABLE");
+        let prop_name = raw_prop
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        let kind = if prop_name.eq_ignore_ascii_case("FN") {
+            0u8
+        } else if prop_name.eq_ignore_ascii_case("N") {
+            1u8
+        } else if prop_name.eq_ignore_ascii_case("TEL") {
+            2u8
+        } else if prop_name.eq_ignore_ascii_case("EMAIL") {
+            3u8
+        } else {
+            continue;
+        };
+        let is_qp = contains_ascii_ignore_case(raw_prop, QP_MARKER);
         let val = if is_qp {
             decode_quoted_printable(raw_val.trim())
         } else {
-            raw_val.trim().replace("\\,", ",").replace("\\;", ";")
+            let trimmed = raw_val.trim();
+            if trimmed.contains('\\') {
+                trimmed.replace("\\,", ",").replace("\\;", ";")
+            } else {
+                trimmed.to_string()
+            }
         };
         if val.is_empty()
             || val.len() > MAX_CONTACT_FIELD_BYTES
@@ -141,18 +176,11 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
         {
             continue;
         }
-        let prop_name = prop_upper
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default();
-        match prop_name {
-            "FN" if fn_name.is_none() => {
+        match kind {
+            0 if fn_name.is_none() => {
                 fn_name = Some(val);
             }
-            "N" if n_fallback.is_none() => {
+            1 if n_fallback.is_none() => {
                 let parts: Vec<&str> = val
                     .split(';')
                     .map(str::trim)
@@ -167,10 +195,10 @@ pub fn parse_vcard_summary(uid: &str, vcard: &str) -> ContactSummary {
                     n_fallback = Some(display);
                 }
             }
-            "TEL" if phones.len() < MAX_CONTACT_ENDPOINTS && !phones.contains(&val) => {
+            2 if phones.len() < MAX_CONTACT_ENDPOINTS && !phones.contains(&val) => {
                 phones.push(val);
             }
-            "EMAIL" if emails.len() < MAX_CONTACT_ENDPOINTS && !emails.contains(&val) => {
+            3 if emails.len() < MAX_CONTACT_ENDPOINTS && !emails.contains(&val) => {
                 emails.push(val);
             }
             _ => {}
@@ -244,8 +272,7 @@ impl ContactsPlugin {
     }
 
     fn build_sync_request() -> Result<Packet, PluginError> {
-        Packet::new(types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS, json!({}))
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+        helpers::packet_empty(types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS)
     }
 
     /// Read the requested uid list out of a request body.
@@ -353,11 +380,13 @@ impl ContactsPlugin {
             ),
         });
         if !needed.is_empty() {
-            let request = Packet::new(
-                types::CONTACTS_REQUEST_VCARDS_BY_UID,
-                json!({ "uids": needed }),
-            )
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+            let mut req_body = Map::with_capacity(1);
+            req_body.insert(
+                "uids".to_string(),
+                Value::Array(needed.into_iter().map(Value::String).collect()),
+            );
+            let request =
+                helpers::packet_from_map(types::CONTACTS_REQUEST_VCARDS_BY_UID, req_body)?;
             output = output.with_packet(request);
         }
         Ok(output)
@@ -450,12 +479,36 @@ impl Plugin for ContactsPlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if !self.sync_queued {
+            return Some(Ok(PluginOutput::new()));
+        }
+        self.sync_queued = false;
+        Some(Self::build_sync_request().map(|packet| PluginOutput::new().with_packet(packet)))
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         if !self.sync_queued {
             return Ok(PluginOutput::new());
         }
         self.sync_queued = false;
         Ok(PluginOutput::new().with_packet(Self::build_sync_request()?))
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(match action {
+            PluginAction::ContactsSync => {
+                Self::build_sync_request().map(|packet| PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        })
     }
 
     async fn on_action(
@@ -468,6 +521,36 @@ impl Plugin for ContactsPlugin {
                 Ok(PluginOutput::new().with_packet(Self::build_sync_request()?))
             }
             _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
+
+    fn try_on_packet(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        match packet.ptype.as_str() {
+            types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS => {
+                Some(self.handle_response_uids(&packet.body))
+            }
+            types::CONTACTS_RESPONSE_VCARDS => Some(Ok(self.handle_response_vcards(&packet.body))),
+            types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS if ctx.desktop.contacts.is_none() => {
+                Some(Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: "peer asked for contacts but no address book is configured"
+                        .to_string(),
+                })))
+            }
+            types::CONTACTS_REQUEST_VCARDS_BY_UID if ctx.desktop.contacts.is_none() => {
+                Some(Ok(PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Warn,
+                    message: "peer asked for vCards but no address book is configured".to_string(),
+                })))
+            }
+            types::CONTACTS_REQUEST_ALL_UIDS_TIMESTAMPS | types::CONTACTS_REQUEST_VCARDS_BY_UID => {
+                None
+            }
+            _ => Some(Ok(PluginOutput::new())),
         }
     }
 
@@ -497,7 +580,7 @@ impl Plugin for ContactsPlugin {
                     }
                 };
                 let mut uids = Vec::new();
-                let mut body = Map::new();
+                let mut body = Map::with_capacity(list.len().min(MAX_SYNCED_CONTACTS) + 1);
                 for (uid, timestamp) in list {
                     if !is_valid_uid(&uid) {
                         continue;
@@ -505,19 +588,16 @@ impl Plugin for ContactsPlugin {
                     if uids.len() >= MAX_SYNCED_CONTACTS {
                         break;
                     }
-                    body.insert(uid.clone(), json!(timestamp));
+                    body.insert(uid.clone(), Value::from(timestamp));
                     uids.push(Value::String(uid));
                 }
                 let count = uids.len();
                 body.insert("uids".to_string(), Value::Array(uids));
                 Ok(PluginOutput::new()
-                    .with_packet(
-                        Packet::new(
-                            types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
-                            Value::Object(body),
-                        )
-                        .map_err(|error| PluginError::InvalidPacket(error.to_string()))?,
-                    )
+                    .with_packet(helpers::packet_from_map(
+                        types::CONTACTS_RESPONSE_UIDS_TIMESTAMPS,
+                        body,
+                    )?)
                     .with_event(PluginEvent::Log {
                         level: LogLevel::Info,
                         message: format!("offered {count} contact(s) to the peer"),
@@ -545,7 +625,7 @@ impl Plugin for ContactsPlugin {
                     }
                 };
                 let mut sent_uids = Vec::with_capacity(records.len());
-                let mut body = Map::new();
+                let mut body = Map::with_capacity(records.len() + 1);
                 for record in records {
                     if !is_valid_uid(&record.uid) {
                         continue;
@@ -556,8 +636,7 @@ impl Plugin for ContactsPlugin {
                 }
                 let batch_count = sent_uids.len();
                 body.insert("uids".to_string(), Value::Array(sent_uids));
-                let packet = Packet::new(types::CONTACTS_RESPONSE_VCARDS, Value::Object(body))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
+                let packet = helpers::packet_from_map(types::CONTACTS_RESPONSE_VCARDS, body)?;
                 Ok(PluginOutput::new()
                     .with_packet(packet)
                     .with_event(PluginEvent::Log {
@@ -619,6 +698,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

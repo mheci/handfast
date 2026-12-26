@@ -947,6 +947,34 @@ async fn run(
     let _ = send_dispatch(&link, &events, &device_id, dispatch).await;
 }
 
+fn packet_may_mutate_telemetry(ptype: &str) -> bool {
+    !matches!(
+        ptype,
+        "kdeconnect.mousepad.request"
+            | "kdeconnect.digitizer.session"
+            | "kdeconnect.digitizer"
+            | "kdeconnect.presenter"
+            | "kdeconnect.ping"
+            | "kdeconnect.findmyphone.request"
+    )
+}
+
+fn action_may_mutate_telemetry(action: &PluginAction) -> bool {
+    !matches!(
+        action,
+        PluginAction::RemoteMove { .. }
+            | PluginAction::RemoteScroll { .. }
+            | PluginAction::RemoteClick { .. }
+            | PluginAction::RemoteKeyPress { .. }
+            | PluginAction::PresenterPointer { .. }
+            | PluginAction::PresenterStop
+            | PluginAction::Ping { .. }
+            | PluginAction::FindMyPhone
+            | PluginAction::ShareText { .. }
+            | PluginAction::ShareUrl { .. }
+    )
+}
+
 async fn handle_input(
     input: SessionInput,
     host: &mut DeviceHost,
@@ -958,8 +986,11 @@ async fn handle_input(
 ) {
     match input {
         SessionInput::Packet(packet) | SessionInput::Share(packet) => {
+            let may_mutate = packet_may_mutate_telemetry(&packet.ptype);
             let dispatch = host.dispatch(&packet).await;
-            telemetry_revision.fetch_add(1, Ordering::Release);
+            if may_mutate || !dispatch.errors.is_empty() {
+                telemetry_revision.fetch_add(1, Ordering::Release);
+            }
             let transfers = send_dispatch(link, events, device_id, dispatch).await;
             if let Some(runner) = runner.as_mut() {
                 runner.enqueue_all(transfers).await;
@@ -974,8 +1005,11 @@ async fn handle_input(
             }
         },
         SessionInput::Action { action, reply } => {
+            let may_mutate = action_may_mutate_telemetry(&action);
             let dispatch = host.act(&action).await;
-            telemetry_revision.fetch_add(1, Ordering::Release);
+            if may_mutate || !dispatch.errors.is_empty() {
+                telemetry_revision.fetch_add(1, Ordering::Release);
+            }
             let error = dispatch.errors.first().map(ToString::to_string);
             let transfers = send_dispatch(link, events, device_id, dispatch).await;
             if let Some(runner) = runner.as_mut() {
@@ -1184,7 +1218,7 @@ mod tests {
 
     fn free_payload_port() -> u16 {
         for port in PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX {
-            if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                 return port;
             }
         }
@@ -1193,7 +1227,7 @@ mod tests {
 
     fn occupied_payload_port() -> (std::net::TcpListener, u16) {
         for port in PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX {
-            if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) {
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
                 return (listener, port);
             }
         }
@@ -2349,8 +2383,8 @@ mod tests {
             matches!(error, TransferError::Net(NetError::LinkClosed)),
             "{error:?}"
         );
-        let rebind =
-            std::net::TcpListener::bind(("0.0.0.0", port)).expect("the payload listener is closed");
+        let rebind = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("the payload listener is closed");
         drop(rebind);
         stop_session(session).await;
     }

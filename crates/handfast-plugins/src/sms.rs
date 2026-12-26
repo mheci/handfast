@@ -17,7 +17,7 @@
 //!
 //! Log events report counts and sizes only — never phone numbers or SMS message text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,8 +28,9 @@ use handfast_runtime::{
     PluginFactory, PluginMeta, PluginOutput, SmsAttachmentTelemetry, SmsConversationSummary,
     SmsMessageItem, SmsTelemetry, Transfer,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Most messages accepted in one reply or retained in cache.
@@ -122,22 +123,22 @@ enum Request {
 
 impl Request {
     fn to_packet(&self) -> Result<Packet, PluginError> {
-        let (ptype, body) = match self {
-            Self::Conversations => (types::SMS_REQUEST_CONVERSATIONS, Value::Object(Map::new())),
+        match self {
+            Self::Conversations => helpers::packet_empty(types::SMS_REQUEST_CONVERSATIONS),
             Self::Conversation {
                 thread_id,
                 range_start_timestamp_ms,
                 number_to_request,
             } => {
-                let mut map = Map::new();
-                map.insert("threadID".to_string(), json!(thread_id));
+                let mut map = Map::with_capacity(3);
+                map.insert("threadID".to_string(), Value::from(*thread_id));
                 if let Some(start_ts) = range_start_timestamp_ms {
-                    map.insert("rangeStartTimestamp".to_string(), json!(start_ts));
+                    map.insert("rangeStartTimestamp".to_string(), Value::from(*start_ts));
                 }
                 if let Some(count) = number_to_request {
-                    map.insert("numberToRequest".to_string(), json!(count));
+                    map.insert("numberToRequest".to_string(), Value::from(*count));
                 }
-                (types::SMS_REQUEST_CONVERSATION, Value::Object(map))
+                helpers::packet_from_map(types::SMS_REQUEST_CONVERSATION, map)
             }
             Self::SendSms {
                 addresses,
@@ -146,30 +147,38 @@ impl Request {
             } => {
                 let addr_objs: Vec<Value> = addresses
                     .iter()
-                    .map(|addr| json!({ "address": addr }))
+                    .map(|addr| {
+                        let mut entry = Map::with_capacity(1);
+                        entry.insert("address".to_string(), Value::String(addr.clone()));
+                        Value::Object(entry)
+                    })
                     .collect();
-                let mut map = Map::new();
-                map.insert("version".to_string(), json!(2));
-                map.insert("sendSms".to_string(), json!(true));
+                let mut map = Map::with_capacity(5);
+                map.insert("version".to_string(), Value::from(2u8));
+                map.insert("sendSms".to_string(), Value::Bool(true));
                 map.insert("addresses".to_string(), Value::Array(addr_objs));
-                map.insert("messageBody".to_string(), json!(message_body));
+                map.insert(
+                    "messageBody".to_string(),
+                    Value::String(message_body.clone()),
+                );
                 if let Some(sub) = sub_id.filter(|&id| id >= 0) {
-                    map.insert("subID".to_string(), json!(sub));
+                    map.insert("subID".to_string(), Value::from(sub));
                 }
-                (types::SMS_REQUEST, Value::Object(map))
+                helpers::packet_from_map(types::SMS_REQUEST, map)
             }
             Self::Attachment {
                 part_id,
                 unique_identifier,
-            } => (
-                types::SMS_REQUEST_ATTACHMENT,
-                json!({
-                    "part_id": part_id,
-                    "unique_identifier": unique_identifier,
-                }),
-            ),
-        };
-        Packet::new(ptype, body).map_err(|error| PluginError::InvalidPacket(error.to_string()))
+            } => {
+                let mut map = Map::with_capacity(2);
+                map.insert("part_id".to_string(), Value::from(*part_id));
+                map.insert(
+                    "unique_identifier".to_string(),
+                    Value::String(unique_identifier.clone()),
+                );
+                helpers::packet_from_map(types::SMS_REQUEST_ATTACHMENT, map)
+            }
+        }
     }
 }
 
@@ -470,6 +479,12 @@ impl SmsPlugin {
         let Some(list) = body.get("messages").and_then(Value::as_array) else {
             return;
         };
+        let mut id_index: HashMap<i64, usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, msg)| msg.id.map(|id| (id, idx)))
+            .collect();
         for entry in list.iter().take(MAX_MESSAGES) {
             let Some(body_text) = entry.get("body").and_then(Value::as_str) else {
                 continue;
@@ -497,13 +512,13 @@ impl SmsPlugin {
                 attachments,
                 attachment_parts,
             };
-            if let Some(index) = self
-                .messages
-                .iter()
-                .position(|known| known.id.is_some() && known.id == message.id)
-            {
+            if let Some(&index) = message.id.and_then(|id| id_index.get(&id)) {
                 self.messages[index] = message;
             } else {
+                let idx = self.messages.len();
+                if let Some(id) = message.id {
+                    id_index.insert(id, idx);
+                }
                 self.messages.push(message);
             }
         }
@@ -534,31 +549,8 @@ impl SmsPlugin {
                 .collect();
         }
     }
-}
 
-#[async_trait]
-impl Plugin for SmsPlugin {
-    fn meta(&self) -> &'static PluginMeta {
-        &roster::SMS
-    }
-
-    fn has_tick_work(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    fn next_tick_interval(&self) -> Option<Duration> {
-        if self.pending.is_empty() {
-            None
-        } else {
-            Some(Duration::ZERO)
-        }
-    }
-
-    fn has_telemetry(&self) -> bool {
-        true
-    }
-
-    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+    fn handle_tick(&mut self) -> Result<PluginOutput, PluginError> {
         if self.pending.is_empty() {
             return Ok(PluginOutput::new());
         }
@@ -569,11 +561,7 @@ impl Plugin for SmsPlugin {
         Ok(output)
     }
 
-    async fn on_action(
-        &mut self,
-        _ctx: &mut PluginContext<'_>,
-        action: &PluginAction,
-    ) -> Result<PluginOutput, PluginError> {
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
         let request = match action {
             PluginAction::SmsRequestConversations => Request::Conversations,
             PluginAction::SmsRequestConversation {
@@ -614,6 +602,117 @@ impl Plugin for SmsPlugin {
             _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
         };
         Ok(PluginOutput::new().with_packet(request.to_packet()?))
+    }
+
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
+        match packet.ptype.as_str() {
+            types::SMS_MESSAGES => {
+                self.replies += 1;
+                let had_explicit_conversations = self.merge_conversations(&packet.body);
+                self.merge_messages(
+                    &packet.body,
+                    !had_explicit_conversations && self.conversations.is_empty(),
+                );
+                PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!(
+                        "phone reported {} conversation(s) and {} message(s)",
+                        self.conversations.len(),
+                        self.messages.len()
+                    ),
+                })
+            }
+            types::SMS_ATTACHMENT_FILE => {
+                self.replies += 1;
+                let filename = packet
+                    .body
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_ATTACHMENT_ID_BYTES)
+                    .and_then(crate::share::sanitize_share_filename);
+                let mut output = PluginOutput::new();
+                if packet.has_payload() {
+                    match packet.payload_offer() {
+                        Ok(offer) => {
+                            let size = offer
+                                .as_ref()
+                                .map_or(PayloadSize::Known(0), |offer| offer.size);
+                            output = output.with_transfer(Transfer::ReceiveFile {
+                                filename,
+                                size,
+                                offer,
+                            });
+                        }
+                        Err(_) => {
+                            return PluginOutput::new().with_event(PluginEvent::Log {
+                                level: LogLevel::Warn,
+                                message: "discarding malformed sms attachment payload offer"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                let size = packet
+                    .payload_size
+                    .or_else(|| packet.body.get("size").and_then(Value::as_i64))
+                    .unwrap_or(0);
+                output.with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("phone offered an attachment of {size} bytes"),
+                })
+            }
+            _ => PluginOutput::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Plugin for SmsPlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &roster::SMS
+    }
+
+    fn has_tick_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_tick_interval(&self) -> Option<Duration> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    fn has_telemetry(&self) -> bool {
+        true
+    }
+
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_tick())
+    }
+
+    async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
+        self.handle_tick()
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
+    async fn on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Result<PluginOutput, PluginError> {
+        self.handle_action(action)
     }
 
     async fn on_disconnect(
@@ -683,69 +782,20 @@ impl Plugin for SmsPlugin {
         };
     }
 
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
     async fn on_packet(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        match packet.ptype.as_str() {
-            types::SMS_MESSAGES => {
-                self.replies += 1;
-                let had_explicit_conversations = self.merge_conversations(&packet.body);
-                self.merge_messages(
-                    &packet.body,
-                    !had_explicit_conversations && self.conversations.is_empty(),
-                );
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!(
-                        "phone reported {} conversation(s) and {} message(s)",
-                        self.conversations.len(),
-                        self.messages.len()
-                    ),
-                }))
-            }
-            types::SMS_ATTACHMENT_FILE => {
-                self.replies += 1;
-                let filename = packet
-                    .body
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= MAX_ATTACHMENT_ID_BYTES)
-                    .and_then(crate::share::sanitize_share_filename);
-                let mut output = PluginOutput::new();
-                if packet.has_payload() {
-                    match packet.payload_offer() {
-                        Ok(offer) => {
-                            let size = offer
-                                .as_ref()
-                                .map_or(PayloadSize::Known(0), |offer| offer.size);
-                            output = output.with_transfer(Transfer::ReceiveFile {
-                                filename,
-                                size,
-                                offer,
-                            });
-                        }
-                        Err(_) => {
-                            return Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                                level: LogLevel::Warn,
-                                message: "discarding malformed sms attachment payload offer"
-                                    .to_string(),
-                            }));
-                        }
-                    }
-                }
-                let size = packet
-                    .payload_size
-                    .or_else(|| packet.body.get("size").and_then(Value::as_i64))
-                    .unwrap_or(0);
-                Ok(output.with_event(PluginEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("phone offered an attachment of {size} bytes"),
-                }))
-            }
-            _ => Ok(PluginOutput::new()),
-        }
+        Ok(self.handle_packet(packet))
     }
 }
 
@@ -769,6 +819,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

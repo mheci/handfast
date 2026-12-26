@@ -1046,6 +1046,9 @@ impl Daemon {
     }
 
     async fn status(&self) -> Result<DaemonStatus, StoreError> {
+        if let Some(store_snap) = self.gui_cache.store_snapshot.as_ref() {
+            return self.build_status_from_records(&store_snap.paired_devices);
+        }
         let records = Arc::clone(&self.store)
             .run_blocking(|store| store.paired_devices())
             .await?;

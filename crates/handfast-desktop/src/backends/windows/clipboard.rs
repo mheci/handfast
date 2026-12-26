@@ -244,6 +244,15 @@ impl WindowsClipboard {
 
 #[async_trait]
 impl Clipboard for WindowsClipboard {
+    fn try_is_unchanged(&self, last_seq: &mut u32) -> bool {
+        let seq = self.sequence_number();
+        if seq != 0 && *last_seq == seq {
+            return true;
+        }
+        *last_seq = seq;
+        false
+    }
+
     async fn read_text(&self) -> Result<Option<String>> {
         let seq_before = self.sequence_number();
         if seq_before != 0 {
@@ -272,15 +281,17 @@ impl Clipboard for WindowsClipboard {
 
     async fn write_text(&self, text: &str) -> Result<()> {
         let owned = text.to_string();
-        let cached = owned.clone();
-        tokio::task::spawn_blocking(move || write_clipboard_text(&owned))
-            .await
-            .map_err(|error| DesktopError::Backend(format!("clipboard write join: {error}")))?
-            .map_err(|error| DesktopError::Backend(format!("Win32 clipboard write: {error}")))?;
+        let owned = tokio::task::spawn_blocking(move || {
+            write_clipboard_text(&owned)?;
+            Ok::<String, io::Error>(owned)
+        })
+        .await
+        .map_err(|error| DesktopError::Backend(format!("clipboard write join: {error}")))?
+        .map_err(|error| DesktopError::Backend(format!("Win32 clipboard write: {error}")))?;
 
         let seq_after = self.sequence_number();
         if let Ok(mut guard) = self.cache.lock() {
-            *guard = (seq_after != 0).then_some((seq_after, Some(cached)));
+            *guard = (seq_after != 0).then_some((seq_after, Some(owned)));
         }
         Ok(())
     }

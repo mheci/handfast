@@ -64,6 +64,14 @@ impl Plugin for ScreensaverInhibitPlugin {
         Ok(PluginOutput::new())
     }
 
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(PluginOutput::new()))
+    }
+
     async fn on_packet(
         &mut self,
         _ctx: &mut PluginContext<'_>,

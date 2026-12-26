@@ -35,7 +35,7 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -97,17 +97,19 @@ pub fn parse_commands(configured: &str) -> Vec<ConfiguredCommand> {
 /// The `commandList` payload: a JSON object rendered as a string, exactly as
 /// upstream's KConfig-backed plugin sends it.
 fn command_list(commands: &[ConfiguredCommand]) -> Result<String, PluginError> {
-    let mut map = Map::new();
+    let mut map = Map::with_capacity(commands.len());
     for command in commands {
-        map.insert(
-            command.key.clone(),
-            json!({
-                "name": command.name,
-                "command": format!("{} {}", command.program, command.args.join(" "))
+        let mut entry = Map::with_capacity(2);
+        entry.insert("name".to_string(), Value::String(command.name.clone()));
+        entry.insert(
+            "command".to_string(),
+            Value::String(
+                format!("{} {}", command.program, command.args.join(" "))
                     .trim()
                     .to_string(),
-            }),
+            ),
         );
+        map.insert(command.key.clone(), Value::Object(entry));
     }
     serde_json::to_string(&Value::Object(map))
         .map_err(|error| PluginError::InvalidPacket(error.to_string()))
@@ -200,38 +202,78 @@ impl RunCommandPlugin {
     }
 
     fn output_packet(id: u64, stdout: Vec<String>, stderr: Vec<String>) -> Option<Packet> {
-        packet(
-            types::RUNCOMMAND_OUTPUT,
-            json!({
-                "commandOutput": true,
-                "stdout": stdout,
-                "stderr": stderr,
-                "id": id,
-            }),
-        )
+        let mut body = Map::with_capacity(4);
+        body.insert("commandOutput".to_string(), Value::Bool(true));
+        body.insert(
+            "stdout".to_string(),
+            Value::Array(stdout.into_iter().map(Value::String).collect()),
+        );
+        body.insert(
+            "stderr".to_string(),
+            Value::Array(stderr.into_iter().map(Value::String).collect()),
+        );
+        body.insert("id".to_string(), Value::from(id));
+        Packet::from_map(types::RUNCOMMAND_OUTPUT, body).ok()
     }
 
     fn finished_packet(id: u64, exit_code: i32) -> Option<Packet> {
-        packet(
-            types::RUNCOMMAND_OUTPUT,
-            json!({
-                "commandFinished": true,
-                "success": exit_code == 0,
-                "exitCode": exit_code,
-                "id": id,
-            }),
-        )
+        let mut body = Map::with_capacity(4);
+        body.insert("commandFinished".to_string(), Value::Bool(true));
+        body.insert("success".to_string(), Value::Bool(exit_code == 0));
+        body.insert("exitCode".to_string(), Value::from(exit_code));
+        body.insert("id".to_string(), Value::from(id));
+        Packet::from_map(types::RUNCOMMAND_OUTPUT, body).ok()
     }
-}
 
-/// Build a packet, or `None` when the type or body is unusable.
-///
-/// Every packet built here has a constant type and an object body, so `None`
-/// is unreachable in practice. It is still returned rather than unwrapped:
-/// a protocol constant that drifted must drop one packet, not panic a device
-/// session.
-fn packet(ptype: &str, body: Value) -> Option<Packet> {
-    Packet::new(ptype, body).ok()
+    fn handle_tick(&mut self) -> PluginOutput {
+        // Poll running children; wait for stdout/stderr reader tasks to finish
+        // pushing their final `commandOutput` batches before emitting `commandFinished`.
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < self.running.len() {
+            if self.running[index].1.exit_code.is_none() {
+                match self.running[index].1.child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.running[index].1.exit_code = Some(status.code().unwrap_or(-1));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.running[index].1.exit_code = Some(-1);
+                    }
+                }
+            }
+            let readers_done = self.running[index]
+                .1
+                .readers
+                .iter()
+                .all(tokio::task::JoinHandle::is_finished);
+            if let (Some(code), true) = (self.running[index].1.exit_code, readers_done) {
+                let (id, _) = self.running.remove(index);
+                finished.push((id, code));
+            } else {
+                index += 1;
+            }
+        }
+        // Drain whatever the child wrote since the last tick BEFORE appending
+        // `commandFinished`, so output lines always precede completion on the wire.
+        while self.queued.len() < MAX_QUEUED_OUTPUT {
+            let Ok(packet) = self.output.try_recv() else {
+                break;
+            };
+            self.queued.push(packet);
+        }
+        for (id, code) in finished {
+            if let Some(packet) = RunCommandPlugin::finished_packet(id, code) {
+                self.queued.push(packet);
+            }
+        }
+        if self.queued.is_empty() {
+            return PluginOutput::new();
+        }
+        let mut output = PluginOutput::new();
+        output.packets = std::mem::take(&mut self.queued);
+        output
+    }
 }
 
 /// Read a command's output, batching lines into packets.
@@ -301,14 +343,14 @@ impl Plugin for RunCommandPlugin {
     ) -> Result<PluginOutput, PluginError> {
         self.ensure_loaded(ctx);
         let list = command_list(&self.commands.values().cloned().collect::<Vec<_>>())?;
-        let mut body = Map::new();
+        let mut body = Map::with_capacity(2);
         body.insert("commandList".to_string(), Value::String(list));
         // Handfast cannot accept commands added from the phone, because the
         // allowlist is a file the user edits. Advertising the capability would
         // make the phone offer an editor that cannot work.
         body.insert("canAddCommand".to_string(), Value::Bool(false));
         Ok(PluginOutput::new()
-            .with_optional_packet(packet(types::RUNCOMMAND, Value::Object(body)))
+            .with_optional_packet(Packet::from_map(types::RUNCOMMAND, body).ok())
             .with_event(PluginEvent::Log {
                 level: LogLevel::Info,
                 message: format!("{} command(s) available to the peer", self.commands.len()),
@@ -348,54 +390,15 @@ impl Plugin for RunCommandPlugin {
         false
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick()))
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        // Poll running children; wait for stdout/stderr reader tasks to finish
-        // pushing their final `commandOutput` batches before emitting `commandFinished`.
-        let mut finished = Vec::new();
-        let mut index = 0;
-        while index < self.running.len() {
-            if self.running[index].1.exit_code.is_none() {
-                match self.running[index].1.child.try_wait() {
-                    Ok(Some(status)) => {
-                        self.running[index].1.exit_code = Some(status.code().unwrap_or(-1));
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        self.running[index].1.exit_code = Some(-1);
-                    }
-                }
-            }
-            let readers_done = self.running[index]
-                .1
-                .readers
-                .iter()
-                .all(tokio::task::JoinHandle::is_finished);
-            if let (Some(code), true) = (self.running[index].1.exit_code, readers_done) {
-                let (id, _) = self.running.remove(index);
-                finished.push((id, code));
-            } else {
-                index += 1;
-            }
-        }
-        // Drain whatever the child wrote since the last tick BEFORE appending
-        // `commandFinished`, so output lines always precede completion on the wire.
-        while self.queued.len() < MAX_QUEUED_OUTPUT {
-            let Ok(packet) = self.output.try_recv() else {
-                break;
-            };
-            self.queued.push(packet);
-        }
-        for (id, code) in finished {
-            if let Some(packet) = RunCommandPlugin::finished_packet(id, code) {
-                self.queued.push(packet);
-            }
-        }
-        if self.queued.is_empty() {
-            return Ok(PluginOutput::new());
-        }
-        let mut output = PluginOutput::new();
-        output.packets = std::mem::take(&mut self.queued);
-        Ok(output)
+        Ok(self.handle_tick())
     }
 
     async fn on_packet(
@@ -516,10 +519,11 @@ impl Plugin for RunCommandPlugin {
                 readers,
             },
         ));
-        if let Some(packet) = packet(
-            types::RUNCOMMAND_OUTPUT,
-            json!({ "commandStarted": true, "command": command.name, "id": id }),
-        ) {
+        let mut started = Map::with_capacity(3);
+        started.insert("commandStarted".to_string(), Value::Bool(true));
+        started.insert("command".to_string(), Value::String(command.name));
+        started.insert("id".to_string(), Value::from(id));
+        if let Ok(packet) = Packet::from_map(types::RUNCOMMAND_OUTPUT, started) {
             self.queued.push(packet);
         }
 
@@ -557,6 +561,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

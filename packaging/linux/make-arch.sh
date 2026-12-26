@@ -41,11 +41,11 @@ if [ "$(id -u)" -eq 0 ]; then
         useradd -m builder
     fi
     chown -R builder:builder "$stage"
-    su builder -c "cd '$stage' && PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm"
+    su builder -c "cd '$stage' && COMPRESSZST=(zstd -c -T0 -19 -) PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm"
 else
     (
         cd "$stage"
-        PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm
+        COMPRESSZST=(zstd -c -T0 -19 -) PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm
     )
 fi
 

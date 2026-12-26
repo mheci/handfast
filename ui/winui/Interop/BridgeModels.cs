@@ -1,5 +1,6 @@
 using Handfast.WinUI.State;
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -17,10 +18,10 @@ public static class BridgeJson
 }
 
 /// <summary>
-/// Strongly-typed representation of a Rust 2-tuple <c>(TFirst, TSecond)</c>,
+/// Strongly-typed value-type representation of a Rust 2-tuple <c>(TFirst, TSecond)</c>,
 /// serialized by <c>serde_json</c> as a 2-element JSON array <c>[first, second]</c>.
 /// </summary>
-public sealed record Pair<TFirst, TSecond>(TFirst First, TSecond Second);
+public readonly record struct Pair<TFirst, TSecond>(TFirst First, TSecond Second);
 
 internal sealed class StringStringPairConverter : JsonConverter<Pair<string, string>>
 {
@@ -361,6 +362,25 @@ public readonly record struct GuiSnapshotIfChangedResult
     {
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal GuiSnapshotIfChangedResult(
+        string daemonState,
+        string? error,
+        ulong revision,
+        ulong uptimeSecs,
+        bool changed,
+        GuiSnapshot? snapshot,
+        bool legacyFallback)
+    {
+        DaemonState = daemonState;
+        Error = error;
+        Revision = revision;
+        UptimeSecs = uptimeSecs;
+        Changed = changed;
+        Snapshot = snapshot;
+        LegacyFallback = legacyFallback;
+    }
+
     /// <summary><c>"running"</c>, <c>"stopped"</c>, or <c>"unreachable"</c>.</summary>
     [JsonPropertyName("daemon_state")] public string DaemonState { get; init; } = "stopped";
     [JsonPropertyName("error")] public string? Error { get; init; } = null;
@@ -375,13 +395,41 @@ internal sealed record CachedDevicePluginRowsEntry(string ScopeDeviceId, IReadOn
 
 public sealed record GuiSnapshot
 {
+    public GuiSnapshot()
+    {
+        Status = new DaemonStatus();
+        Telemetry = [];
+        RosterPlugins = [];
+        GlobalPluginOverrides = [];
+        DevicePluginOverrides = [];
+        Config = new DaemonConfigSnapshot();
+    }
+
+    internal GuiSnapshot(
+        ulong revision,
+        DaemonStatus status,
+        List<Pair<string, DeviceTelemetry>> telemetry,
+        List<PluginSlotStatus> rosterPlugins,
+        List<Pair<string, bool>> globalPluginOverrides,
+        List<Pair<string, List<Pair<string, bool>>>> devicePluginOverrides,
+        DaemonConfigSnapshot config)
+    {
+        Revision = revision;
+        Status = status;
+        Telemetry = telemetry;
+        RosterPlugins = rosterPlugins;
+        GlobalPluginOverrides = globalPluginOverrides;
+        DevicePluginOverrides = devicePluginOverrides;
+        Config = config;
+    }
+
     [JsonPropertyName("revision")] public ulong Revision { get; set; }
-    [JsonPropertyName("status")] public DaemonStatus Status { get; set; } = new();
-    [JsonPropertyName("telemetry")] public List<Pair<string, DeviceTelemetry>> Telemetry { get; set; } = [];
-    [JsonPropertyName("roster_plugins")] public List<PluginSlotStatus> RosterPlugins { get; set; } = [];
-    [JsonPropertyName("global_plugin_overrides")] public List<Pair<string, bool>> GlobalPluginOverrides { get; set; } = [];
-    [JsonPropertyName("device_plugin_overrides")] public List<Pair<string, List<Pair<string, bool>>>> DevicePluginOverrides { get; set; } = [];
-    [JsonPropertyName("config")] public DaemonConfigSnapshot Config { get; set; } = new();
+    [JsonPropertyName("status")] public DaemonStatus Status { get; set; }
+    [JsonPropertyName("telemetry")] public List<Pair<string, DeviceTelemetry>> Telemetry { get; set; }
+    [JsonPropertyName("roster_plugins")] public List<PluginSlotStatus> RosterPlugins { get; set; }
+    [JsonPropertyName("global_plugin_overrides")] public List<Pair<string, bool>> GlobalPluginOverrides { get; set; }
+    [JsonPropertyName("device_plugin_overrides")] public List<Pair<string, List<Pair<string, bool>>>> DevicePluginOverrides { get; set; }
+    [JsonPropertyName("config")] public DaemonConfigSnapshot Config { get; set; }
 
     // Lock-free lazy memoized 31-plugin resolution slots attached to this immutable snapshot instance.
     [JsonIgnore] internal IReadOnlyList<ResolvedPluginRow>? CachedGlobalPluginRows;
@@ -390,13 +438,12 @@ public sealed record GuiSnapshot
     public DeviceTelemetry? TelemetryFor(string? deviceId)
     {
         if (string.IsNullOrEmpty(deviceId)) return null;
-        List<Pair<string, DeviceTelemetry>> list = Telemetry;
-        for (int i = 0; i < list.Count; i++)
+        ReadOnlySpan<Pair<string, DeviceTelemetry>> span = CollectionsMarshal.AsSpan(Telemetry);
+        for (int i = 0; i < span.Length; i++)
         {
-            Pair<string, DeviceTelemetry> pair = list[i];
-            if (string.Equals(pair.First, deviceId, StringComparison.Ordinal))
+            if (string.Equals(span[i].First, deviceId, StringComparison.Ordinal))
             {
-                return pair.Second;
+                return span[i].Second;
             }
         }
         return null;
@@ -404,13 +451,12 @@ public sealed record GuiSnapshot
 
     public bool? GlobalOverrideFor(string pluginName)
     {
-        List<Pair<string, bool>> list = GlobalPluginOverrides;
-        for (int i = 0; i < list.Count; i++)
+        ReadOnlySpan<Pair<string, bool>> span = CollectionsMarshal.AsSpan(GlobalPluginOverrides);
+        for (int i = 0; i < span.Length; i++)
         {
-            Pair<string, bool> pair = list[i];
-            if (string.Equals(pair.First, pluginName, StringComparison.Ordinal))
+            if (string.Equals(span[i].First, pluginName, StringComparison.Ordinal))
             {
-                return pair.Second;
+                return span[i].Second;
             }
         }
         return null;
@@ -418,13 +464,12 @@ public sealed record GuiSnapshot
 
     public List<Pair<string, bool>>? DeviceOverridesListFor(string deviceId)
     {
-        List<Pair<string, List<Pair<string, bool>>>> devs = DevicePluginOverrides;
-        for (int i = 0; i < devs.Count; i++)
+        ReadOnlySpan<Pair<string, List<Pair<string, bool>>>> span = CollectionsMarshal.AsSpan(DevicePluginOverrides);
+        for (int i = 0; i < span.Length; i++)
         {
-            Pair<string, List<Pair<string, bool>>> dev = devs[i];
-            if (string.Equals(dev.First, deviceId, StringComparison.Ordinal))
+            if (string.Equals(span[i].First, deviceId, StringComparison.Ordinal))
             {
-                return dev.Second;
+                return span[i].Second;
             }
         }
         return null;
@@ -437,12 +482,12 @@ public sealed record GuiSnapshot
         {
             return null;
         }
-        for (int i = 0; i < list.Count; i++)
+        ReadOnlySpan<Pair<string, bool>> span = CollectionsMarshal.AsSpan(list);
+        for (int i = 0; i < span.Length; i++)
         {
-            Pair<string, bool> ov = list[i];
-            if (string.Equals(ov.First, pluginName, StringComparison.Ordinal))
+            if (string.Equals(span[i].First, pluginName, StringComparison.Ordinal))
             {
-                return ov.Second;
+                return span[i].Second;
             }
         }
         return null;
@@ -451,15 +496,48 @@ public sealed record GuiSnapshot
 
 public sealed record DaemonStatus
 {
+    public DaemonStatus()
+    {
+        Identity = new IdentitySummary();
+        Connected = [];
+        Paired = [];
+        PendingPairings = [];
+        Transfers = [];
+    }
+
+    internal DaemonStatus(
+        string version,
+        uint pid,
+        ulong uptimeSecs,
+        IdentitySummary identity,
+        string incomingDir,
+        List<DeviceSummary> connected,
+        List<PairedDevice> paired,
+        List<PairingSummary> pendingPairings,
+        List<TransferSummary> transfers,
+        bool truncated)
+    {
+        Version = version;
+        Pid = pid;
+        UptimeSecs = uptimeSecs;
+        Identity = identity;
+        IncomingDir = incomingDir;
+        Connected = connected;
+        Paired = paired;
+        PendingPairings = pendingPairings;
+        Transfers = transfers;
+        Truncated = truncated;
+    }
+
     [JsonPropertyName("version")] public string Version { get; set; } = "";
     [JsonPropertyName("pid")] public uint Pid { get; set; }
     [JsonPropertyName("uptime_secs")] public ulong UptimeSecs { get; set; }
-    [JsonPropertyName("identity")] public IdentitySummary Identity { get; set; } = new();
+    [JsonPropertyName("identity")] public IdentitySummary Identity { get; set; }
     [JsonPropertyName("incoming_dir")] public string IncomingDir { get; set; } = "";
-    [JsonPropertyName("connected")] public List<DeviceSummary> Connected { get; set; } = [];
-    [JsonPropertyName("paired")] public List<PairedDevice> Paired { get; set; } = [];
-    [JsonPropertyName("pending_pairings")] public List<PairingSummary> PendingPairings { get; set; } = [];
-    [JsonPropertyName("transfers")] public List<TransferSummary> Transfers { get; set; } = [];
+    [JsonPropertyName("connected")] public List<DeviceSummary> Connected { get; set; }
+    [JsonPropertyName("paired")] public List<PairedDevice> Paired { get; set; }
+    [JsonPropertyName("pending_pairings")] public List<PairingSummary> PendingPairings { get; set; }
+    [JsonPropertyName("transfers")] public List<TransferSummary> Transfers { get; set; }
     [JsonPropertyName("truncated")] public bool Truncated { get; set; }
 }
 
@@ -515,10 +593,36 @@ public sealed record RunCommandEntry
 
 public sealed record DaemonConfigSnapshot
 {
+    public DaemonConfigSnapshot()
+    {
+        RunCommands = [];
+        SendNotificationsApps = [];
+    }
+
+    internal DaemonConfigSnapshot(
+        string? configuredDeviceName,
+        string? configuredIncomingDir,
+        List<RunCommandEntry> runCommands,
+        List<string> sendNotificationsApps,
+        string? contactsDirectory,
+        bool mmTelephonyEnabled,
+        string configFile,
+        string logFile)
+    {
+        ConfiguredDeviceName = configuredDeviceName;
+        ConfiguredIncomingDir = configuredIncomingDir;
+        RunCommands = runCommands;
+        SendNotificationsApps = sendNotificationsApps;
+        ContactsDirectory = contactsDirectory;
+        MmTelephonyEnabled = mmTelephonyEnabled;
+        ConfigFile = configFile;
+        LogFile = logFile;
+    }
+
     [JsonPropertyName("configured_device_name")] public string? ConfiguredDeviceName { get; set; }
     [JsonPropertyName("configured_incoming_dir")] public string? ConfiguredIncomingDir { get; set; }
-    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; set; } = [];
-    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; set; } = [];
+    [JsonPropertyName("run_commands")] public List<RunCommandEntry> RunCommands { get; set; }
+    [JsonPropertyName("send_notifications_apps")] public List<string> SendNotificationsApps { get; set; }
     [JsonPropertyName("contacts_directory")] public string? ContactsDirectory { get; set; }
     [JsonPropertyName("mmtelephony_enabled")] public bool MmTelephonyEnabled { get; set; }
     [JsonPropertyName("config_file")] public string ConfigFile { get; set; } = "";
@@ -574,19 +678,61 @@ public sealed record SaveConfigRequest
 
 public sealed record DeviceTelemetry
 {
+    public DeviceTelemetry()
+    {
+        Players = [];
+        Sinks = [];
+        Commands = [];
+        Notifications = [];
+        Sms = new SmsTelemetry();
+        Contacts = new ContactsTelemetry();
+        Sftp = new SftpTelemetry();
+        Plugins = [];
+    }
+
+    internal DeviceTelemetry(
+        BatteryTelemetry? battery,
+        ConnectivityTelemetry? connectivity,
+        List<RemotePlayerTelemetry> players,
+        List<RemoteSinkTelemetry> sinks,
+        List<RemoteCommandItem> commands,
+        List<NotificationTelemetry> notifications,
+        SmsTelemetry sms,
+        ContactsTelemetry contacts,
+        SftpTelemetry sftp,
+        bool? peerLocked,
+        bool remoteKeyboardReady,
+        bool inputShareGranted,
+        List<PluginSlotStatus> plugins)
+    {
+        Battery = battery;
+        Connectivity = connectivity;
+        Players = players;
+        Sinks = sinks;
+        Commands = commands;
+        Notifications = notifications;
+        Sms = sms;
+        Contacts = contacts;
+        Sftp = sftp;
+        PeerLocked = peerLocked;
+        RemoteKeyboardReady = remoteKeyboardReady;
+        InputShareGranted = inputShareGranted;
+        Plugins = plugins;
+    }
+
     [JsonPropertyName("battery")] public BatteryTelemetry? Battery { get; set; }
     [JsonPropertyName("connectivity")] public ConnectivityTelemetry? Connectivity { get; set; }
-    [JsonPropertyName("players")] public List<RemotePlayerTelemetry> Players { get; set; } = [];
-    [JsonPropertyName("sinks")] public List<RemoteSinkTelemetry> Sinks { get; set; } = [];
-    [JsonPropertyName("commands")] public List<RemoteCommandItem> Commands { get; set; } = [];
-    [JsonPropertyName("notifications")] public List<NotificationTelemetry> Notifications { get; set; } = [];
-    [JsonPropertyName("sms")] public SmsTelemetry Sms { get; set; } = new();
-    [JsonPropertyName("contacts")] public ContactsTelemetry Contacts { get; set; } = new();
-    [JsonPropertyName("sftp")] public SftpTelemetry Sftp { get; set; } = new();
+    [JsonPropertyName("players")] public List<RemotePlayerTelemetry> Players { get; set; }
+    [JsonPropertyName("sinks")] public List<RemoteSinkTelemetry> Sinks { get; set; }
+    [JsonPropertyName("commands")] public List<RemoteCommandItem> Commands { get; set; }
+    [JsonPropertyName("notifications")] public List<NotificationTelemetry> Notifications { get; set; }
+    [JsonPropertyName("sms")] public SmsTelemetry Sms { get; set; }
+    [JsonPropertyName("contacts")] public ContactsTelemetry Contacts { get; set; }
+    [JsonPropertyName("sftp")] public SftpTelemetry Sftp { get; set; }
     [JsonPropertyName("peer_locked")] public bool? PeerLocked { get; set; }
     [JsonPropertyName("remote_keyboard_ready")] public bool RemoteKeyboardReady { get; set; }
     [JsonPropertyName("input_share_granted")] public bool InputShareGranted { get; set; }
-    [JsonPropertyName("plugins")] public List<PluginSlotStatus> Plugins { get; set; } = [];
+    [JsonPropertyName("plugins")] public List<PluginSlotStatus> Plugins { get; set; }
 }
 
 public sealed record BatteryTelemetry
@@ -598,7 +744,10 @@ public sealed record BatteryTelemetry
 
 public sealed record ConnectivityTelemetry
 {
-    [JsonPropertyName("subscriptions")] public List<SignalSubscription> Subscriptions { get; set; } = [];
+    public ConnectivityTelemetry() => Subscriptions = [];
+    internal ConnectivityTelemetry(List<SignalSubscription> subscriptions) => Subscriptions = subscriptions;
+
+    [JsonPropertyName("subscriptions")] public List<SignalSubscription> Subscriptions { get; set; }
 }
 
 public sealed record SignalSubscription
@@ -646,26 +795,78 @@ public sealed record RemoteCommandItem
 
 public sealed record NotificationTelemetry
 {
+    public NotificationTelemetry() => Actions = [];
+
+    internal NotificationTelemetry(
+        string id,
+        string appName,
+        string title,
+        string text,
+        bool dismissable,
+        string? replyId,
+        IReadOnlyList<string> actions,
+        bool silent)
+    {
+        Id = id;
+        AppName = appName;
+        Title = title;
+        Text = text;
+        Dismissable = dismissable;
+        ReplyId = replyId;
+        Actions = actions;
+        Silent = silent;
+    }
+
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("app_name")] public string AppName { get; set; } = "";
     [JsonPropertyName("title")] public string Title { get; set; } = "";
     [JsonPropertyName("text")] public string Text { get; set; } = "";
     [JsonPropertyName("dismissable")] public bool Dismissable { get; set; }
     [JsonPropertyName("reply_id")] public string? ReplyId { get; set; }
-    [JsonPropertyName("actions")] public List<string> Actions { get; set; } = [];
+    [JsonPropertyName("actions")] public IReadOnlyList<string> Actions { get; set; }
     [JsonPropertyName("silent")] public bool Silent { get; set; }
 }
 
 public sealed record SmsTelemetry
 {
-    [JsonPropertyName("conversations")] public List<SmsConversationSummary> Conversations { get; set; } = [];
-    [JsonPropertyName("messages")] public List<SmsMessageItem> Messages { get; set; } = [];
+    public SmsTelemetry()
+    {
+        Conversations = [];
+        Messages = [];
+    }
+
+    internal SmsTelemetry(List<SmsConversationSummary> conversations, List<SmsMessageItem> messages)
+    {
+        Conversations = conversations;
+        Messages = messages;
+    }
+
+    [JsonPropertyName("conversations")] public List<SmsConversationSummary> Conversations { get; set; }
+    [JsonPropertyName("messages")] public List<SmsMessageItem> Messages { get; set; }
 }
 
 public sealed record SmsConversationSummary
 {
+    public SmsConversationSummary() => Addresses = [];
+
+    internal SmsConversationSummary(
+        long threadId,
+        IReadOnlyList<string> addresses,
+        long? lastMessageId,
+        string? snippet,
+        long? timestampMs,
+        long? unread)
+    {
+        ThreadId = threadId;
+        Addresses = addresses;
+        LastMessageId = lastMessageId;
+        Snippet = snippet;
+        TimestampMs = timestampMs;
+        Unread = unread;
+    }
+
     [JsonPropertyName("thread_id")] public long ThreadId { get; set; }
-    [JsonPropertyName("addresses")] public List<string> Addresses { get; set; } = [];
+    [JsonPropertyName("addresses")] public IReadOnlyList<string> Addresses { get; set; }
     [JsonPropertyName("last_message_id")] public long? LastMessageId { get; set; }
     [JsonPropertyName("snippet")] public string? Snippet { get; set; }
     [JsonPropertyName("timestamp_ms")] public long? TimestampMs { get; set; }
@@ -674,14 +875,40 @@ public sealed record SmsConversationSummary
 
 public sealed record SmsMessageItem
 {
+    public SmsMessageItem()
+    {
+        Addresses = [];
+        Attachments = [];
+    }
+
+    internal SmsMessageItem(
+        long? id,
+        long threadId,
+        string? address,
+        IReadOnlyList<string> addresses,
+        string body,
+        long? dateMs,
+        bool sent,
+        IReadOnlyList<SmsAttachmentTelemetry> attachments)
+    {
+        Id = id;
+        ThreadId = threadId;
+        Address = address;
+        Addresses = addresses;
+        Body = body;
+        DateMs = dateMs;
+        Sent = sent;
+        Attachments = attachments;
+    }
+
     [JsonPropertyName("id")] public long? Id { get; set; }
     [JsonPropertyName("thread_id")] public long ThreadId { get; set; }
     [JsonPropertyName("address")] public string? Address { get; set; }
-    [JsonPropertyName("addresses")] public List<string> Addresses { get; set; } = [];
+    [JsonPropertyName("addresses")] public IReadOnlyList<string> Addresses { get; set; }
     [JsonPropertyName("body")] public string Body { get; set; } = "";
     [JsonPropertyName("date_ms")] public long? DateMs { get; set; }
     [JsonPropertyName("sent")] public bool Sent { get; set; }
-    [JsonPropertyName("attachments")] public List<SmsAttachmentTelemetry> Attachments { get; set; } = [];
+    [JsonPropertyName("attachments")] public IReadOnlyList<SmsAttachmentTelemetry> Attachments { get; set; }
 }
 
 public sealed record SmsAttachmentTelemetry
@@ -693,25 +920,65 @@ public sealed record SmsAttachmentTelemetry
 
 public sealed record ContactsTelemetry
 {
+    public ContactsTelemetry() => Contacts = [];
+
+    internal ContactsTelemetry(int totalReported, List<ContactSummary> contacts)
+    {
+        TotalReported = totalReported;
+        Contacts = contacts;
+    }
+
     [JsonPropertyName("total_reported")] public int TotalReported { get; set; }
-    [JsonPropertyName("contacts")] public List<ContactSummary> Contacts { get; set; } = [];
+    [JsonPropertyName("contacts")] public List<ContactSummary> Contacts { get; set; }
 }
 
 public sealed record ContactSummary
 {
+    public ContactSummary()
+    {
+        Phones = [];
+        Emails = [];
+    }
+
+    internal ContactSummary(string uid, string fullName, IReadOnlyList<string> phones, IReadOnlyList<string> emails)
+    {
+        Uid = uid;
+        FullName = fullName;
+        Phones = phones;
+        Emails = emails;
+    }
+
     [JsonPropertyName("uid")] public string Uid { get; set; } = "";
     [JsonPropertyName("full_name")] public string FullName { get; set; } = "";
-    [JsonPropertyName("phones")] public List<string> Phones { get; set; } = [];
-    [JsonPropertyName("emails")] public List<string> Emails { get; set; } = [];
+    [JsonPropertyName("phones")] public IReadOnlyList<string> Phones { get; set; }
+    [JsonPropertyName("emails")] public IReadOnlyList<string> Emails { get; set; }
 }
 
 public sealed record SftpTelemetry
 {
+    public SftpTelemetry() => Paths = [];
+
+    internal SftpTelemetry(
+        bool running,
+        string? host,
+        ushort? port,
+        string? user,
+        List<Pair<string, string>> paths,
+        string? lastError)
+    {
+        Running = running;
+        Host = host;
+        Port = port;
+        User = user;
+        Paths = paths;
+        LastError = lastError;
+    }
+
     [JsonPropertyName("running")] public bool Running { get; set; }
     [JsonPropertyName("host")] public string? Host { get; set; }
     [JsonPropertyName("port")] public ushort? Port { get; set; }
     [JsonPropertyName("user")] public string? User { get; set; }
-    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; set; } = [];
+    [JsonPropertyName("paths")] public List<Pair<string, string>> Paths { get; set; }
     [JsonPropertyName("last_error")] public string? LastError { get; set; }
 }
 
@@ -733,14 +1000,42 @@ public sealed record SftpCredentials
 
 public sealed record PluginSlotStatus
 {
+    public PluginSlotStatus()
+    {
+        Incoming = [];
+        Outgoing = [];
+    }
+
+    internal PluginSlotStatus(
+        string name,
+        string summary,
+        bool enabled,
+        bool healthy,
+        bool desktopSupported,
+        string requirement,
+        IReadOnlyList<string> incoming,
+        IReadOnlyList<string> outgoing,
+        string? failureReason)
+    {
+        Name = name;
+        Summary = summary;
+        Enabled = enabled;
+        Healthy = healthy;
+        DesktopSupported = desktopSupported;
+        Requirement = requirement;
+        Incoming = incoming;
+        Outgoing = outgoing;
+        FailureReason = failureReason;
+    }
+
     [JsonPropertyName("name")] public string Name { get; set; } = "";
     [JsonPropertyName("summary")] public string Summary { get; set; } = "";
     [JsonPropertyName("enabled")] public bool Enabled { get; set; }
     [JsonPropertyName("healthy")] public bool Healthy { get; set; }
     [JsonPropertyName("desktop_supported")] public bool DesktopSupported { get; set; }
     [JsonPropertyName("requirement")] public string Requirement { get; set; } = "none";
-    [JsonPropertyName("incoming")] public List<string> Incoming { get; set; } = [];
-    [JsonPropertyName("outgoing")] public List<string> Outgoing { get; set; } = [];
+    [JsonPropertyName("incoming")] public IReadOnlyList<string> Incoming { get; set; }
+    [JsonPropertyName("outgoing")] public IReadOnlyList<string> Outgoing { get; set; }
     [JsonPropertyName("failure_reason")] public string? FailureReason { get; set; }
 }
 

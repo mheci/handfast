@@ -38,13 +38,70 @@ pub struct Packet {
 }
 
 /// Where a peer should connect to read a payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PayloadTransferInfo {
     /// TCP port carrying the payload.
     pub port: u16,
     /// Unknown fields are preserved for forward compatibility.
-    #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Serialize for PayloadTransferInfo {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
+        map.serialize_entry("port", &self.port)?;
+        for (key, value) in &self.extra {
+            if key != "port" {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PayloadTransferInfo {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PayloadTransferInfoVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PayloadTransferInfoVisitor {
+            type Value = PayloadTransferInfo;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a payloadTransferInfo object with a port field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut port: Option<u16> = None;
+                let mut extra = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "port" {
+                        if port.is_some() {
+                            return Err(serde::de::Error::duplicate_field("port"));
+                        }
+                        port = Some(map.next_value::<u16>()?);
+                    } else {
+                        let value = map.next_value::<Value>()?;
+                        extra.insert(key, value);
+                    }
+                }
+                let port = port.ok_or_else(|| serde::de::Error::missing_field("port"))?;
+                Ok(PayloadTransferInfo { port, extra })
+            }
+        }
+
+        deserializer.deserialize_map(PayloadTransferInfoVisitor)
+    }
 }
 
 impl PayloadTransferInfo {
@@ -59,6 +116,26 @@ impl PayloadTransferInfo {
 }
 
 impl Packet {
+    /// Build a packet directly from a JSON object map without wrapping it in
+    /// [`Value::Object`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet type is malformed.
+    pub fn from_map(ptype: impl Into<String>, body: Map<String, Value>) -> Result<Self> {
+        let ptype = ptype.into();
+        if !is_valid_packet_type(&ptype) {
+            return Err(ProtoError::InvalidPacketType(ptype));
+        }
+        Ok(Self {
+            id: next_packet_id(),
+            ptype,
+            body,
+            payload_size: None,
+            payload_transfer_info: None,
+        })
+    }
+
     /// Build a packet with an object body.
     ///
     /// # Errors
@@ -87,7 +164,7 @@ impl Packet {
     ///
     /// Fails when the packet type is malformed.
     pub fn empty(ptype: impl Into<String>) -> Result<Self> {
-        Self::new(ptype, Value::Object(Map::new()))
+        Self::from_map(ptype, Map::new())
     }
 
     /// Build a packet from a serializable body.
@@ -235,13 +312,23 @@ impl Packet {
 /// monotonic across back-to-back calls within the same OS clock tick.
 fn next_packet_id() -> i64 {
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    static EPOCH_ANCHOR: OnceLock<(i64, Instant)> = OnceLock::new();
     static LAST_PACKET_ID: AtomicI64 = AtomicI64::new(0);
-    let wall_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
-        .unwrap_or(0);
+
+    let (base_ms, base_instant) = *EPOCH_ANCHOR.get_or_init(|| {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+            .unwrap_or(0);
+        (now_ms, Instant::now())
+    });
+    let elapsed_ms = i64::try_from(base_instant.elapsed().as_millis()).unwrap_or(0);
+    let wall_ms = base_ms.saturating_add(elapsed_ms);
+
     loop {
         let prev = LAST_PACKET_ID.load(Ordering::Relaxed);
         let next = wall_ms.max(prev.saturating_add(1));
@@ -256,7 +343,7 @@ fn next_packet_id() -> i64 {
 
 /// Deserialize `Packet.id` from either a JSON integer (`kdeconnect-android`)
 /// or a base-10 numeric JSON string (`kdeconnect-kde` `QString`).
-fn deserialize_packet_id<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+pub(crate) fn deserialize_packet_id<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -532,5 +619,23 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn from_map_constructs_packet_and_rejects_invalid_type() {
+        let mut body = Map::new();
+        body.insert("dx".to_string(), json!(4.5));
+        let packet = Packet::from_map(crate::types::MOUSEPAD_REQUEST, body).unwrap();
+        assert_eq!(packet.ptype, crate::types::MOUSEPAD_REQUEST);
+        assert_eq!(packet.body["dx"], json!(4.5));
+        assert!(Packet::from_map("invalid", Map::new()).is_err());
+    }
+
+    #[test]
+    fn payload_transfer_info_rejects_missing_or_duplicate_port() {
+        assert!(serde_json::from_str::<PayloadTransferInfo>(r#"{"future":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<PayloadTransferInfo>(r#"{"port":1739,"port":1740}"#).is_err()
+        );
     }
 }

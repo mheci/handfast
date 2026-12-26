@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 
-use handfast_proto::{DiscoveryAnnouncement, Identity, Packet};
+use handfast_proto::{DiscoveryAnnouncement, Identity};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
@@ -62,7 +62,7 @@ impl Discovery {
         #[cfg(unix)]
         socket.set_reuse_address(true)?;
         socket.set_broadcast(true)?;
-        socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+        socket.bind(&SocketAddr::from((crate::link::default_bind_ip(), port)).into())?;
         socket.set_nonblocking(true)?;
         let std_socket: std::net::UdpSocket = socket.into();
         #[cfg(windows)]
@@ -183,16 +183,10 @@ impl Discovery {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let ignored = match serde_json::from_slice::<Packet>(&buffer[..size]) {
-                Ok(packet) => match DiscoveryAnnouncement::from_packet(&packet) {
-                    Ok(announcement) => return Ok((address, announcement)),
-                    Err(error) => {
-                        tracing::debug!(%address, %error, "ignoring invalid discovery announcement");
-                        true
-                    }
-                },
+            let ignored = match DiscoveryAnnouncement::from_json_slice(&buffer[..size]) {
+                Ok(announcement) => return Ok((address, announcement)),
                 Err(error) => {
-                    tracing::debug!(%address, %error, "ignoring malformed discovery datagram");
+                    tracing::debug!(%address, %error, "ignoring invalid discovery datagram");
                     true
                 }
             };

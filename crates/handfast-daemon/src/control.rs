@@ -10,16 +10,19 @@
 //! fails before a packet is sent.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use handfast_desktop::Desktop;
 use handfast_proto::DeviceId;
 use handfast_runtime::{DeviceTelemetry, PluginAction, PluginSlotStatus, SftpCredentials};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(unix)]
@@ -563,7 +566,8 @@ pub struct GuiSnapshotPollResult {
 /// Synthesize a backward-compatible [`GuiSnapshot`] from a bare [`DaemonStatus`].
 #[must_use]
 pub fn synthesize_legacy_snapshot(status: DaemonStatus, data_dir: &Path) -> GuiSnapshot {
-    let roster_plugins = handfast_plugins::registry().plugin_slots(&Desktop::default());
+    let roster_plugins =
+        handfast_runtime::plugin_slots_from_metas(handfast_plugins::metas(), &Desktop::default());
     GuiSnapshot {
         status,
         telemetry: Vec::new(),
@@ -584,11 +588,11 @@ pub fn synthesize_legacy_snapshot(status: DaemonStatus, data_dir: &Path) -> GuiS
 }
 
 #[cfg(windows)]
-type ControlStream = tokio::net::windows::named_pipe::NamedPipeClient;
+type SyncControlStream = windows::SyncPipeClient;
 #[cfg(unix)]
-type ControlStream = UnixStream;
+type SyncControlStream = std::os::unix::net::UnixStream;
 #[cfg(not(any(unix, windows)))]
-type ControlStream = ();
+type SyncControlStream = ();
 
 #[cfg(windows)]
 struct CachedEndpoint {
@@ -603,41 +607,40 @@ struct CachedEndpoint {
 #[cfg(not(any(unix, windows)))]
 struct CachedEndpoint;
 
-/// Maximum framing buffer capacity retained across keep-alive requests so an
-/// occasional 30 KB full snapshot never pins excess memory permanently.
-const RETAINED_FRAME_BUF_CAP: usize = 16 * 1024;
+/// Maximum framing buffer capacity retained across keep-alive requests so
+/// steady-state 30 KB full snapshots never trigger per-request realloc/shrink
+/// churn while extreme frames still shrink back cleanly.
+const RETAINED_FRAME_BUF_CAP: usize = 64 * 1024;
 
 #[cfg(any(unix, windows))]
 struct ControlConnState {
-    stream: Option<ControlStream>,
+    stream: Option<SyncControlStream>,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
 }
+
+#[cfg(any(unix, windows))]
+const INITIAL_SYNC_READ_BUF: usize = 32 * 1024;
 
 #[cfg(any(unix, windows))]
 impl ControlConnState {
     fn new() -> Self {
         Self {
             stream: None,
-            read_buf: Vec::with_capacity(512),
+            read_buf: vec![0u8; INITIAL_SYNC_READ_BUF],
             write_buf: Vec::with_capacity(512),
         }
     }
 }
 
-/// Synchronous local control-channel client backed by a dedicated current-thread
-/// Tokio runtime, a persistent keep-alive control stream, and reusable frame
-/// buffers.
-///
-/// Call from outside an active Tokio runtime (or from a blocking thread).
+/// Synchronous local control-channel client backed by native OS keep-alive
+/// streams (overlapped Win32 named pipes on Windows, `std::os::unix::net::UnixStream`
+/// on Unix) and reusable frame buffers—zero Tokio runtime overhead.
 pub struct ControlClient {
     data_dir: PathBuf,
     endpoint: CachedEndpoint,
-    // Declared BEFORE `runtime` so any live keep-alive stream drops while its
-    // owning Tokio reactor is still alive.
     #[cfg(any(unix, windows))]
     conn: Mutex<ControlConnState>,
-    runtime: tokio::runtime::Runtime,
     request_timeout: Duration,
 }
 
@@ -646,11 +649,8 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Fails when the internal Tokio runtime cannot be created.
+    /// Returns an `io::Result` for API compatibility.
     pub fn new(data_dir: PathBuf) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
         #[cfg(windows)]
         let endpoint = CachedEndpoint {
             pipe_name: OnceLock::new(),
@@ -666,7 +666,6 @@ impl ControlClient {
             endpoint,
             #[cfg(any(unix, windows))]
             conn: Mutex::new(ControlConnState::new()),
-            runtime,
             request_timeout: CONTROL_RPC_TIMEOUT,
         })
     }
@@ -677,7 +676,8 @@ impl ControlClient {
         &self.data_dir
     }
 
-    async fn connect_endpoint(&self) -> Result<ControlStream, ControlError> {
+    #[cfg(any(unix, windows))]
+    fn connect_sync_endpoint(&self, timeout: Duration) -> Result<SyncControlStream, ControlError> {
         #[cfg(windows)]
         {
             let name = match self.endpoint.pipe_name.get() {
@@ -687,11 +687,12 @@ impl ControlClient {
                     self.endpoint.pipe_name.get_or_init(|| resolved).as_str()
                 }
             };
-            windows::connect_named(name).await
+            windows::SyncPipeClient::connect_named(name, timeout.min(CONTROL_IO_TIMEOUT))
         }
         #[cfg(unix)]
         {
-            match UnixStream::connect(&self.endpoint.socket_path).await {
+            let _ = timeout;
+            match std::os::unix::net::UnixStream::connect(&self.endpoint.socket_path) {
                 Ok(stream) => Ok(stream),
                 Err(error)
                     if matches!(
@@ -703,12 +704,6 @@ impl ControlClient {
                 }
                 Err(error) => Err(error.into()),
             }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            Err(ControlError::Endpoint(
-                "the local control channel is not supported on this platform".to_string(),
-            ))
         }
     }
 
@@ -742,10 +737,17 @@ impl ControlClient {
                 write_buf,
             } = &mut *state;
             let cached = slot.take();
-            let result = self.runtime.block_on(async {
-                tokio::time::timeout(timeout, async {
+            let result =
+                (|| -> Result<(Option<SyncControlStream>, ControlResponse), ControlError> {
                     if let Some(mut existing) = cached {
-                        match send_on_with_bufs(&mut existing, request, write_buf, read_buf).await {
+                        match send_sync_with_bufs(
+                            &mut existing,
+                            request,
+                            timeout,
+                            label,
+                            write_buf,
+                            read_buf,
+                        ) {
                             Ok(response) => return Ok((Some(existing), response)),
                             Err(ControlError::Io(_)) => {
                                 // Server closed idle keep-alive connection or restarted;
@@ -754,15 +756,13 @@ impl ControlClient {
                             Err(error) => return Err(error),
                         }
                     }
-                    let mut fresh = self.connect_endpoint().await?;
-                    let response =
-                        send_on_with_bufs(&mut fresh, request, write_buf, read_buf).await?;
+                    let mut fresh = self.connect_sync_endpoint(timeout)?;
+                    let response = send_sync_with_bufs(
+                        &mut fresh, request, timeout, label, write_buf, read_buf,
+                    )?;
                     Ok((Some(fresh), response))
-                })
-                .await
-                .map_err(|_| ControlError::Timeout(label))?
-            });
-            trim_retained_buf(read_buf);
+                })();
+            trim_retained_sync_read_buf(read_buf);
             trim_retained_buf(write_buf);
             match result {
                 Ok((stream, response)) => {
@@ -1217,7 +1217,13 @@ impl Drop for PooledControl {
             return;
         };
         if let Ok(mut map) = control_pool().lock() {
-            let bucket = map.entry(self.data_dir.clone()).or_default();
+            if let Some(bucket) = map.get_mut(&self.data_dir) {
+                if bucket.len() < MAX_POOLED_CLIENTS_PER_DIR {
+                    bucket.push(client);
+                }
+                return;
+            }
+            let bucket = map.entry(std::mem::take(&mut self.data_dir)).or_default();
             if bucket.len() < MAX_POOLED_CLIENTS_PER_DIR {
                 bucket.push(client);
             }
@@ -1351,6 +1357,139 @@ async fn send_to_path(
     send_on(&mut stream, request).await
 }
 
+#[cfg(any(unix, windows))]
+fn send_sync_with_bufs(
+    stream: &mut SyncControlStream,
+    request: &ControlRequest,
+    timeout: Duration,
+    label: &'static str,
+    write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+) -> Result<ControlResponse, ControlError> {
+    write_buf.clear();
+    write_buf.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut *write_buf, request)?;
+    let body_len = write_buf.len() - 4;
+    if body_len == 0 || body_len > MAX_FRAME {
+        return Err(ControlError::Frame(format!(
+            "body length {body_len} is outside 1-{MAX_FRAME}"
+        )));
+    }
+    write_buf[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+
+    let reply_limit = match request {
+        ControlRequest::Share { .. } => Some(timeout),
+        ControlRequest::PluginAction { .. } => Some(timeout.min(Duration::from_secs(10))),
+        _ => Some(timeout.min(CONTROL_IO_TIMEOUT)),
+    };
+
+    #[cfg(windows)]
+    {
+        stream.write_all_timeout(write_buf, CONTROL_IO_TIMEOUT)?;
+        let deadline = reply_limit.map(|d| Instant::now() + d);
+        if read_buf.len() < INITIAL_SYNC_READ_BUF {
+            read_buf.resize(INITIAL_SYNC_READ_BUF, 0);
+        }
+        let mut filled = 0usize;
+        while filled < 4 {
+            let n = stream.read_some_timeout(&mut read_buf[filled..], deadline, label)?;
+            if n == 0 {
+                return Err(ControlError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control pipe closed before frame header",
+                )));
+            }
+            filled += n;
+        }
+        let header = [read_buf[0], read_buf[1], read_buf[2], read_buf[3]];
+        let length = frame_length(header)?;
+        let total_needed = 4 + length;
+        if read_buf.len() < total_needed {
+            read_buf.resize(total_needed, 0);
+        }
+        while filled < total_needed {
+            let n =
+                stream.read_some_timeout(&mut read_buf[filled..total_needed], deadline, label)?;
+            if n == 0 {
+                return Err(ControlError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control pipe closed before frame body",
+                )));
+            }
+            filled += n;
+        }
+        Ok(serde_json::from_slice(&read_buf[4..total_needed])?)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
+        stream.write_all(write_buf).map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                ControlError::Timeout("write")
+            } else {
+                ControlError::Io(e)
+            }
+        })?;
+        stream.set_read_timeout(reply_limit)?;
+        if read_buf.len() < INITIAL_SYNC_READ_BUF {
+            read_buf.resize(INITIAL_SYNC_READ_BUF, 0);
+        }
+        let mut filled = 0usize;
+        while filled < 4 {
+            let n = stream.read(&mut read_buf[filled..]).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    ControlError::Timeout(label)
+                } else {
+                    ControlError::Io(e)
+                }
+            })?;
+            if n == 0 {
+                return Err(ControlError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed before frame header",
+                )));
+            }
+            filled += n;
+        }
+        let header = [read_buf[0], read_buf[1], read_buf[2], read_buf[3]];
+        let length = frame_length(header)?;
+        let total_needed = 4 + length;
+        if read_buf.len() < total_needed {
+            read_buf.resize(total_needed, 0);
+        }
+        while filled < total_needed {
+            let n = stream
+                .read(&mut read_buf[filled..total_needed])
+                .map_err(|e| {
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        ControlError::Timeout(label)
+                    } else {
+                        ControlError::Io(e)
+                    }
+                })?;
+            if n == 0 {
+                return Err(ControlError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed before frame body",
+                )));
+            }
+            filled += n;
+        }
+        Ok(serde_json::from_slice(&read_buf[4..total_needed])?)
+    }
+}
+
 async fn send_on<S>(
     stream: &mut S,
     request: &ControlRequest,
@@ -1395,21 +1534,49 @@ where
     Ok(serde_json::from_slice(read_buf)?)
 }
 
+/// Poll `fut` once inline before arming the reusable `sleep` timer so fast
+/// local IPC reads/writes never touch Tokio's timer wheel.
+async fn await_with_sleep<F, T>(
+    mut sleep: Pin<&mut tokio::time::Sleep>,
+    limit: Duration,
+    fut: F,
+) -> Result<T, ()>
+where
+    F: Future<Output = T>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    let mut armed = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(val) = pinned.as_mut().poll(cx) {
+            return Poll::Ready(Ok(val));
+        }
+        if !armed {
+            sleep.as_mut().reset(tokio::time::Instant::now() + limit);
+            armed = true;
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Serve one connection in a keep-alive loop until the client disconnects,
 /// sends malformed JSON, exceeds idle timeout, or the server shuts down.
 ///
-/// Reuses framing buffers across requests so steady-state idle polls and
-/// pointer actions allocate zero framing buffers per RPC.
-async fn serve<S>(
-    mut stream: S,
-    commands: mpsc::Sender<DaemonCommand>,
-    mut stop: watch::Receiver<bool>,
-) where
+/// Reuses framing buffers and a single pinned `Sleep` timer across requests so
+/// steady-state idle polls and pointer actions allocate zero framing buffers or
+/// timer-wheel entries per RPC.
+async fn serve<S>(stream: S, commands: mpsc::Sender<DaemonCommand>, mut stop: watch::Receiver<bool>)
+where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut stream = BufReader::with_capacity(16 * 1024, stream);
     let mut handled_any = false;
     let mut read_buf = Vec::with_capacity(512);
-    let mut write_buf = Vec::with_capacity(512);
+    let mut write_buf = Vec::with_capacity(4096);
+    let mut sleep = std::pin::pin!(tokio::time::sleep(CONTROL_IO_TIMEOUT));
     loop {
         if *stop.borrow() {
             return;
@@ -1421,7 +1588,7 @@ async fn serve<S>(
         };
         let read_res = tokio::select! {
             _ = stop.changed() => return,
-            res = read_frame_into(&mut stream, Some(read_limit), &mut read_buf) => res,
+            res = read_frame_with_sleep(&mut stream, sleep.as_mut(), read_limit, &mut read_buf) => res,
         };
         if let Err(error) = read_res {
             if !handled_any {
@@ -1438,7 +1605,10 @@ async fn serve<S>(
         };
         let is_shutdown = matches!(request, ControlRequest::Shutdown);
         let response = dispatch(request, commands.clone()).await;
-        if let Err(error) = write_frame_into(&mut stream, &response, &mut write_buf).await {
+        if let Err(error) =
+            write_response_with_sleep(stream.get_mut(), &response, sleep.as_mut(), &mut write_buf)
+                .await
+        {
             tracing::debug!(%error, "failed to write the control response");
             return;
         }
@@ -1449,6 +1619,66 @@ async fn serve<S>(
             return;
         }
     }
+}
+
+async fn read_frame_with_sleep<S>(
+    stream: &mut S,
+    sleep: Pin<&mut tokio::time::Sleep>,
+    limit: Duration,
+    buf: &mut Vec<u8>,
+) -> Result<(), ControlError>
+where
+    S: AsyncRead + Unpin,
+{
+    let read = async {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await?;
+        let length = frame_length(header)?;
+        buf.resize(length, 0);
+        stream.read_exact(buf).await?;
+        Ok::<(), ControlError>(())
+    };
+    await_with_sleep(sleep, limit, read)
+        .await
+        .map_err(|()| ControlError::Timeout("read"))?
+}
+
+async fn write_response_with_sleep<S>(
+    stream: &mut S,
+    response: &ControlResponse,
+    sleep: Pin<&mut tokio::time::Sleep>,
+    frame: &mut Vec<u8>,
+) -> Result<(), ControlError>
+where
+    S: AsyncWrite + Unpin,
+{
+    frame.clear();
+    frame.extend_from_slice(&[0u8; 4]);
+    match response {
+        ControlResponse::ActionOk => frame.extend_from_slice(b"\"ActionOk\""),
+        ControlResponse::GuiSnapshotUnchanged {
+            revision,
+            uptime_secs,
+        } => {
+            use std::io::Write as _;
+            let _ = write!(
+                frame,
+                "{{\"GuiSnapshotUnchanged\":{{\"revision\":{revision},\"uptime_secs\":{uptime_secs}}}}}"
+            );
+        }
+        _ => serde_json::to_writer(&mut *frame, response)?,
+    }
+    let body_len = frame.len() - 4;
+    if body_len == 0 || body_len > MAX_FRAME {
+        return Err(ControlError::Frame(format!(
+            "body length {body_len} is outside 1-{MAX_FRAME}"
+        )));
+    }
+    frame[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+    await_with_sleep(sleep, CONTROL_IO_TIMEOUT, stream.write_all(frame))
+        .await
+        .map_err(|()| ControlError::Timeout("write"))??;
+    Ok(())
 }
 
 async fn dispatch(
@@ -1549,6 +1779,14 @@ async fn dispatch(
         Err(_) => ControlResponse::Err {
             message: DAEMON_SHUT_DOWN.to_string(),
         },
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn trim_retained_sync_read_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > RETAINED_FRAME_BUF_CAP {
+        buf.truncate(INITIAL_SYNC_READ_BUF);
+        buf.shrink_to(INITIAL_SYNC_READ_BUF);
     }
 }
 

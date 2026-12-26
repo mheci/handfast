@@ -163,19 +163,26 @@ fn default_winui_self_contained() -> bool {
 
 #[cfg(any(windows, test))]
 fn is_winui_self_contained(winui_dir: &Path) -> bool {
-    for required in [
-        "coreclr.dll",
-        "hostfxr.dll",
-        "hostpolicy.dll",
-        "Microsoft.ui.xaml.dll",
-    ] {
-        if !winui_dir.join(required).is_file() {
-            return false;
-        }
+    if !winui_dir.join("Microsoft.ui.xaml.dll").is_file()
+        || !winui_dir.join("Handfast.exe").is_file()
+    {
+        return false;
     }
-    std::fs::read_to_string(winui_dir.join("Handfast.runtimeconfig.json")).is_ok_and(|config| {
-        config.contains("\"includedFrameworks\"") && !config.contains("\"framework\"")
-    })
+    let runtime_cfg = winui_dir.join("Handfast.runtimeconfig.json");
+    if runtime_cfg.is_file() {
+        // CoreCLR self-contained layout requires all CoreCLR host DLLs and `includedFrameworks`.
+        for required in ["coreclr.dll", "hostfxr.dll", "hostpolicy.dll"] {
+            if !winui_dir.join(required).is_file() {
+                return false;
+            }
+        }
+        return std::fs::read_to_string(&runtime_cfg).is_ok_and(|config| {
+            config.contains("\"includedFrameworks\"") && !config.contains("\"framework\"")
+        });
+    }
+    // NativeAOT self-contained layout compiles the .NET runtime directly into `Handfast.exe`
+    // (no `Handfast.runtimeconfig.json`, `Handfast.dll`, or `coreclr.dll`).
+    !winui_dir.join("Handfast.dll").is_file()
 }
 
 /// Remove debug symbol (`.pdb`) files from a staged WinUI bundle so neither
@@ -262,21 +269,9 @@ fn build_winui_opts(self_contained: bool) -> bool {
             }
         }
 
-        // Copy the matching Rust FFI bridge DLL beside winui\Handfast.exe.
-        let dll_src = Path::new("target")
-            .join("release")
-            .join("handfast_daemon.dll");
-        if dll_src.is_file() {
-            let dll_dst = stage_dir.join("handfast_daemon.dll");
-            if let Err(error) = std::fs::copy(&dll_src, &dll_dst) {
-                eprintln!(
-                    "failed to copy {} to {}: {error}",
-                    dll_src.display(),
-                    dll_dst.display()
-                );
-                return false;
-            }
-        }
+        // `Handfast.exe` resolves `handfast_daemon.dll` from its parent directory
+        // (`INSTALLFOLDER` / `target/release` / portable zip root), so we avoid
+        // staging a duplicate copy inside `winui\`.
         if let Err(error) = prune_winui_stage_extras(&stage_dir) {
             eprintln!("failed to prune WinUI stage extras: {error}");
             return false;
@@ -440,24 +435,49 @@ fn verify_wxs_has_no_pdbs(wxs_path: &Path) -> Result<(), String> {
 }
 
 /// Verify that a WiX `heat.exe`-harvested WinUI fragment bundles the complete
-/// self-contained `.NET` and Windows App SDK runtimes so end users are never
-/// prompted to download `.NET Desktop Runtime` manually.
+/// self-contained Windows App SDK (and CoreCLR runtime when not NativeAOT) so
+/// end users are never prompted to download `.NET Desktop Runtime` manually.
 fn verify_wxs_has_self_contained_runtime(wxs_path: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(wxs_path)
         .map_err(|error| format!("failed to read {}: {error}", wxs_path.display()))?;
     let lower = text.to_ascii_lowercase();
-    for required in [
-        "coreclr.dll",
-        "hostfxr.dll",
-        "hostpolicy.dll",
-        "microsoft.ui.xaml.dll",
-        "handfast.runtimeconfig.json",
-    ] {
-        if !lower.contains(required) {
-            return Err(format!(
-                "harvested WiX fragment {} is missing required self-contained runtime file `{required}`",
-                wxs_path.display()
-            ));
+    if !lower.contains("microsoft.ui.xaml.dll") {
+        return Err(format!(
+            "harvested WiX fragment {} is missing required self-contained runtime file `microsoft.ui.xaml.dll`",
+            wxs_path.display()
+        ));
+    }
+    // When CoreCLR runtimeconfig is present, require full CoreCLR host DLLs.
+    // NativeAOT bundles omit `handfast.runtimeconfig.json` and `handfast.dll`
+    // because the runtime is statically compiled into `Handfast.exe`.
+    if lower.contains("handfast.runtimeconfig.json") || lower.contains("handfast.dll") {
+        for required in [
+            "coreclr.dll",
+            "hostfxr.dll",
+            "hostpolicy.dll",
+            "handfast.runtimeconfig.json",
+        ] {
+            if !lower.contains(required) {
+                return Err(format!(
+                    "harvested WiX fragment {} is missing required self-contained runtime file `{required}`",
+                    wxs_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_excluding_file(src: &Path, dst: &Path, exclude_name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir() {
+            copy_dir_excluding_file(&path, &dst.join(&name), exclude_name)?;
+        } else if !name.to_string_lossy().eq_ignore_ascii_case(exclude_name) {
+            std::fs::copy(&path, dst.join(&name))?;
         }
     }
     Ok(())
@@ -474,18 +494,14 @@ fn msi(out: &Path) -> bool {
         eprintln!("run xtask from the repository root");
         return false;
     }
-    let binary = Path::new("target")
-        .join("release")
-        .join(format!("handfast{}", std::env::consts::EXE_SUFFIX));
     let dll = Path::new("target")
         .join("release")
         .join("handfast_daemon.dll");
     let winui_dir = Path::new("target").join("release").join("winui");
-    if !binary.is_file() || !dll.is_file() {
+    if !dll.is_file() {
         eprintln!(
-            "release outputs ({}, {}) are missing; run `xtask build` first",
-            binary.display(),
-            dll.display(),
+            "release output {} is missing; run `xtask build` first",
+            dll.display()
         );
         return false;
     }
@@ -496,12 +512,13 @@ fn msi(out: &Path) -> bool {
     #[cfg(windows)]
     if !is_winui_self_contained(&winui_dir) {
         eprintln!(
-            "WinUI bundle {} is not self-contained (missing coreclr/hostfxr/hostpolicy/Microsoft.ui.xaml or includedFrameworks)",
+            "WinUI bundle {} is not self-contained (missing Handfast.exe / Microsoft.ui.xaml.dll or CoreCLR includedFrameworks)",
             winui_dir.display()
         );
         return false;
     }
-    if !winui_dir.is_dir() {
+    let unified_exe = winui_dir.join("Handfast.exe");
+    if !winui_dir.is_dir() || !unified_exe.is_file() {
         eprintln!(
             "WinUI bundle {} is missing; run `xtask build` first",
             winui_dir.display()
@@ -514,11 +531,19 @@ fn msi(out: &Path) -> bool {
         return false;
     }
     let wix_dir = Path::new("target").join("wix");
+    let runtime_stage = wix_dir.join("winui_runtime");
+    if runtime_stage.exists() {
+        let _ = std::fs::remove_dir_all(&runtime_stage);
+    }
     for directory in [wix_dir.as_path(), out] {
         if let Err(error) = std::fs::create_dir_all(directory) {
             eprintln!("failed to create {}: {error}", directory.display());
             return false;
         }
+    }
+    if let Err(error) = copy_dir_excluding_file(&winui_dir, &runtime_stage, "Handfast.exe") {
+        eprintln!("failed to stage WinUI runtime files: {error}");
+        return false;
     }
 
     let winui_wxs = wix_dir.join("winui.wxs");
@@ -531,12 +556,12 @@ fn msi(out: &Path) -> bool {
 
     let heat_args = [
         "dir".to_string(),
-        winui_dir.display().to_string(),
+        runtime_stage.display().to_string(),
         "-nologo".to_string(),
         "-cg".to_string(),
         "WinUIComponents".to_string(),
         "-dr".to_string(),
-        "WINUIDIR".to_string(),
+        "INSTALLFOLDER".to_string(),
         "-ag".to_string(),
         "-scom".to_string(),
         "-sreg".to_string(),
@@ -566,7 +591,7 @@ fn msi(out: &Path) -> bool {
         "-ext".to_string(),
         "WixUtilExtension".to_string(),
         format!("-dVersion={version}"),
-        format!("-dBinaryPath={}", binary.display()),
+        format!("-dBinaryPath={}", unified_exe.display()),
         format!("-dDllPath={}", dll.display()),
         format!("-dNoticesPath={}", notices.display()),
         "-out".to_string(),
@@ -580,7 +605,7 @@ fn msi(out: &Path) -> bool {
         "-nologo".to_string(),
         "-arch".to_string(),
         "x64".to_string(),
-        format!("-dWinUIDir={}", winui_dir.display()),
+        format!("-dWinUIDir={}", runtime_stage.display()),
         "-out".to_string(),
         winui_wixobj.display().to_string(),
         winui_wxs.display().to_string(),
@@ -704,10 +729,9 @@ fn portable() -> bool {
             let zip_path = dist.join(format!("handfast-{target}-winui.zip"));
             let _ = std::fs::remove_file(&zip_path);
             let ps_script = format!(
-                "Compress-Archive -Path '{}','{}','THIRD-PARTY-NOTICES.md','{}' -DestinationPath '{}' -Force",
-                source.display(),
-                dll.display(),
+                "Compress-Archive -Path '{}\\*','{}','THIRD-PARTY-NOTICES.md' -DestinationPath '{}' -Force",
                 winui_dir.display(),
+                dll.display(),
                 zip_path.display()
             );
             match Command::new("powershell")
@@ -1245,18 +1269,19 @@ mod tests {
     }
 
     #[test]
-    fn is_winui_self_contained_requires_coreclr_and_included_frameworks() {
+    fn is_winui_self_contained_accepts_native_aot_and_self_contained_coreclr() {
         let temp = ScopedTempDir::new("self-contained");
         let dir = temp.path();
         assert!(!is_winui_self_contained(dir));
 
+        // NativeAOT self-contained layout: `Handfast.exe` + `Microsoft.ui.xaml.dll`,
+        // no `Handfast.runtimeconfig.json` and no `Handfast.dll`.
+        std::fs::write(dir.join("Handfast.exe"), b"pe").unwrap();
+        std::fs::write(dir.join("Microsoft.ui.xaml.dll"), b"pe").unwrap();
+        assert!(is_winui_self_contained(dir));
+
         // Leftover coreclr/hostfxr with a framework-dependent runtimeconfig must return false.
-        for file in [
-            "coreclr.dll",
-            "hostfxr.dll",
-            "hostpolicy.dll",
-            "Microsoft.ui.xaml.dll",
-        ] {
+        for file in ["coreclr.dll", "hostfxr.dll", "hostpolicy.dll"] {
             std::fs::write(dir.join(file), b"pe").unwrap();
         }
         std::fs::write(
@@ -1266,7 +1291,7 @@ mod tests {
         .unwrap();
         assert!(!is_winui_self_contained(dir));
 
-        // Self-contained runtimeconfig carries `includedFrameworks` and no external `framework`.
+        // Self-contained CoreCLR runtimeconfig carries `includedFrameworks` and no external `framework`.
         std::fs::write(
             dir.join("Handfast.runtimeconfig.json"),
             r#"{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}"#,
@@ -1274,7 +1299,7 @@ mod tests {
         .unwrap();
         assert!(is_winui_self_contained(dir));
 
-        // Removing any core runtime DLL invalidates self-containment.
+        // Removing any core runtime DLL invalidates CoreCLR self-containment.
         std::fs::remove_file(dir.join("hostpolicy.dll")).unwrap();
         assert!(!is_winui_self_contained(dir));
     }
@@ -1282,6 +1307,15 @@ mod tests {
     #[test]
     fn verify_wxs_has_self_contained_runtime_requires_dotnet_and_wasdk_files() {
         let temp = ScopedTempDir::new("wxs-runtime-check");
+        // NativeAOT fragment only needs Windows App SDK runtime (no runtimeconfig/coreclr).
+        let aot = temp.path().join("aot.wxs");
+        std::fs::write(
+            &aot,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Microsoft.ui.xaml.dll\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        assert!(verify_wxs_has_self_contained_runtime(&aot).is_ok());
+
         let complete = temp.path().join("complete.wxs");
         std::fs::write(
             &complete,
@@ -1305,7 +1339,17 @@ mod tests {
         )
         .unwrap();
         let err = verify_wxs_has_self_contained_runtime(&missing)
-            .expect_err("must reject missing coreclr");
+            .expect_err("must reject missing Microsoft.ui.xaml.dll");
+        assert!(err.contains("microsoft.ui.xaml.dll"));
+
+        let half_coreclr = temp.path().join("half_coreclr.wxs");
+        std::fs::write(
+            &half_coreclr,
+            "<Wix><Fragment><Component><File Source=\"$(var.WinUIDir)\\Microsoft.ui.xaml.dll\" /><File Source=\"$(var.WinUIDir)\\Handfast.runtimeconfig.json\" /></Component></Fragment></Wix>\n",
+        )
+        .unwrap();
+        let err = verify_wxs_has_self_contained_runtime(&half_coreclr)
+            .expect_err("must reject CoreCLR without coreclr.dll");
         assert!(err.contains("coreclr.dll"));
     }
 
@@ -1384,7 +1428,7 @@ mod tests {
             "LaunchHandfast",
             "Return=\"asyncNoWait\"",
             "WixQuietExec64",
-            "Target=\"[WINUIDIR]Handfast.exe\"",
+            "Target=\"[INSTALLFOLDER]Handfast.exe\"",
             "ARPPRODUCTICON",
             "AllowSameVersionUpgrades=\"yes\"",
         ] {

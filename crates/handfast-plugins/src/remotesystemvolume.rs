@@ -9,7 +9,7 @@
 //! `systemvolume` it never touches `wpctl`. It caches what the phone reported
 //! so a UI can draw the sliders, and forwards user changes back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use handfast_proto::{types, Packet};
@@ -17,8 +17,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput, RemoteSinkTelemetry,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Longest accepted sink name, in bytes.
@@ -141,6 +142,123 @@ impl RemoteSystemVolumePlugin {
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
+
+    fn handle_tick(&mut self) -> Result<PluginOutput, PluginError> {
+        if self.pending.is_empty() {
+            return Ok(PluginOutput::new());
+        }
+        let mut output = PluginOutput::new();
+        for change in std::mem::take(&mut self.pending) {
+            let mut body = Map::with_capacity(2);
+            match change {
+                Outgoing::Volume { name, volume } => {
+                    body.insert("name".to_string(), Value::String(name));
+                    body.insert("volume".to_string(), Value::from(volume));
+                }
+                Outgoing::Muted { name, muted } => {
+                    body.insert("name".to_string(), Value::String(name));
+                    body.insert("muted".to_string(), Value::Bool(muted));
+                }
+            }
+            output =
+                output.with_packet(helpers::packet_from_map(types::SYSTEMVOLUME_REQUEST, body)?);
+        }
+        Ok(output)
+    }
+
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
+        if packet.ptype != types::SYSTEMVOLUME {
+            return PluginOutput::new();
+        }
+        let mut output = PluginOutput::new();
+
+        if let Some(list) = packet.body.get("sinkList").and_then(Value::as_array) {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
+            for entry in list {
+                let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if valid_name(name).is_err() {
+                    continue;
+                }
+                let sink = if let Some(existing) = self.sinks.get_mut(name) {
+                    existing
+                } else {
+                    self.sinks.entry(name.to_string()).or_default()
+                };
+                if let Some(description) = entry.get("description").and_then(Value::as_str) {
+                    sink.description = Some(description.to_string());
+                }
+                if let Some(volume) = entry.get("volume").and_then(percentage) {
+                    sink.volume = Some(volume);
+                }
+                if let Some(max_vol) = entry
+                    .get("maxVolume")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    sink.max_volume = Some(max_vol);
+                }
+                if let Some(muted) = entry.get("muted").and_then(Value::as_bool) {
+                    sink.muted = Some(muted);
+                }
+                if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+                    sink.enabled = Some(enabled);
+                }
+                seen.insert(name);
+            }
+            // A sink list is authoritative: sinks missing from it are gone.
+            self.sinks.retain(|name, _| seen.contains(name.as_str()));
+            output = output.with_event(PluginEvent::Log {
+                level: LogLevel::Info,
+                message: format!("phone reports {} sink(s)", seen.len()),
+            });
+        }
+
+        // A single-sink update carries `name` at the top level.
+        if let Some(name) = packet.body.get("name").and_then(Value::as_str) {
+            if valid_name(name).is_ok() {
+                let sink = if let Some(existing) = self.sinks.get_mut(name) {
+                    existing
+                } else {
+                    self.sinks.entry(name.to_string()).or_default()
+                };
+                if let Some(volume) = packet.body.get("volume").and_then(percentage) {
+                    sink.volume = Some(volume);
+                }
+                if let Some(muted) = packet.body.get("muted").and_then(Value::as_bool) {
+                    sink.muted = Some(muted);
+                }
+            }
+        }
+
+        output
+    }
+
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        let packet = match action {
+            PluginAction::RemoteVolumeSet { name, volume } => {
+                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                let mut body = Map::with_capacity(2);
+                body.insert("name".to_string(), Value::String(name.clone()));
+                body.insert("volume".to_string(), Value::from((*volume).min(100)));
+                helpers::packet_from_map(types::SYSTEMVOLUME_REQUEST, body)?
+            }
+            PluginAction::RemoteVolumeMute { name, muted } => {
+                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
+                let mut body = Map::with_capacity(2);
+                body.insert("name".to_string(), Value::String(name.clone()));
+                body.insert("muted".to_string(), Value::Bool(*muted));
+                helpers::packet_from_map(types::SYSTEMVOLUME_REQUEST, body)?
+            }
+            PluginAction::RemoteVolumeRequestSinks => {
+                helpers::packet_bool(types::SYSTEMVOLUME_REQUEST, "requestSinks", true)?
+            }
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        Ok(PluginOutput::new().with_packet(packet))
+    }
 }
 
 /// Read a 0-100 value that may arrive as an integer or a float.
@@ -174,22 +292,23 @@ impl Plugin for RemoteSystemVolumePlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_tick())
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
-        }
-        let mut output = PluginOutput::new();
-        for change in std::mem::take(&mut self.pending) {
-            let body = match change {
-                Outgoing::Volume { name, volume } => json!({ "name": name, "volume": volume }),
-                Outgoing::Muted { name, muted } => json!({ "name": name, "muted": muted }),
-            };
-            output = output.with_packet(
-                Packet::new(types::SYSTEMVOLUME_REQUEST, body)
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?,
-            );
-        }
-        Ok(output)
+        self.handle_tick()
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
     }
 
     async fn on_packet(
@@ -197,65 +316,15 @@ impl Plugin for RemoteSystemVolumePlugin {
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        if packet.ptype != types::SYSTEMVOLUME {
-            return Ok(PluginOutput::new());
-        }
-        let mut output = PluginOutput::new();
+        Ok(self.handle_packet(packet))
+    }
 
-        if let Some(list) = packet.body.get("sinkList").and_then(Value::as_array) {
-            let mut seen = Vec::new();
-            for entry in list {
-                let Some(name) = entry.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if valid_name(name).is_err() {
-                    continue;
-                }
-                let sink = self.sinks.entry(name.to_string()).or_default();
-                if let Some(description) = entry.get("description").and_then(Value::as_str) {
-                    sink.description = Some(description.to_string());
-                }
-                if let Some(volume) = entry.get("volume").and_then(percentage) {
-                    sink.volume = Some(volume);
-                }
-                if let Some(max_vol) = entry
-                    .get("maxVolume")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0)
-                {
-                    sink.max_volume = Some(max_vol);
-                }
-                if let Some(muted) = entry.get("muted").and_then(Value::as_bool) {
-                    sink.muted = Some(muted);
-                }
-                if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
-                    sink.enabled = Some(enabled);
-                }
-                seen.push(name.to_string());
-            }
-            // A sink list is authoritative: sinks missing from it are gone.
-            self.sinks.retain(|name, _| seen.contains(name));
-            output = output.with_event(PluginEvent::Log {
-                level: LogLevel::Info,
-                message: format!("phone reports {} sink(s)", seen.len()),
-            });
-        }
-
-        // A single-sink update carries `name` at the top level.
-        if let Some(name) = packet.body.get("name").and_then(Value::as_str) {
-            if valid_name(name).is_ok() {
-                let sink = self.sinks.entry(name.to_string()).or_default();
-                if let Some(volume) = packet.body.get("volume").and_then(percentage) {
-                    sink.volume = Some(volume);
-                }
-                if let Some(muted) = packet.body.get("muted").and_then(Value::as_bool) {
-                    sink.muted = Some(muted);
-                }
-            }
-        }
-
-        Ok(output)
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
     }
 
     async fn on_action(
@@ -263,21 +332,7 @@ impl Plugin for RemoteSystemVolumePlugin {
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        let body = match action {
-            PluginAction::RemoteVolumeSet { name, volume } => {
-                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
-                json!({ "name": name, "volume": (*volume).min(100) })
-            }
-            PluginAction::RemoteVolumeMute { name, muted } => {
-                valid_name(name).map_err(|err| PluginError::InvalidAction(err.to_string()))?;
-                json!({ "name": name, "muted": muted })
-            }
-            PluginAction::RemoteVolumeRequestSinks => json!({ "requestSinks": true }),
-            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
-        };
-        let packet = Packet::new(types::SYSTEMVOLUME_REQUEST, body)
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-        Ok(PluginOutput::new().with_packet(packet))
+        self.handle_action(action)
     }
 
     async fn on_disconnect(
@@ -325,6 +380,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

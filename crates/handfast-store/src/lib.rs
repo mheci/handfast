@@ -8,10 +8,13 @@
 
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -206,10 +209,46 @@ pub const AUTO_COMPACT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 /// default) to keep resident memory minimal for small device/plugin tables.
 const STORE_CACHE_BYTES: usize = 512 * 1024;
 
+#[derive(Deserialize)]
+struct PinProbe {
+    #[serde(default)]
+    certificate_fingerprint: Option<[u8; 32]>,
+}
+
+struct CachedPluginOverrides {
+    global: HashMap<String, bool>,
+    per_device: HashMap<String, HashMap<String, bool>>,
+}
+
+impl CachedPluginOverrides {
+    fn resolve(&self, device_id: &str, plugin_names: &[&'static str]) -> Vec<(&'static str, bool)> {
+        let per_dev = self.per_device.get(device_id);
+        let mut overrides = Vec::new();
+        for &name in plugin_names {
+            let enabled = per_dev
+                .and_then(|map| map.get(name))
+                .or_else(|| self.global.get(name))
+                .copied();
+            if let Some(enabled) = enabled {
+                overrides.push((name, enabled));
+            }
+        }
+        overrides
+    }
+}
+
+#[derive(Default)]
+struct StoreReadCache {
+    generation: u64,
+    gui_state_snapshot: Option<GuiStateSnapshot>,
+    plugin_overrides: Option<CachedPluginOverrides>,
+}
+
 /// Embedded state.
 pub struct Store {
     database: Database,
     path: PathBuf,
+    read_cache: Mutex<StoreReadCache>,
 }
 
 impl Store {
@@ -223,9 +262,23 @@ impl Store {
         let database = Database::builder()
             .set_cache_size(STORE_CACHE_BYTES)
             .create(&path)?;
-        let store = Self { database, path };
+        let store = Self {
+            database,
+            path,
+            read_cache: Mutex::new(StoreReadCache::default()),
+        };
         store.initialize()?;
         Ok(store)
+    }
+
+    fn invalidate_cache(&self) {
+        let mut guard = self
+            .read_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.gui_state_snapshot = None;
+        guard.plugin_overrides = None;
     }
 
     /// Open or create a database file and compact it in place when its current
@@ -273,31 +326,15 @@ impl Store {
             let table = read.open_table(DEVICES)?;
             for entry in table.iter()? {
                 let (_, value) = entry?;
-                let device: DeviceRecord = serde_json::from_slice(value.value())?;
+                let probe: PinProbe = serde_json::from_slice(value.value())?;
                 device_count += 1;
-                if device.certificate_fingerprint.is_some() {
+                if probe.certificate_fingerprint.is_some() {
                     paired_count += 1;
                 }
             }
         }
-        let plugin_override_count = {
-            let table = read.open_table(PLUGIN_STATE)?;
-            let mut count = 0usize;
-            for entry in table.iter()? {
-                let _ = entry?;
-                count += 1;
-            }
-            count
-        };
-        let setting_count = {
-            let table = read.open_table(SETTINGS)?;
-            let mut count = 0usize;
-            for entry in table.iter()? {
-                let _ = entry?;
-                count += 1;
-            }
-            count
-        };
+        let plugin_override_count = read.open_table(PLUGIN_STATE)?.len()? as usize;
+        let setting_count = read.open_table(SETTINGS)?.len()? as usize;
         let has_identity = {
             let table = read.open_table(IDENTITY)?;
             let present = table.get(&1u8)?.is_some();
@@ -323,9 +360,12 @@ impl Store {
     ///
     /// Fails when `redb` cannot compact the database file.
     pub fn compact(&mut self) -> Result<bool> {
-        self.database
+        let compacted = self
+            .database
             .compact(redb::CompactionMode::Balanced)
-            .map_err(|error| StoreError::Data(format!("compaction failed: {error}")))
+            .map_err(|error| StoreError::Data(format!("compaction failed: {error}")))?;
+        self.invalidate_cache();
+        Ok(compacted)
     }
 
     /// Create every table if it does not exist.
@@ -334,6 +374,15 @@ impl Store {
     ///
     /// Fails when a transaction cannot be committed.
     pub fn initialize(&self) -> Result<()> {
+        if let Ok(read) = self.database.begin_read() {
+            if read.open_table(DEVICES).is_ok()
+                && read.open_table(PLUGIN_STATE).is_ok()
+                && read.open_table(SETTINGS).is_ok()
+                && read.open_table(IDENTITY).is_ok()
+            {
+                return Ok(());
+            }
+        }
         let write = self.database.begin_write()?;
         {
             let _ = write.open_table(DEVICES)?;
@@ -342,6 +391,7 @@ impl Store {
             let _ = write.open_table(IDENTITY)?;
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -358,6 +408,7 @@ impl Store {
             table.insert(device.id.as_str(), value.as_slice())?;
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -376,12 +427,27 @@ impl Store {
         device_type: &str,
         last_seen: Option<i64>,
     ) -> Result<()> {
+        // Fast path: skip the write transaction and fsync when the existing
+        // record already carries the exact same `last_seen` timestamp.
+        {
+            let read = self.database.begin_read()?;
+            let table = read.open_table(DEVICES)?;
+            if let Some(value) = table.get(id)? {
+                let device: DeviceRecord = serde_json::from_slice(value.value())?;
+                if device.last_seen == last_seen {
+                    return Ok(());
+                }
+            };
+        }
         let write = self.database.begin_write()?;
         {
             let mut table = write.open_table(DEVICES)?;
             let existing = match table.get(id)? {
                 Some(value) => {
                     let mut device: DeviceRecord = serde_json::from_slice(value.value())?;
+                    if device.last_seen == last_seen {
+                        return Ok(());
+                    }
                     device.last_seen = last_seen;
                     Some(device)
                 }
@@ -398,10 +464,14 @@ impl Store {
             }
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
     fn evict_oldest_untrusted(table: &mut Table<'_, &str, &[u8]>) -> Result<()> {
+        if (table.len()? as usize) < MAX_UNTRUSTED_DEVICES {
+            return Ok(());
+        }
         let mut untrusted = 0usize;
         let mut oldest: Option<(String, Option<i64>)> = None;
         for entry in table.iter()? {
@@ -493,6 +563,7 @@ impl Store {
             table.insert(&1u8, value.as_slice())?;
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -517,6 +588,7 @@ impl Store {
             table.insert(id, value.as_slice())?;
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(true)
     }
 
@@ -553,12 +625,27 @@ impl Store {
         name: &str,
         device_type: &str,
     ) -> Result<()> {
+        // Fast path: skip the write transaction and fsync when the stored name
+        // and device type already match.
+        {
+            let read = self.database.begin_read()?;
+            let table = read.open_table(DEVICES)?;
+            if let Some(value) = table.get(id)? {
+                let device: DeviceRecord = serde_json::from_slice(value.value())?;
+                if device.name == name && device.device_type == device_type {
+                    return Ok(());
+                }
+            };
+        }
         let write = self.database.begin_write()?;
         {
             let mut table = write.open_table(DEVICES)?;
             let existing = match table.get(id)? {
                 Some(value) => {
                     let mut device: DeviceRecord = serde_json::from_slice(value.value())?;
+                    if device.name == name && device.device_type == device_type {
+                        return Ok(());
+                    }
                     device.name = name.to_string();
                     device.device_type = device_type.to_string();
                     Some(device)
@@ -576,6 +663,7 @@ impl Store {
             }
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -622,6 +710,17 @@ impl Store {
     ///
     /// Fails when the read fails or a stored record cannot be decoded.
     pub fn gui_state_snapshot(&self) -> Result<GuiStateSnapshot> {
+        let observed_gen = {
+            let guard = self
+                .read_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref cached) = guard.gui_state_snapshot {
+                return Ok(cached.clone());
+            }
+            guard.generation
+        };
+
         let read = self.database.begin_read()?;
         let devices_table = read.open_table(DEVICES)?;
         let mut paired_devices = Vec::new();
@@ -669,13 +768,23 @@ impl Store {
             .map(|value| value.value().trim().to_string())
             .filter(|value| !value.is_empty());
 
-        Ok(GuiStateSnapshot {
+        let snapshot = GuiStateSnapshot {
             paired_devices,
             global_plugin_overrides,
             device_plugin_overrides,
             configured_device_name,
             configured_incoming_dir,
-        })
+        };
+        {
+            let mut guard = self
+                .read_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.generation == observed_gen {
+                guard.gui_state_snapshot = Some(snapshot.clone());
+            }
+        }
+        Ok(snapshot)
     }
 
     /// List all stored device records sorted by device ID.
@@ -701,16 +810,20 @@ impl Store {
     ///
     /// Fails when the device does not exist or the write fails.
     pub fn set_plugin_enabled(&self, device_id: &str, plugin: &str, enabled: bool) -> Result<()> {
-        if self.device(device_id)?.is_none() {
-            return Err(StoreError::Data(format!("unknown device {device_id}")));
-        }
         let key = Self::plugin_key(device_id, plugin);
         let write = self.database.begin_write()?;
+        {
+            let devices = write.open_table(DEVICES)?;
+            if devices.get(device_id)?.is_none() {
+                return Err(StoreError::Data(format!("unknown device {device_id}")));
+            }
+        }
         {
             let mut table = write.open_table(PLUGIN_STATE)?;
             table.insert(key.as_str(), u8::from(enabled))?;
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -729,6 +842,9 @@ impl Store {
             existed
         };
         write.commit()?;
+        if removed {
+            self.invalidate_cache();
+        }
         Ok(removed)
     }
 
@@ -807,6 +923,7 @@ impl Store {
             }
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -862,31 +979,44 @@ impl Store {
         device_id: &str,
         plugin_names: &[&'static str],
     ) -> Result<Vec<(&'static str, bool)>> {
-        let (global_start, global_end) = Self::plugin_prefix_range("*");
-        let (dev_start, dev_end) = Self::plugin_prefix_range(device_id);
+        let observed_gen = {
+            let guard = self
+                .read_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref cached) = guard.plugin_overrides {
+                return Ok(cached.resolve(device_id, plugin_names));
+            }
+            guard.generation
+        };
+
         let read = self.database.begin_read()?;
         let table = read.open_table(PLUGIN_STATE)?;
-
-        let mut global = std::collections::HashMap::new();
-        for entry in table.range(global_start.as_str()..global_end.as_str())? {
+        let mut global = HashMap::new();
+        let mut per_device: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        for entry in table.iter()? {
             let (key, value) = entry?;
-            if let Some(plugin) = key.value().strip_prefix(global_start.as_str()) {
-                global.insert(plugin.to_string(), value.value() != 0);
+            if let Some((scope, plugin)) = key.value().split_once('\u{1f}') {
+                let flag = value.value() != 0;
+                if scope == "*" {
+                    global.insert(plugin.to_string(), flag);
+                } else {
+                    per_device
+                        .entry(scope.to_string())
+                        .or_default()
+                        .insert(plugin.to_string(), flag);
+                }
             }
         }
-
-        let mut per_device = std::collections::HashMap::new();
-        for entry in table.range(dev_start.as_str()..dev_end.as_str())? {
-            let (key, value) = entry?;
-            if let Some(plugin) = key.value().strip_prefix(dev_start.as_str()) {
-                per_device.insert(plugin.to_string(), value.value() != 0);
-            }
-        }
-
-        let mut overrides = Vec::new();
-        for &name in plugin_names {
-            if let Some(&enabled) = per_device.get(name).or_else(|| global.get(name)) {
-                overrides.push((name, enabled));
+        let cache = CachedPluginOverrides { global, per_device };
+        let overrides = cache.resolve(device_id, plugin_names);
+        {
+            let mut guard = self
+                .read_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.generation == observed_gen {
+                guard.plugin_overrides = Some(cache);
             }
         }
         Ok(overrides)
@@ -925,6 +1055,7 @@ impl Store {
             }
         }
         write.commit()?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -941,6 +1072,9 @@ impl Store {
             existed
         };
         write.commit()?;
+        if removed {
+            self.invalidate_cache();
+        }
         Ok(removed)
     }
 

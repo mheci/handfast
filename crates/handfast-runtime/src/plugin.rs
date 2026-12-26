@@ -439,6 +439,20 @@ pub trait Plugin: Send + Sync {
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError>;
 
+    /// Optional synchronous fast-path for [`Self::on_packet`].
+    ///
+    /// Plugins that do not need to `.await` while handling `packet` can
+    /// override this method and return `Some(result)` to bypass boxing a
+    /// future on the hot dispatch path. Returning `None` falls back to
+    /// [`Self::on_packet`].
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        None
+    }
+
     /// Called when a device link closes.
     async fn on_disconnect(
         &mut self,
@@ -456,6 +470,18 @@ pub trait Plugin: Send + Sync {
     /// default.
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         Ok(PluginOutput::new())
+    }
+
+    /// Optional synchronous fast-path for [`Self::on_tick`].
+    ///
+    /// Plugins that can finish a tick without `.await` can override this
+    /// method and return `Some(result)` to bypass boxing a future. Returning
+    /// `None` falls back to [`Self::on_tick`].
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        None
     }
 
     /// Whether [`Self::on_tick`] has pending outbound work or polls a host
@@ -494,6 +520,19 @@ pub trait Plugin: Send + Sync {
         _action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
         Err(PluginError::UnsupportedAction(self.meta().name))
+    }
+
+    /// Optional synchronous fast-path for [`Self::on_action`].
+    ///
+    /// Plugins that can handle `action` without `.await` can override this
+    /// method and return `Some(result)` to bypass boxing a future. Returning
+    /// `None` falls back to [`Self::on_action`].
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        _action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        None
     }
 
     /// Whether [`Self::telemetry`] populates any field on [`DeviceTelemetry`].
@@ -594,6 +633,19 @@ impl Registry {
             .map(|factory| slot_status_from_meta(factory.meta(), desktop, None, None))
             .collect()
     }
+}
+
+/// Build static plugin slot descriptors from metadata without instantiating
+/// plugin factories.
+#[must_use]
+pub fn plugin_slots_from_metas(
+    metas: &[&'static PluginMeta],
+    desktop: &Desktop,
+) -> Vec<PluginSlotStatus> {
+    metas
+        .iter()
+        .map(|meta| slot_status_from_meta(meta, desktop, None, None))
+        .collect()
 }
 
 pub(crate) fn slot_status_from_meta(

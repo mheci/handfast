@@ -150,21 +150,26 @@ pub fn special_key_vk(code: u8) -> Option<u16> {
     }
 }
 
-fn modifier_vks(modifiers: Modifiers) -> Vec<u16> {
-    let mut vks = Vec::new();
+fn modifier_vks(modifiers: Modifiers) -> ([u16; 4], usize) {
+    let mut vks = [0u16; 4];
+    let mut len = 0usize;
     if modifiers.ctrl {
-        vks.push(VK_CONTROL);
+        vks[len] = VK_CONTROL;
+        len += 1;
     }
     if modifiers.alt {
-        vks.push(VK_MENU);
+        vks[len] = VK_MENU;
+        len += 1;
     }
     if modifiers.shift {
-        vks.push(VK_SHIFT);
+        vks[len] = VK_SHIFT;
+        len += 1;
     }
     if modifiers.sup {
-        vks.push(VK_LWIN);
+        vks[len] = VK_LWIN;
+        len += 1;
     }
-    vks
+    (vks, len)
 }
 
 /// Encode a [`PointerEvent`] into Win32 `INPUT` structs.
@@ -259,9 +264,10 @@ pub fn build_key_inputs(event: &KeyEvent) -> Result<Vec<INPUT>> {
                     "unknown special key code {code}"
                 )));
             };
-            let held = modifier_vks(*modifiers);
+            let (held_arr, held_len) = modifier_vks(*modifiers);
+            let held = &held_arr[..held_len];
             let mut inputs = Vec::with_capacity(held.len() * 2 + 2);
-            for &m in &held {
+            for &m in held {
                 inputs.push(key_vk_input(m, false));
             }
             inputs.push(key_vk_input(vk, false));
@@ -275,9 +281,10 @@ pub fn build_key_inputs(event: &KeyEvent) -> Result<Vec<INPUT>> {
             if text.is_empty() {
                 return Err(DesktopError::Backend("empty key text".to_string()));
             }
-            let held = modifier_vks(*modifiers);
-            let mut inputs = Vec::new();
-            for &m in &held {
+            let (held_arr, held_len) = modifier_vks(*modifiers);
+            let held = &held_arr[..held_len];
+            let mut inputs = Vec::with_capacity(held.len() * 2 + text.len() * 2);
+            for &m in held {
                 inputs.push(key_vk_input(m, false));
             }
             // When Ctrl/Alt/Super is held and the text is a single ASCII
@@ -422,6 +429,19 @@ fn encode_pointer_stack(event: PointerEvent) -> ([INPUT; 4], usize) {
 
 #[async_trait]
 impl Input for WindowsInput {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
+    fn try_pointer(&self, event: PointerEvent) -> Option<Result<()>> {
+        let (buf, len) = encode_pointer_stack(event);
+        Some(self.send_inline(&buf[..len]))
+    }
+
+    fn try_key(&self, event: &KeyEvent) -> Option<Result<()>> {
+        Some(build_key_inputs(event).and_then(|inputs| self.send_inline(&inputs)))
+    }
+
     async fn pointer(&self, event: PointerEvent) -> Result<()> {
         let (buf, len) = encode_pointer_stack(event);
         self.send_inline(&buf[..len])

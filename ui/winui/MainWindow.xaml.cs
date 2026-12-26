@@ -17,7 +17,10 @@ namespace Handfast.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private sealed record DeviceComboOption(string DeviceId, string DisplayText);
+    private sealed record DeviceComboOption(string DeviceId, string DisplayText)
+    {
+        public override string ToString() => DisplayText;
+    }
 
     private readonly AppController _controller;
     private readonly AppWindow _appWindow;
@@ -458,7 +461,6 @@ public sealed partial class MainWindow : Window
 
         _suppressDeviceComboCallback = true;
         TargetDeviceCombo.Items.Clear();
-        TargetDeviceCombo.DisplayMemberPath = nameof(DeviceComboOption.DisplayText);
         DeviceComboOption? selectedOption = null;
 
         foreach (PairedDevice dev in paired)

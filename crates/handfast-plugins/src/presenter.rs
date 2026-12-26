@@ -14,8 +14,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent, PluginFactory,
     PluginMeta, PluginOutput,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 /// Deltas outside this range are not a presentation move.
@@ -33,6 +34,30 @@ impl PresenterPlugin {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        let packet = match action {
+            PluginAction::PresenterPointer { dx_milli, dy_milli } => {
+                if !(-1000..=1000).contains(dx_milli) || !(-1000..=1000).contains(dy_milli) {
+                    return Err(PluginError::InvalidAction(
+                        "presenter delta must be within -1000..=1000 milli-units".to_string(),
+                    ));
+                }
+                if *dx_milli == 0 && *dy_milli == 0 {
+                    return Err(PluginError::InvalidAction(
+                        "presenter delta cannot be zero".to_string(),
+                    ));
+                }
+                let mut body = Map::with_capacity(2);
+                body.insert("dx".to_string(), Value::from(f64::from(*dx_milli) / 1000.0));
+                body.insert("dy".to_string(), Value::from(f64::from(*dy_milli) / 1000.0));
+                helpers::packet_from_map(types::PRESENTER, body)?
+            }
+            PluginAction::PresenterStop => helpers::packet_bool(types::PRESENTER, "stop", true)?,
+            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
+        };
+        Ok(PluginOutput::new().with_packet(packet))
     }
 }
 
@@ -138,34 +163,20 @@ impl Plugin for PresenterPlugin {
         }
     }
 
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
     async fn on_action(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        let body = match action {
-            PluginAction::PresenterPointer { dx_milli, dy_milli } => {
-                if !(-1000..=1000).contains(dx_milli) || !(-1000..=1000).contains(dy_milli) {
-                    return Err(PluginError::InvalidAction(
-                        "presenter delta must be within -1000..=1000 milli-units".to_string(),
-                    ));
-                }
-                if *dx_milli == 0 && *dy_milli == 0 {
-                    return Err(PluginError::InvalidAction(
-                        "presenter delta cannot be zero".to_string(),
-                    ));
-                }
-                json!({
-                    "dx": f64::from(*dx_milli) / 1000.0,
-                    "dy": f64::from(*dy_milli) / 1000.0,
-                })
-            }
-            PluginAction::PresenterStop => json!({ "stop": true }),
-            _ => return Err(PluginError::UnsupportedAction(self.meta().name)),
-        };
-        let packet = Packet::new(types::PRESENTER, body)
-            .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-        Ok(PluginOutput::new().with_packet(packet))
+        self.handle_action(action)
     }
 }
 

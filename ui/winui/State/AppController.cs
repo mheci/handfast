@@ -1,6 +1,8 @@
 using Handfast.WinUI.Interop;
 using Microsoft.UI.Xaml;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Windows.ApplicationModel.DataTransfer;
 
@@ -9,7 +11,7 @@ namespace Handfast.WinUI.State;
 /// <summary>
 /// Resolved 31-plugin inclusion and override state for either Global Defaults or a specific Paired Device.
 /// </summary>
-public sealed record ResolvedPluginRow(
+public readonly record struct ResolvedPluginRow(
     PluginSlotStatus Slot,
     bool EffectiveEnabled,
     bool? ExplicitOverride,
@@ -34,7 +36,7 @@ public sealed class AppController
     private readonly IUiDispatcher _dispatcher;
     private readonly IUiTimer _pollTimer;
     private readonly IUiTimer _toastTimer;
-    private readonly Channel<RealtimeInputEvent> _realtimeChannel;
+    private Channel<RealtimeInputEvent>? _realtimeChannel;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly HashSet<string> _seenPairingPrompts = new(StringComparer.Ordinal);
     private readonly Action _dispatchStateChanged;
@@ -75,13 +77,6 @@ public sealed class AppController
         // On-demand toast expiry timer: stays STOPPED (0 ticks/hr) whenever _toasts.Count == 0.
         _toastTimer = _dispatcher.CreateRepeatingTimer(TimeSpan.FromMilliseconds(250));
         _toastTimer.Tick += OnToastTimerTick;
-
-        _realtimeChannel = Channel.CreateUnbounded<RealtimeInputEvent>(new UnboundedChannelOptions
-        {
-            SingleReader = true,
-            SingleWriter = false,
-        });
-        _ = Task.Run(() => PumpRealtimeInputAsync(_shutdownCts.Token));
     }
 
     // -----------------------------------------------------------------------
@@ -305,14 +300,17 @@ public sealed class AppController
     /// <summary>
     /// Zero-LINQ direct 31-plugin resolution loop (also callable directly for cold-path benchmarking).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static ResolvedPluginRow[] ComputePluginRowsUncached(
         GuiSnapshot snap,
         string? scopeDeviceId)
     {
+        ReadOnlySpan<Pair<string, bool>> globalOverrides = CollectionsMarshal.AsSpan(snap.GlobalPluginOverrides);
+
         if (string.IsNullOrEmpty(scopeDeviceId))
         {
-            List<PluginSlotStatus> roster = snap.RosterPlugins;
-            int count = roster.Count;
+            ReadOnlySpan<PluginSlotStatus> roster = CollectionsMarshal.AsSpan(snap.RosterPlugins);
+            int count = roster.Length;
             if (count == 0)
             {
                 return [];
@@ -322,7 +320,7 @@ public sealed class AppController
             for (int i = 0; i < count; i++)
             {
                 PluginSlotStatus slot = roster[i];
-                bool? globalOv = snap.GlobalOverrideFor(slot.Name);
+                bool? globalOv = FindOverride(globalOverrides, slot.Name);
                 bool effective = (globalOv ?? slot.Enabled) && slot.DesktopSupported;
                 rows[i] = new ResolvedPluginRow(slot, effective, globalOv, globalOv);
             }
@@ -333,20 +331,27 @@ public sealed class AppController
         List<PluginSlotStatus> baseSlots = liveTel is { Plugins.Count: > 0 }
             ? liveTel.Plugins
             : snap.RosterPlugins;
-        int slotCount = baseSlots.Count;
+        ReadOnlySpan<PluginSlotStatus> slots = CollectionsMarshal.AsSpan(baseSlots);
+        int slotCount = slots.Length;
         if (slotCount == 0)
         {
             return [];
         }
 
-        List<Pair<string, bool>>? deviceOverrides = snap.DeviceOverridesListFor(scopeDeviceId);
+        List<Pair<string, bool>>? deviceOverridesList = snap.DeviceOverridesListFor(scopeDeviceId);
+        ReadOnlySpan<Pair<string, bool>> deviceOverrides = deviceOverridesList is not null
+            ? CollectionsMarshal.AsSpan(deviceOverridesList)
+            : default;
+
         var resolved = new ResolvedPluginRow[slotCount];
+        bool hasLiveTel = liveTel is not null;
         for (int i = 0; i < slotCount; i++)
         {
-            PluginSlotStatus slot = baseSlots[i];
-            bool? devOv = FindOverride(deviceOverrides, slot.Name);
-            bool? globalOv = snap.GlobalOverrideFor(slot.Name);
-            bool effective = liveTel is not null
+            PluginSlotStatus slot = slots[i];
+            string name = slot.Name;
+            bool? devOv = FindOverride(deviceOverrides, name);
+            bool? globalOv = FindOverride(globalOverrides, name);
+            bool effective = hasLiveTel
                 ? slot.Enabled
                 : ((devOv ?? globalOv ?? slot.Enabled) && slot.DesktopSupported);
             resolved[i] = new ResolvedPluginRow(slot, effective, devOv, globalOv);
@@ -354,18 +359,13 @@ public sealed class AppController
         return resolved;
     }
 
-    private static bool? FindOverride(List<Pair<string, bool>>? overrides, string pluginName)
+    private static bool? FindOverride(ReadOnlySpan<Pair<string, bool>> overrides, string pluginName)
     {
-        if (overrides is null)
+        for (int i = 0; i < overrides.Length; i++)
         {
-            return null;
-        }
-        for (int i = 0; i < overrides.Count; i++)
-        {
-            Pair<string, bool> ov = overrides[i];
-            if (string.Equals(ov.First, pluginName, StringComparison.Ordinal))
+            if (string.Equals(overrides[i].First, pluginName, StringComparison.Ordinal))
             {
-                return ov.Second;
+                return overrides[i].Second;
             }
         }
         return null;
@@ -581,7 +581,7 @@ public sealed class AppController
         _hasShutDown = true;
         _pollTimer.Stop();
         _toastTimer.Stop();
-        _realtimeChannel.Writer.TryComplete();
+        Volatile.Read(ref _realtimeChannel)?.Writer.TryComplete();
         _shareBatchCts?.Cancel();
         _shutdownCts.Cancel();
         ClearCachedSftpSecret(notify: false);
@@ -1485,18 +1485,48 @@ public sealed class AppController
         }
     }
 
+    private Channel<RealtimeInputEvent> EnsureRealtimeChannel()
+    {
+        Channel<RealtimeInputEvent>? existing = Volatile.Read(ref _realtimeChannel);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        Channel<RealtimeInputEvent> created = Channel.CreateUnbounded<RealtimeInputEvent>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+        });
+        Channel<RealtimeInputEvent>? raced = Interlocked.CompareExchange(ref _realtimeChannel, created, null);
+        if (raced is not null)
+        {
+            return raced;
+        }
+
+        if (!_hasShutDown && !_shutdownCts.IsCancellationRequested)
+        {
+            _ = Task.Run(() => PumpRealtimeInputAsync(created, _shutdownCts.Token));
+        }
+        else
+        {
+            created.Writer.TryComplete();
+        }
+        return created;
+    }
+
     public void EnqueuePointerMove(string deviceId, int dx, int dy) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Move, deviceId, dx, dy));
+        EnsureRealtimeChannel().Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Move, deviceId, dx, dy));
 
     public void EnqueueScrollMove(string deviceId, int dx, int dy) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Scroll, deviceId, dx, dy));
+        EnsureRealtimeChannel().Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Scroll, deviceId, dx, dy));
 
     public void EnqueuePresenterMove(string deviceId, int dxMilli, int dyMilli) =>
-        _realtimeChannel.Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Presenter, deviceId, dxMilli, dyMilli));
+        EnsureRealtimeChannel().Writer.TryWrite(new RealtimeInputEvent(RealtimePointerKind.Presenter, deviceId, dxMilli, dyMilli));
 
-    private async Task PumpRealtimeInputAsync(CancellationToken ct)
+    private async Task PumpRealtimeInputAsync(Channel<RealtimeInputEvent> channel, CancellationToken ct)
     {
-        ChannelReader<RealtimeInputEvent> reader = _realtimeChannel.Reader;
+        ChannelReader<RealtimeInputEvent> reader = channel.Reader;
         try
         {
             while (await reader.WaitToReadAsync(ct))
@@ -1745,11 +1775,10 @@ public sealed class AppController
             }
             else
             {
-                Pair<string, List<Pair<string, bool>>>? devList = Snapshot.DevicePluginOverrides
-                    .FirstOrDefault(p => string.Equals(p.First, scopeDeviceId, StringComparison.Ordinal));
-                if (devList is not null)
+                List<Pair<string, bool>>? devOverrides = Snapshot.DeviceOverridesListFor(scopeDeviceId);
+                if (devOverrides is not null)
                 {
-                    foreach (Pair<string, bool> ov in devList.Second.ToList())
+                    foreach (Pair<string, bool> ov in devOverrides.ToList())
                     {
                         await _backend.SetDevicePluginEnabledAsync(scopeDeviceId, ov.First, null);
                     }

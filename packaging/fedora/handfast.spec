@@ -1,5 +1,6 @@
 %global debug_package %{nil}
 %global _build_id_links none
+%global _binary_payload w9.xzdio
 
 Name:           handfast
 Version:        %{pkg_version}

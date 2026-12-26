@@ -8,8 +8,9 @@
 //! has no equivalent interface without COM, so [`SysfsBattery`] is only built on
 //! Unix; [`UnavailableBattery`] stands in elsewhere and reports no battery.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -25,11 +26,26 @@ pub const SYSFS_ROOT: &str = "/sys/class/power_supply";
 /// Reads the host battery from a sysfs-like directory tree.
 ///
 /// The `capacity` and `status` files are read on every call, so a status
-/// report is never stale. A missing or unreadable battery reports "no
-/// battery" instead of failing the plugin.
-#[derive(Debug, Clone)]
+/// report is never stale. The resolved `BAT*` directory is cached to avoid
+/// scanning `/sys/class/power_supply` on every tick.
+#[derive(Debug)]
 pub struct SysfsBattery {
     root: PathBuf,
+    cached_primary: Mutex<Option<PathBuf>>,
+}
+
+impl Clone for SysfsBattery {
+    fn clone(&self) -> Self {
+        let cached = self
+            .cached_primary
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        Self {
+            root: self.root.clone(),
+            cached_primary: Mutex::new(cached),
+        }
+    }
 }
 
 impl SysfsBattery {
@@ -38,13 +54,17 @@ impl SysfsBattery {
     pub fn new() -> Self {
         Self {
             root: PathBuf::from(SYSFS_ROOT),
+            cached_primary: Mutex::new(None),
         }
     }
 
     /// Build an adapter over a test directory.
     #[must_use]
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            cached_primary: Mutex::new(None),
+        }
     }
 
     /// The primary battery directory, if one exists.
@@ -65,6 +85,19 @@ impl SysfsBattery {
             .into_iter()
             .find(|path| path.join("capacity").is_file())
     }
+
+    fn resolve_primary(&self) -> Option<PathBuf> {
+        if let Ok(guard) = self.cached_primary.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return Some(cached.clone());
+            }
+        }
+        let found = self.primary();
+        if let Ok(mut guard) = self.cached_primary.lock() {
+            *guard = found.clone();
+        }
+        found
+    }
 }
 
 impl Default for SysfsBattery {
@@ -73,10 +106,10 @@ impl Default for SysfsBattery {
     }
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_string())
+fn read_small_trimmed<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok().map(str::trim)
 }
 
 /// Interpret a `status` file and a `capacity` file.
@@ -110,14 +143,33 @@ fn interpret(capacity: &str, status: Option<&str>) -> BatteryStatus {
 #[async_trait]
 impl Battery for SysfsBattery {
     async fn status(&self) -> Result<BatteryStatus> {
-        let Some(primary) = self.primary() else {
-            return Ok(BatteryStatus::default());
+        let mut cap_buf = [0u8; 64];
+        let mut status_buf = [0u8; 64];
+        let primary = match self.resolve_primary() {
+            Some(p) => p,
+            None => return Ok(BatteryStatus::default()),
         };
-        let Some(capacity) = read_trimmed(&primary.join("capacity")) else {
-            return Ok(BatteryStatus::default());
+        let capacity = match read_small_trimmed(&primary.join("capacity"), &mut cap_buf) {
+            Some(c) => c,
+            None => {
+                // Re-scan once in case battery slot changed.
+                if let Ok(mut guard) = self.cached_primary.lock() {
+                    *guard = None;
+                }
+                let Some(fresh) = self.resolve_primary() else {
+                    return Ok(BatteryStatus::default());
+                };
+                match read_small_trimmed(&fresh.join("capacity"), &mut cap_buf) {
+                    Some(c) => {
+                        let status = read_small_trimmed(&fresh.join("status"), &mut status_buf);
+                        return Ok(interpret(c, status));
+                    }
+                    None => return Ok(BatteryStatus::default()),
+                }
+            }
         };
-        let status = read_trimmed(&primary.join("status"));
-        Ok(interpret(&capacity, status.as_deref()))
+        let status = read_small_trimmed(&primary.join("status"), &mut status_buf);
+        Ok(interpret(capacity, status))
     }
 }
 

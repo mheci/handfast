@@ -21,8 +21,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, Plugin, PluginAction, PluginContext, PluginError, PluginEvent,
     PluginFactory, PluginMeta, PluginOutput, RemoteCommandItem,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::helpers;
 use crate::roster;
 
 /// Longest accepted command key, in bytes.
@@ -65,12 +66,17 @@ impl std::error::Error for RemoteCommandError {}
 /// stringify it.
 #[must_use]
 pub fn parse_command_list(body: &Value) -> BTreeMap<String, RemoteCommand> {
-    let document = match body {
-        Value::String(text) => serde_json::from_str::<Value>(text).ok(),
-        other => Some(other.clone()),
-    };
-    let Some(Value::Object(map)) = document else {
-        return BTreeMap::new();
+    let parsed_string;
+    let map = match body {
+        Value::Object(map) => map,
+        Value::String(text) => {
+            parsed_string = serde_json::from_str::<Value>(text).ok();
+            match parsed_string.as_ref() {
+                Some(Value::Object(map)) => map,
+                _ => return BTreeMap::new(),
+            }
+        }
+        _ => return BTreeMap::new(),
     };
     let mut commands = BTreeMap::new();
     for (key, entry) in map {
@@ -88,7 +94,7 @@ pub fn parse_command_list(body: &Value) -> BTreeMap<String, RemoteCommand> {
                     && name.len() <= MAX_NAME_BYTES
                     && !name.chars().any(char::is_control)
             })
-            .unwrap_or(&key)
+            .unwrap_or(key.as_str())
             .to_string();
         let command = entry
             .get("command")
@@ -96,7 +102,14 @@ pub fn parse_command_list(body: &Value) -> BTreeMap<String, RemoteCommand> {
             .filter(|cmd| cmd.len() <= MAX_COMMAND_BYTES && !cmd.chars().any(char::is_control))
             .unwrap_or_default()
             .to_string();
-        commands.insert(key.clone(), RemoteCommand { key, name, command });
+        commands.insert(
+            key.clone(),
+            RemoteCommand {
+                key: key.clone(),
+                name,
+                command,
+            },
+        );
     }
     commands
 }
@@ -145,6 +158,79 @@ impl RemoteCommandsPlugin {
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
+
+    fn handle_tick(&mut self) -> Result<PluginOutput, PluginError> {
+        if self.pending.is_empty() {
+            return Ok(PluginOutput::new());
+        }
+        let mut output = PluginOutput::new();
+        for key in std::mem::take(&mut self.pending) {
+            output =
+                output.with_packet(helpers::packet_str(types::RUNCOMMAND_REQUEST, "key", key)?);
+        }
+        Ok(output)
+    }
+
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
+        match packet.ptype.as_str() {
+            types::RUNCOMMAND => {
+                let commands =
+                    parse_command_list(packet.body.get("commandList").unwrap_or(&Value::Null));
+                let count = commands.len();
+                self.commands = commands;
+                PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("peer offers {count} command(s)"),
+                })
+            }
+            types::RUNCOMMAND_OUTPUT => {
+                // Surface the peer's progress instead of dropping it: a desktop
+                // that asked for a command needs to know it finished.
+                let message = if packet.body.contains_key("commandFinished") {
+                    let success = packet
+                        .body
+                        .get("success")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let code = packet
+                        .body
+                        .get("exitCode")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    format!("peer command finished: success={success} exit={code}")
+                } else if packet.body.contains_key("commandStarted") {
+                    "peer command started".to_string()
+                } else {
+                    "peer command produced output".to_string()
+                };
+                PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message,
+                })
+            }
+            _ => PluginOutput::new(),
+        }
+    }
+
+    fn handle_action(&self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::RemoteCommandRun { key } => {
+                if !self.commands.contains_key(key) {
+                    return Err(PluginError::InvalidAction(
+                        RemoteCommandError::InvalidKey.to_string(),
+                    ));
+                }
+                let packet = helpers::packet_str(types::RUNCOMMAND_REQUEST, "key", key.clone())?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::RemoteCommandsList => {
+                let packet =
+                    helpers::packet_bool(types::RUNCOMMAND_REQUEST, "requestCommandList", true)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
+    }
 }
 
 #[async_trait]
@@ -169,18 +255,23 @@ impl Plugin for RemoteCommandsPlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_tick())
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
-        }
-        let mut output = PluginOutput::new();
-        for key in std::mem::take(&mut self.pending) {
-            output = output.with_packet(
-                Packet::new(types::RUNCOMMAND_REQUEST, json!({ "key": key }))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?,
-            );
-        }
-        Ok(output)
+        self.handle_tick()
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
     }
 
     async fn on_packet(
@@ -188,44 +279,15 @@ impl Plugin for RemoteCommandsPlugin {
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        match packet.ptype.as_str() {
-            types::RUNCOMMAND => {
-                let commands =
-                    parse_command_list(packet.body.get("commandList").unwrap_or(&Value::Null));
-                let count = commands.len();
-                self.commands = commands;
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("peer offers {count} command(s)"),
-                }))
-            }
-            types::RUNCOMMAND_OUTPUT => {
-                // Surface the peer's progress instead of dropping it: a desktop
-                // that asked for a command needs to know it finished.
-                let message = if packet.body.contains_key("commandFinished") {
-                    let success = packet
-                        .body
-                        .get("success")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let code = packet
-                        .body
-                        .get("exitCode")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(-1);
-                    format!("peer command finished: success={success} exit={code}")
-                } else if packet.body.contains_key("commandStarted") {
-                    "peer command started".to_string()
-                } else {
-                    "peer command produced output".to_string()
-                };
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                    level: LogLevel::Info,
-                    message,
-                }))
-            }
-            _ => Ok(PluginOutput::new()),
-        }
+        Ok(self.handle_packet(packet))
+    }
+
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
     }
 
     async fn on_action(
@@ -233,27 +295,7 @@ impl Plugin for RemoteCommandsPlugin {
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::RemoteCommandRun { key } => {
-                if !self.commands.contains_key(key) {
-                    return Err(PluginError::InvalidAction(
-                        RemoteCommandError::InvalidKey.to_string(),
-                    ));
-                }
-                let packet = Packet::new(types::RUNCOMMAND_REQUEST, json!({ "key": key }))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            PluginAction::RemoteCommandsList => {
-                let packet = Packet::new(
-                    types::RUNCOMMAND_REQUEST,
-                    json!({ "requestCommandList": true }),
-                )
-                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 
     async fn on_disconnect(
@@ -298,6 +340,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

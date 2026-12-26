@@ -40,7 +40,29 @@ const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| {
+        use rustls::crypto::ring::cipher_suite;
+        use rustls::crypto::ring::kx_group;
+
+        let mut provider = rustls::crypto::ring::default_provider();
+        // Prefer AES-128-GCM (10 AES-NI rounds vs 14 for AES-256-GCM) for LAN
+        // bulk throughput while retaining every standard TLS 1.3 and TLS 1.2
+        // cipher suite for interop with Android and KDE Connect desktop peers.
+        provider.cipher_suites = vec![
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ];
+        // Prefer X25519 before P-256 and P-384 for faster classical handshakes.
+        provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+        Arc::new(provider)
+    }))
 }
 
 /// Build the dialer's TLS server configuration once from DER material.

@@ -8,7 +8,7 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
 use crate::roster;
 
@@ -51,6 +51,8 @@ pub struct ClipboardPlugin {
     last_applied: Option<String>,
     /// Consecutive polls without a local clipboard change, driving adaptive backoff.
     unchanged_ticks: u32,
+    /// Last observed OS clipboard sequence counter (Windows fast path).
+    last_seq: u32,
     /// Latched when the host lacks a desktop clipboard adapter so ticks stop.
     adapter_missing: bool,
 }
@@ -64,6 +66,7 @@ impl ClipboardPlugin {
             last_sent: None,
             last_applied: None,
             unchanged_ticks: 0,
+            last_seq: 0,
             adapter_missing: false,
         }
     }
@@ -181,6 +184,42 @@ impl Plugin for ClipboardPlugin {
         false
     }
 
+    fn try_on_tick(
+        &mut self,
+        ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        let Some(clipboard) = ctx.desktop.clipboard.as_ref() else {
+            self.adapter_missing = true;
+            return Some(Ok(PluginOutput::new()));
+        };
+        self.adapter_missing = false;
+        if clipboard.try_is_unchanged(&mut self.last_seq) {
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
+            return Some(Ok(PluginOutput::new()));
+        }
+        let text = match clipboard.try_read_text()? {
+            Ok(text) => text,
+            Err(_) => return Some(Ok(PluginOutput::new())),
+        };
+        if !self.should_publish(text.as_deref()) {
+            if text.as_deref().is_none_or(str::is_empty) {
+                self.last_sent = None;
+                self.last_applied = None;
+            }
+            self.unchanged_ticks = self.unchanged_ticks.saturating_add(1);
+            return Some(Ok(PluginOutput::new()));
+        }
+        let text = text.unwrap_or_default();
+        let packet = match clipboard_packet(&text) {
+            Ok(pkt) => pkt,
+            Err(error) => return Some(Err(PluginError::InvalidPacket(error.to_string()))),
+        };
+        self.last_sent = Some(text);
+        self.last_applied = None;
+        self.unchanged_ticks = 0;
+        Some(Ok(PluginOutput::new().with_packet(packet)))
+    }
+
     async fn on_tick(&mut self, ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
         match self.poll(ctx).await {
             Ok(Some(packet)) => Ok(PluginOutput::new().with_packet(packet)),
@@ -293,7 +332,9 @@ impl PluginFactory for ClipboardFactory {
 ///
 /// Fails only if the packet body cannot be constructed.
 pub fn clipboard_packet(text: &str) -> Result<Packet, ProtoError> {
-    Packet::new(types::CLIPBOARD, json!({ "content": text }))
+    let mut body = Map::with_capacity(1);
+    body.insert("content".to_string(), Value::String(text.to_string()));
+    Packet::from_map(types::CLIPBOARD, body)
 }
 
 /// Build a clipboard connect packet with a millisecond timestamp.
@@ -302,10 +343,10 @@ pub fn clipboard_packet(text: &str) -> Result<Packet, ProtoError> {
 ///
 /// Fails only if the packet body cannot be constructed.
 pub fn clipboard_connect_packet(text: &str, timestamp_ms: i64) -> Result<Packet, ProtoError> {
-    Packet::new(
-        types::CLIPBOARD_CONNECT,
-        json!({ "content": text, "timestamp": timestamp_ms }),
-    )
+    let mut body = Map::with_capacity(2);
+    body.insert("content".to_string(), Value::String(text.to_string()));
+    body.insert("timestamp".to_string(), Value::from(timestamp_ms));
+    Packet::from_map(types::CLIPBOARD_CONNECT, body)
 }
 
 #[cfg(test)]
@@ -314,6 +355,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     fn device() -> Device {
         Device::new(

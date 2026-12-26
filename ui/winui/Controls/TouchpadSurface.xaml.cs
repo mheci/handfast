@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using System.Runtime.CompilerServices;
 using Windows.Foundation;
 using Windows.System;
 using Windows.UI;
@@ -48,40 +49,48 @@ public sealed class TouchpadAccumulator
         _accumY = 0.0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (int Dx, int Dy)? AccumulateMove(double rawDx, double rawDy, double sensitivity)
     {
-        if (!double.IsFinite(rawDx) || !double.IsFinite(rawDy))
+        if (!double.IsFinite(rawDx + rawDy))
         {
             return null;
         }
 
-        double scale = double.IsFinite(sensitivity) ? Math.Clamp(sensitivity, 0.1, 10.0) : 1.5;
-        _accumX += rawDx * scale;
-        _accumY += rawDy * scale;
-        DragDistance += Math.Sqrt((rawDx * rawDx) + (rawDy * rawDy));
+        double scale = (sensitivity >= 0.1 && sensitivity <= 10.0)
+            ? sensitivity
+            : (double.IsFinite(sensitivity) ? (sensitivity < 0.1 ? 0.1 : 10.0) : 1.5);
 
-        int dx = (int)Math.Truncate(_accumX);
-        int dy = (int)Math.Truncate(_accumY);
-        _accumX -= dx;
-        _accumY -= dy;
+        double ax = _accumX + (rawDx * scale);
+        double ay = _accumY + (rawDy * scale);
+        if (DragDistance < 4.0)
+        {
+            DragDistance += Math.Sqrt((rawDx * rawDx) + (rawDy * rawDy));
+        }
+
+        int dx = (int)ax;
+        int dy = (int)ay;
+        _accumX = ax - dx;
+        _accumY = ay - dy;
 
         return (dx != 0 || dy != 0) ? (dx, dy) : null;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (int Dx, int Dy)? AccumulateScroll(double rawDx, double rawDy)
     {
-        if (!double.IsFinite(rawDx) || !double.IsFinite(rawDy))
+        if (!double.IsFinite(rawDx + rawDy))
         {
             return null;
         }
 
-        _scrollAccumX += rawDx;
-        _scrollAccumY += rawDy;
+        double sx = _scrollAccumX + rawDx;
+        double sy = _scrollAccumY + rawDy;
 
-        int dx = (int)Math.Truncate(_scrollAccumX);
-        int dy = (int)Math.Truncate(_scrollAccumY);
-        _scrollAccumX -= dx;
-        _scrollAccumY -= dy;
+        int dx = (int)sx;
+        int dy = (int)sy;
+        _scrollAccumX = sx - dx;
+        _scrollAccumY = sy - dy;
 
         return (dx != 0 || dy != 0) ? (dx, dy) : null;
     }
@@ -106,6 +115,7 @@ public sealed partial class TouchpadSurface : UserControl
             typeof(TouchpadSurface),
             new PropertyMetadata(false, OnVisualPropertyChanged));
 
+    private const long HudThrottleMs = 50; // 20 Hz max HUD text layout rate during drags/scrolls
     private readonly TouchpadAccumulator _accumulator = new();
     private uint? _capturedPointerId;
     private Point _lastPos;
@@ -114,6 +124,7 @@ public sealed partial class TouchpadSurface : UserControl
     private PointerUpdateKind _pressedKind = PointerUpdateKind.Other;
     private DateTimeOffset _lastPrimaryTapTime = DateTimeOffset.MinValue;
     private Point _lastPrimaryTapPos;
+    private long _lastHudUpdateTickMs;
 
     public TouchpadSurface()
     {
@@ -172,6 +183,7 @@ public sealed partial class TouchpadSurface : UserControl
         _lastPos = pt.Position;
         _pressedKind = pt.Properties.PointerUpdateKind;
         _accumulator.BeginGesture();
+        _lastHudUpdateTickMs = 0;
         _lastPresenterPos = ComputeNormalizedMilli(pt.Position);
         PadBorder.CapturePointer(e.Pointer);
         UpdateReticle(pt.Position, active: true);
@@ -204,14 +216,24 @@ public sealed partial class TouchpadSurface : UserControl
                     }
                 }
                 _lastPresenterPos = (mx, my);
-                HudText.Text = $"LASER {mx / 10.0:0.0}%, {my / 10.0:0.0}%";
+                long now = Environment.TickCount64;
+                if ((now - _lastHudUpdateTickMs) >= HudThrottleMs)
+                {
+                    _lastHudUpdateTickMs = now;
+                    HudText.Text = $"LASER {mx / 10.0:0.0}%, {my / 10.0:0.0}%";
+                }
             }
             else
             {
                 if (_accumulator.AccumulateMove(rawDx, rawDy, Sensitivity) is (int dx, int dy))
                 {
                     PointerDeltaMoved?.Invoke(this, (dx, dy));
-                    HudText.Text = $"MOVE dx={dx:+#;-#;0} dy={dy:+#;-#;0}";
+                    long now = Environment.TickCount64;
+                    if ((now - _lastHudUpdateTickMs) >= HudThrottleMs)
+                    {
+                        _lastHudUpdateTickMs = now;
+                        HudText.Text = $"MOVE dx={dx:+#;-#;0} dy={dy:+#;-#;0}";
+                    }
                 }
             }
 
@@ -374,7 +396,12 @@ public sealed partial class TouchpadSurface : UserControl
         if (_accumulator.AccumulateScroll(rawDx, rawDy) is (int dx, int dy))
         {
             ScrollDeltaMoved?.Invoke(this, (dx, dy));
-            HudText.Text = $"SCROLL dx={dx:+#;-#;0} dy={dy:+#;-#;0}";
+            long now = Environment.TickCount64;
+            if ((now - _lastHudUpdateTickMs) >= HudThrottleMs)
+            {
+                _lastHudUpdateTickMs = now;
+                HudText.Text = $"SCROLL dx={dx:+#;-#;0} dy={dy:+#;-#;0}";
+            }
             e.Handled = true;
         }
     }

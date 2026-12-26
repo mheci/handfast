@@ -1,12 +1,14 @@
 //! Per-device plugin host with panic isolation.
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use futures_util::FutureExt;
 use handfast_desktop::Desktop;
 use handfast_proto::{Capabilities, Packet};
 
@@ -41,13 +43,25 @@ pub struct Dispatch {
 impl Dispatch {
     fn absorb(&mut self, output: PluginOutput) {
         if !output.packets.is_empty() {
-            self.packets.extend(output.packets);
+            if self.packets.is_empty() {
+                self.packets = output.packets;
+            } else {
+                self.packets.extend(output.packets);
+            }
         }
         if !output.events.is_empty() {
-            self.events.extend(output.events);
+            if self.events.is_empty() {
+                self.events = output.events;
+            } else {
+                self.events.extend(output.events);
+            }
         }
         if !output.transfers.is_empty() {
-            self.transfers.extend(output.transfers);
+            if self.transfers.is_empty() {
+                self.transfers = output.transfers;
+            } else {
+                self.transfers.extend(output.transfers);
+            }
         }
     }
 
@@ -57,6 +71,27 @@ impl Dispatch {
             || !self.transfers.is_empty()
             || !self.errors.is_empty()
     }
+}
+
+struct CatchUnwindFuture<F>(AssertUnwindSafe<F>);
+
+impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *this.0).poll(cx))) {
+            Ok(Poll::Ready(val)) => Poll::Ready(Ok(val)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+enum FirstStep<'a> {
+    Ready(Result<PluginOutput, PluginError>),
+    Pending(Pin<Box<dyn Future<Output = Result<PluginOutput, PluginError>> + Send + 'a>>),
+    Panicked,
 }
 
 enum Call<'a> {
@@ -97,44 +132,68 @@ async fn invoke(
         desktop,
         config,
     };
-    let ctx_ref = &mut ctx;
-    let mut future = match std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let p = plugin;
-        let c = ctx_ref;
-        match call {
-            Call::Connect => p.on_connect(c),
-            Call::Packet(packet) => p.on_packet(c, packet),
-            Call::Disconnect => p.on_disconnect(c),
-            Call::Tick => p.on_tick(c),
-            Call::Action(action) => p.on_action(c, action),
-        }
-    })) {
-        Ok(fut) => fut,
-        Err(_) => {
-            return Err(RuntimeError::PluginPanicked {
-                plugin: plugin_name,
-            })
-        }
-    };
-
-    // Fast path: poll once inline under `catch_unwind` without allocating or
-    // registering a 5-second Tokio timer-wheel entry when the plugin completes
-    // synchronously (99%+ of hot-path calls).
-    let first_poll = std::future::poll_fn(|cx| {
-        match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-            Ok(Poll::Ready(res)) => Poll::Ready(Some(Ok(res))),
-            Ok(Poll::Pending) => Poll::Ready(None),
-            Err(payload) => Poll::Ready(Some(Err(payload))),
+    // Single `catch_unwind` frame covers:
+    // 1. Synchronous `try_on_*` fast path (zero `Box::pin`, zero timer).
+    // 2. Async future construction + first inline poll (zero timer when ready).
+    // Only if the first poll yields `Poll::Pending` do we arm the 5s timeout.
+    let mut state = Some((plugin, &mut ctx, call));
+    let first = std::future::poll_fn(|cx| {
+        let Some((p, c, call)) = state.take() else {
+            return Poll::Ready(FirstStep::Panicked);
+        };
+        match std::panic::catch_unwind(AssertUnwindSafe(move || {
+            let p = p;
+            let c = c;
+            let mut fut = match call {
+                Call::Connect => p.on_connect(c),
+                Call::Disconnect => p.on_disconnect(c),
+                Call::Packet(packet) => {
+                    if let Some(res) = p.try_on_packet(&mut *c, packet) {
+                        return FirstStep::Ready(res);
+                    }
+                    p.on_packet(c, packet)
+                }
+                Call::Tick => {
+                    if let Some(res) = p.try_on_tick(&mut *c) {
+                        return FirstStep::Ready(res);
+                    }
+                    p.on_tick(c)
+                }
+                Call::Action(action) => {
+                    if let Some(res) = p.try_on_action(&mut *c, action) {
+                        return FirstStep::Ready(res);
+                    }
+                    p.on_action(c, action)
+                }
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(res) => FirstStep::Ready(res),
+                Poll::Pending => FirstStep::Pending(fut),
+            }
+        })) {
+            Ok(step) => Poll::Ready(step),
+            Err(_) => Poll::Ready(FirstStep::Panicked),
         }
     })
     .await;
 
-    let outcome = match first_poll {
-        Some(res) => Ok(res),
-        None => tokio::time::timeout(PLUGIN_TIMEOUT, AssertUnwindSafe(future).catch_unwind()).await,
+    let future = match first {
+        FirstStep::Ready(Ok(output)) => return Ok(output),
+        FirstStep::Ready(Err(source)) => {
+            return Err(RuntimeError::PluginFailed {
+                plugin: plugin_name,
+                source,
+            })
+        }
+        FirstStep::Panicked => {
+            return Err(RuntimeError::PluginPanicked {
+                plugin: plugin_name,
+            })
+        }
+        FirstStep::Pending(fut) => fut,
     };
 
-    match outcome {
+    match tokio::time::timeout(PLUGIN_TIMEOUT, CatchUnwindFuture(AssertUnwindSafe(future))).await {
         Ok(Ok(Ok(output))) => Ok(output),
         Ok(Ok(Err(source))) => Err(RuntimeError::PluginFailed {
             plugin: plugin_name,
@@ -158,6 +217,38 @@ const fn bit(idx: usize) -> u64 {
     }
 }
 
+/// Fast non-cryptographic FNV-1a hasher for small static `&'static str` tables.
+#[derive(Default, Clone, Copy)]
+struct FnvBuildHasher;
+
+struct FnvHasher(u64);
+
+impl std::hash::BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Owns the plugin instances for one device.
 pub struct DeviceHost {
     device: Device,
@@ -165,19 +256,22 @@ pub struct DeviceHost {
     config: Arc<PluginConfig>,
     plugins: Vec<Box<dyn Plugin>>,
     metas: Vec<&'static PluginMeta>,
-    name_index: HashMap<&'static str, usize>,
-    incoming_mask: HashMap<&'static str, u64>,
+    name_index: HashMap<&'static str, usize, FnvBuildHasher>,
+    incoming_mask: HashMap<&'static str, u64, FnvBuildHasher>,
+    last_incoming: (&'static str, u64),
     telemetry_indices: Vec<usize>,
+    telemetry_mask: u64,
+    tick_mask: u64,
     implemented_mask: u64,
     desktop_supported_mask: u64,
     enabled_mask: u64,
     user_disabled_mask: u64,
     failed_mask: u64,
     failure_reasons: Vec<Option<String>>,
-    slot_templates: Vec<PluginSlotStatus>,
+    slot_templates: Arc<[PluginSlotStatus]>,
     next_due: Vec<Option<Instant>>,
     telemetry_revision: u64,
-    cached_telemetry: Mutex<Option<(u64, DeviceTelemetry)>>,
+    cached_telemetry: Mutex<Option<(u64, Arc<DeviceTelemetry>)>>,
 }
 
 impl DeviceHost {
@@ -198,9 +292,12 @@ impl DeviceHost {
         let plugins = registry.create_all();
         let len = plugins.len();
         let mut metas = Vec::with_capacity(len);
-        let mut name_index = HashMap::with_capacity(len);
-        let mut incoming_mask: HashMap<&'static str, u64> = HashMap::with_capacity(len * 2);
+        let mut name_index = HashMap::with_capacity_and_hasher(len, FnvBuildHasher);
+        let mut incoming_mask: HashMap<&'static str, u64, FnvBuildHasher> =
+            HashMap::with_capacity_and_hasher(len * 2, FnvBuildHasher);
         let mut telemetry_indices = Vec::new();
+        let mut telemetry_mask = 0u64;
+        let mut tick_mask = 0u64;
         let mut implemented_mask = 0u64;
         let mut desktop_supported_mask = 0u64;
         let mut enabled_mask = 0u64;
@@ -228,6 +325,10 @@ impl DeviceHost {
             }
             if plugin.has_telemetry() {
                 telemetry_indices.push(idx);
+                telemetry_mask |= mask;
+            }
+            if plugin.has_tick_work() {
+                tick_mask |= mask;
             }
             slot_templates.push(slot_status_from_meta(
                 meta,
@@ -245,17 +346,30 @@ impl DeviceHost {
             metas,
             name_index,
             incoming_mask,
+            last_incoming: ("", 0),
             telemetry_indices,
+            telemetry_mask,
+            tick_mask,
             implemented_mask,
             desktop_supported_mask,
             enabled_mask,
             user_disabled_mask: 0,
             failed_mask: 0,
             failure_reasons: vec![None; len],
-            slot_templates,
+            slot_templates: Arc::from(slot_templates),
             next_due: vec![None; len],
             telemetry_revision: 1,
             cached_telemetry: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn refresh_tick_bit(&mut self, idx: usize) {
+        let mask = bit(idx);
+        if idx < self.plugins.len() && self.plugins[idx].has_tick_work() {
+            self.tick_mask |= mask;
+        } else {
+            self.tick_mask &= !mask;
         }
     }
 
@@ -269,8 +383,10 @@ impl DeviceHost {
         let meta = self.metas[idx];
         let is_enabled = (self.enabled_mask & mask) != 0;
         let fault = self.failure_reasons[idx].as_deref();
-        self.slot_templates[idx] =
-            slot_status_from_meta(meta, &self.desktop, Some(is_enabled), fault);
+        let updated = slot_status_from_meta(meta, &self.desktop, Some(is_enabled), fault);
+        let mut slots = self.slot_templates.to_vec();
+        slots[idx] = updated;
+        self.slot_templates = Arc::from(slots);
     }
 
     fn record_fault(&mut self, idx: usize, reason: String) {
@@ -312,6 +428,7 @@ impl DeviceHost {
             self.user_disabled_mask |= mask;
             self.enabled_mask &= !mask;
         }
+        self.refresh_tick_bit(idx);
         self.sync_slot_template(idx);
         self.bump_revision();
         true
@@ -369,6 +486,7 @@ impl DeviceHost {
                     Err(error) => result.errors.push(error),
                 }
             }
+            self.refresh_tick_bit(idx);
             return result;
         }
 
@@ -408,6 +526,7 @@ impl DeviceHost {
                 }
             }
         }
+        self.refresh_tick_bit(idx);
         result
     }
 
@@ -455,22 +574,32 @@ impl DeviceHost {
         Ok(Capabilities::new(incoming, outgoing)?)
     }
 
+    /// Assemble a shared, cached [`DeviceTelemetry`] and 31-plugin health
+    /// snapshot using this host's installed desktop adapters.
+    ///
+    /// Subsequent calls while [`Self::telemetry_revision`] is unchanged return
+    /// an O(1) [`Arc::clone`] with zero heap allocations.
+    #[must_use]
+    pub fn telemetry_arc(&self) -> Arc<DeviceTelemetry> {
+        if let Ok(guard) = self.cached_telemetry.lock() {
+            if let Some((rev, ref cached)) = *guard {
+                if rev == self.telemetry_revision {
+                    return Arc::clone(cached);
+                }
+            }
+        }
+        let snapshot = Arc::new(self.build_own_telemetry());
+        if let Ok(mut guard) = self.cached_telemetry.lock() {
+            *guard = Some((self.telemetry_revision, Arc::clone(&snapshot)));
+        }
+        snapshot
+    }
+
     /// Assemble a structured [`DeviceTelemetry`] and 31-plugin health snapshot
     /// using this host's installed desktop adapters.
     #[must_use]
     pub fn telemetry(&self) -> DeviceTelemetry {
-        if let Ok(guard) = self.cached_telemetry.lock() {
-            if let Some((rev, ref cached)) = *guard {
-                if rev == self.telemetry_revision {
-                    return cached.clone();
-                }
-            }
-        }
-        let snapshot = self.build_own_telemetry();
-        if let Ok(mut guard) = self.cached_telemetry.lock() {
-            *guard = Some((self.telemetry_revision, snapshot.clone()));
-        }
-        snapshot
+        (*self.telemetry_arc()).clone()
     }
 
     fn build_own_telemetry(&self) -> DeviceTelemetry {
@@ -481,7 +610,7 @@ impl DeviceHost {
                 self.plugins[idx].telemetry(&mut snapshot);
             }
         }
-        snapshot.plugins.clone_from(&self.slot_templates);
+        snapshot.plugins = Arc::clone(&self.slot_templates);
         snapshot
     }
 
@@ -510,7 +639,7 @@ impl DeviceHost {
                 fault,
             ));
         }
-        snapshot.plugins = slots;
+        snapshot.plugins = Arc::from(slots);
         snapshot
     }
 
@@ -566,6 +695,7 @@ impl DeviceHost {
                     result.errors.push(error);
                 }
             }
+            self.refresh_tick_bit(idx);
         }
         self.bump_revision();
         result
@@ -573,15 +703,73 @@ impl DeviceHost {
 
     /// Dispatch one packet to every matching plugin.
     pub async fn dispatch(&mut self, packet: &Packet) -> Dispatch {
-        let mut result = Dispatch::default();
-        let Some(&registered) = self.incoming_mask.get(packet.ptype.as_str()) else {
-            return result;
+        let ptype = packet.ptype.as_str();
+        let registered = if self.last_incoming.0 == ptype {
+            self.last_incoming.1
+        } else {
+            let Some((&key, &mask)) = self.incoming_mask.get_key_value(ptype) else {
+                return Dispatch::default();
+            };
+            self.last_incoming = (key, mask);
+            mask
         };
-        let mut targets =
+        let matched_targets =
             registered & self.implemented_mask & self.enabled_mask & !self.failed_mask;
-        if targets == 0 {
-            return result;
+        if matched_targets == 0 {
+            return Dispatch::default();
         }
+        // Single-target fast path (99%+ of packet types): move `PluginOutput`
+        // vectors straight into `Dispatch` with zero intermediate `Vec` merges.
+        if matched_targets & (matched_targets - 1) == 0 {
+            let idx = matched_targets.trailing_zeros() as usize;
+            if idx >= self.plugins.len() {
+                return Dispatch::default();
+            }
+            let name = self.metas[idx].name;
+            let outcome = invoke(
+                self.plugins[idx].as_mut(),
+                name,
+                &self.device,
+                &self.desktop,
+                &self.config,
+                Call::Packet(packet),
+            )
+            .await;
+            self.next_due[idx] = None;
+            self.refresh_tick_bit(idx);
+            return match outcome {
+                Ok(output) => {
+                    if (matched_targets & self.telemetry_mask) != 0 {
+                        self.bump_revision();
+                    }
+                    Dispatch {
+                        packets: output.packets,
+                        events: output.events,
+                        transfers: output.transfers,
+                        errors: Vec::new(),
+                    }
+                }
+                Err(error) => {
+                    let fatal = is_fatal_plugin_error(&error);
+                    if fatal {
+                        self.record_fault(idx, error.to_string());
+                    }
+                    if fatal || (matched_targets & self.telemetry_mask) != 0 {
+                        self.bump_revision();
+                    }
+                    Dispatch {
+                        packets: Vec::new(),
+                        events: Vec::new(),
+                        transfers: Vec::new(),
+                        errors: vec![error],
+                    }
+                }
+            };
+        }
+
+        let mut result = Dispatch::default();
+        let mut targets = matched_targets;
+        let mut had_fault = false;
         while targets != 0 {
             let idx = targets.trailing_zeros() as usize;
             targets &= targets - 1;
@@ -602,21 +790,26 @@ impl DeviceHost {
                 Ok(output) => result.absorb(output),
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
+                        had_fault = true;
                         self.record_fault(idx, error.to_string());
                     }
                     result.errors.push(error);
                 }
             }
             self.next_due[idx] = None;
+            self.refresh_tick_bit(idx);
         }
-        self.bump_revision();
+        if had_fault || (matched_targets & self.telemetry_mask) != 0 {
+            self.bump_revision();
+        }
         result
     }
 
     /// Whether at least one active plugin currently has tick work.
     #[must_use]
     pub fn has_tick_work(&self) -> bool {
-        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
@@ -633,7 +826,8 @@ impl DeviceHost {
     #[must_use]
     pub fn next_tick_interval(&self) -> Option<Duration> {
         let mut min_interval: Option<Duration> = None;
-        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
@@ -658,7 +852,8 @@ impl DeviceHost {
     #[must_use]
     pub fn next_tick_delay_at(&self, now: Instant) -> Option<Duration> {
         let mut earliest: Option<Duration> = None;
-        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
@@ -692,16 +887,19 @@ impl DeviceHost {
     pub async fn on_tick_scheduled(&mut self, now: Instant) -> (Dispatch, Option<Duration>) {
         let mut result = Dispatch::default();
         let mut had_fault = false;
-        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
             if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
                 self.next_due[idx] = None;
+                self.tick_mask &= !bit(idx);
                 continue;
             }
             let Some(pre_interval) = self.plugins[idx].next_tick_interval() else {
                 self.next_due[idx] = None;
+                self.tick_mask &= !bit(idx);
                 continue;
             };
             if !pre_interval.is_zero() {
@@ -727,6 +925,7 @@ impl DeviceHost {
                     self.next_due[idx] = self.plugins[idx]
                         .next_tick_interval()
                         .map(|next| now + next);
+                    self.refresh_tick_bit(idx);
                 }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
@@ -735,6 +934,7 @@ impl DeviceHost {
                         self.next_due[idx] = None;
                     }
                     result.errors.push(error);
+                    self.refresh_tick_bit(idx);
                 }
             }
         }
@@ -753,11 +953,13 @@ impl DeviceHost {
     pub async fn on_tick(&mut self) -> Dispatch {
         let mut result = Dispatch::default();
         let mut had_fault = false;
-        let mut active = self.implemented_mask & self.enabled_mask & !self.failed_mask;
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
             if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
+                self.tick_mask &= !bit(idx);
                 continue;
             }
             let name = self.metas[idx].name;
@@ -771,13 +973,17 @@ impl DeviceHost {
             )
             .await
             {
-                Ok(output) => result.absorb(output),
+                Ok(output) => {
+                    result.absorb(output);
+                    self.refresh_tick_bit(idx);
+                }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
                         had_fault = true;
                         self.record_fault(idx, error.to_string());
                     }
                     result.errors.push(error);
+                    self.refresh_tick_bit(idx);
                 }
             }
         }
@@ -860,6 +1066,7 @@ impl DeviceHost {
             });
             return result;
         }
+        let mut had_fault = false;
         match invoke(
             self.plugins[idx].as_mut(),
             meta.name,
@@ -873,13 +1080,17 @@ impl DeviceHost {
             Ok(output) => result.absorb(output),
             Err(error) => {
                 if is_fatal_plugin_error(&error) {
+                    had_fault = true;
                     self.record_fault(idx, error.to_string());
                 }
                 result.errors.push(error);
             }
         }
         self.next_due[idx] = None;
-        self.bump_revision();
+        self.refresh_tick_bit(idx);
+        if had_fault || (mask & self.telemetry_mask) != 0 {
+            self.bump_revision();
+        }
         result
     }
 }

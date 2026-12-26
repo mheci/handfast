@@ -11,14 +11,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use handfast_proto::frame::{decode_json, encode_json_into, write_json_into};
 use handfast_proto::{
     DeviceId, Identity, IdentityHello, Packet, ProtoError, MAX_TCP_PORT, MIN_TCP_PORT,
 };
 use rustls::pki_types::ServerName;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-    ReadHalf, WriteHalf,
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
+    WriteHalf,
 };
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
@@ -180,7 +181,7 @@ pub(crate) async fn accept_handshake(
     configure_socket(&tcp, limits)?;
     let remote_addr = tcp.peer_addr()?;
 
-    let hello = read_hello(&mut tcp, limits).await?;
+    let hello = read_hello_tcp(&mut tcp, limits).await?;
     if &hello.target_device_id != local.device_id() {
         return Err(NetError::Proto(handfast_proto::ProtoError::Identity(
             format!(
@@ -202,7 +203,7 @@ pub(crate) async fn accept_handshake(
     )
     .await
     .map_err(|_| NetError::Timeout("tls handshake"))??;
-    let mut stream: TlsStream<TcpStream> = stream.into();
+    let stream: TlsStream<TcpStream> = stream.into();
     tracing::debug!(
         %remote_addr,
         version = ?stream.get_ref().1.protocol_version(),
@@ -211,8 +212,19 @@ pub(crate) async fn accept_handshake(
 
     let certificate = peer_certificate(&stream)?;
     certificate.check(&peer_id, trust)?;
+    let (reader, writer) = tokio::io::split(stream);
+    let mut link_reader = LinkReader {
+        reader: BufReader::with_capacity(32 * 1024, reader),
+        line: Vec::with_capacity(512),
+    };
+    let mut link_writer = LinkWriter {
+        writer,
+        write_timeout: limits.write_timeout,
+        line: Vec::with_capacity(512),
+    };
     let identity = exchange_identity(
-        &mut stream,
+        &mut link_reader,
+        &mut link_writer,
         local.identity(),
         &certificate,
         &peer_id,
@@ -220,34 +232,49 @@ pub(crate) async fn accept_handshake(
     )
     .await?;
 
-    let (reader, writer) = tokio::io::split(stream);
     Ok(Link {
         peer: LinkedPeer {
             identity,
             certificate,
             remote_addr,
         },
-        reader: LinkReader {
-            reader: BufReader::with_capacity(32 * 1024, reader),
-            line: Vec::with_capacity(512),
-        },
-        writer: LinkWriter {
-            writer,
-            write_timeout: limits.write_timeout,
-            line: Vec::with_capacity(512),
-        },
+        reader: link_reader,
+        writer: link_writer,
         permit,
     })
 }
 
-/// Bind the first free IPv4 port from `min` through `max`.
+/// Default IPv4 bind address: `127.0.0.1` inside unit tests or headless/loopback
+/// test runs so Windows Defender Firewall never prompts for ephemeral test binaries,
+/// and `0.0.0.0` for production LAN daemons.
+pub(crate) fn default_bind_ip() -> std::net::Ipv4Addr {
+    if cfg!(any(test, feature = "test-support"))
+        || std::env::var_os("HANDFAST_LOOPBACK_ONLY").is_some()
+        || std::env::var_os("HANDFAST_HEADLESS_DESKTOP").is_some()
+    {
+        std::net::Ipv4Addr::LOCALHOST
+    } else {
+        std::net::Ipv4Addr::UNSPECIFIED
+    }
+}
+
+/// Bind the first free IPv4 port from `min` through `max` on `default_bind_ip()`.
 ///
 /// The link listener and the payload sender share this helper so both use the
 /// same `SO_REUSEADDR`, backlog and last-error handling.
 pub(crate) fn bind_tcp_in_range(min: u16, max: u16) -> std::io::Result<TcpListener> {
+    bind_tcp_in_range_on(default_bind_ip(), min, max)
+}
+
+/// Bind the first free IPv4 port from `min` through `max` on `ip`.
+pub(crate) fn bind_tcp_in_range_on(
+    ip: std::net::Ipv4Addr,
+    min: u16,
+    max: u16,
+) -> std::io::Result<TcpListener> {
     let mut last_error = None;
     for port in min..=max {
-        let address = SocketAddr::from(([0, 0, 0, 0], port));
+        let address = SocketAddr::from((ip, port));
         match bind_one(address) {
             Ok(listener) => return Ok(listener),
             Err(error) => last_error = Some(error),
@@ -311,7 +338,7 @@ pub async fn connect(
     let stream = timeout(limits.handshake_timeout, acceptor.accept(tcp))
         .await
         .map_err(|_| NetError::Timeout("tls handshake"))??;
-    let mut stream: TlsStream<TcpStream> = stream.into();
+    let stream: TlsStream<TcpStream> = stream.into();
     tracing::debug!(
         %remote_addr,
         version = ?stream.get_ref().1.protocol_version(),
@@ -320,8 +347,19 @@ pub async fn connect(
 
     let certificate = peer_certificate(&stream)?;
     certificate.check(expected, trust)?;
+    let (reader, writer) = tokio::io::split(stream);
+    let mut link_reader = LinkReader {
+        reader: BufReader::with_capacity(32 * 1024, reader),
+        line: Vec::with_capacity(512),
+    };
+    let mut link_writer = LinkWriter {
+        writer,
+        write_timeout: limits.write_timeout,
+        line: Vec::with_capacity(512),
+    };
     let identity = exchange_identity(
-        &mut stream,
+        &mut link_reader,
+        &mut link_writer,
         local.identity(),
         &certificate,
         expected,
@@ -329,22 +367,14 @@ pub async fn connect(
     )
     .await?;
 
-    let (reader, writer) = tokio::io::split(stream);
     Ok(Link {
         peer: LinkedPeer {
             identity,
             certificate,
             remote_addr,
         },
-        reader: LinkReader {
-            reader: BufReader::with_capacity(32 * 1024, reader),
-            line: Vec::with_capacity(512),
-        },
-        writer: LinkWriter {
-            writer,
-            write_timeout: limits.write_timeout,
-            line: Vec::with_capacity(512),
-        },
+        reader: link_reader,
+        writer: link_writer,
         permit,
     })
 }
@@ -456,10 +486,50 @@ impl LinkWriter {
         res
     }
 
+    /// Send a batch of newline-delimited packets in one coalesced TLS write
+    /// and flush.
+    pub(crate) async fn send_batch(&mut self, packets: &[Packet]) -> Result<()> {
+        let res = poll_once_or_timeout(
+            self.write_timeout,
+            send_lines(&mut self.writer, &mut self.line, packets, MAX_LINK_LINE),
+        )
+        .await
+        .map_err(|()| NetError::Timeout("line write"))?;
+        if self.line.capacity() > 64 * 1024 {
+            self.line = Vec::with_capacity(4096);
+        }
+        res
+    }
+
     /// Send TLS close-notify and close the link.
     pub async fn close(mut self) {
         let _ = self.writer.shutdown().await;
     }
+}
+
+/// Fast safe SWAR scan for `b'\n'`.
+#[inline]
+fn find_newline(haystack: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
+    let mut offset = 0usize;
+    let (chunks, remainder) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let x = word ^ NL;
+        if x.wrapping_sub(LO) & !x & HI != 0 {
+            if let Some(rel) = chunk.iter().position(|&b| b == b'\n') {
+                return Some(offset + rel);
+            }
+        }
+        offset += 8;
+    }
+    remainder
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|rel| offset + rel)
 }
 
 /// Maximum plaintext hello line, matching Android's `readLineBounded` cap.
@@ -483,9 +553,7 @@ async fn send_line<W: AsyncWrite + Unpin>(
     max: usize,
 ) -> Result<()> {
     let capacity = line.capacity();
-    line.clear();
-    packet.validate()?;
-    if let Err(error) = serde_json::to_writer(&mut *line, packet) {
+    if let Err(error) = encode_json_into(packet, line) {
         line.clear();
         return Err(error.into());
     }
@@ -500,13 +568,84 @@ async fn send_line<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Write a batch of compact JSON lines in one `write_all` + `flush`.
+async fn send_lines<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &mut Vec<u8>,
+    packets: &[Packet],
+    max: usize,
+) -> Result<()> {
+    if packets.is_empty() {
+        return Ok(());
+    }
+    let capacity = line.capacity();
+    line.clear();
+    for packet in packets {
+        let start = line.len();
+        if let Err(error) = write_json_into(packet, line) {
+            line.clear();
+            return Err(error.into());
+        }
+        let size = line.len() - start;
+        if size > max {
+            *line = Vec::with_capacity(capacity);
+            return Err(line_too_large(size, max));
+        }
+        line.push(b'\n');
+    }
+    writer.write_all(line).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 /// Write the plaintext hello as one compact JSON line.
 async fn write_hello<W: AsyncWrite + Unpin>(writer: &mut W, packet: &Packet) -> Result<()> {
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(512);
     send_line(writer, &mut line, packet, MAX_HELLO_LINE).await
 }
 
-async fn read_hello<R: AsyncRead + Unpin>(
+/// Read the plaintext hello over a raw TCP socket using `peek` + `read_exact`
+/// so TLS handshake bytes pipelined behind the newline remain untouched in the
+/// kernel socket buffer without 1-byte syscalls.
+async fn read_hello_tcp(tcp: &mut TcpStream, limits: &LinkLimits) -> Result<IdentityHello> {
+    let packet = timeout(
+        limits.handshake_timeout,
+        read_line_peek_tcp(tcp, MAX_HELLO_LINE),
+    )
+    .await
+    .map_err(|_| NetError::Timeout("plaintext hello"))??;
+    Ok(IdentityHello::from_packet(&packet)?)
+}
+
+async fn read_line_peek_tcp(tcp: &mut TcpStream, max: usize) -> Result<Packet> {
+    let mut line = Vec::with_capacity(512);
+    let mut peek_buf = [0u8; 4096];
+    loop {
+        let n = tcp.peek(&mut peek_buf).await?;
+        if n == 0 {
+            return Err(NetError::LinkClosed);
+        }
+        if let Some(pos) = find_newline(&peek_buf[..n]) {
+            if line.len() + pos > max {
+                return Err(line_too_large(line.len() + pos, max));
+            }
+            let old_len = line.len();
+            line.resize(old_len + pos + 1, 0);
+            tcp.read_exact(&mut line[old_len..]).await?;
+            line.pop();
+            return decode_line(&line);
+        }
+        if line.len() + n > max {
+            return Err(line_too_large(line.len() + n, max));
+        }
+        let old_len = line.len();
+        line.resize(old_len + n, 0);
+        tcp.read_exact(&mut line[old_len..]).await?;
+    }
+}
+
+#[cfg(test)]
+async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     limits: &LinkLimits,
 ) -> Result<IdentityHello> {
@@ -519,12 +658,13 @@ async fn read_hello<R: AsyncRead + Unpin>(
     Ok(IdentityHello::from_packet(&packet)?)
 }
 
-/// Read one newline-terminated JSON line, one byte at a time.
-///
-/// The hello leaves the raw socket to rustls, and the identity leaves the TLS
-/// stream to the buffered link reader, so the read must stop exactly at the
-/// newline. The loop also mirrors Android's `readLineBounded`.
-async fn read_line_unbuffered<R: AsyncRead + Unpin>(reader: &mut R, max: usize) -> Result<Packet> {
+/// Read one newline-terminated JSON line, one byte at a time (used by duplex
+/// stream unit tests).
+#[cfg(test)]
+async fn read_line_unbuffered<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Packet> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -561,7 +701,7 @@ async fn read_buffered_line_into<R: AsyncBufRead + Unpin>(
                 Err(NetError::LinkClosed)
             };
         }
-        let newline = available.iter().position(|byte| *byte == b'\n');
+        let newline = find_newline(available);
         let take = newline.unwrap_or(available.len());
         let total = line.len() + take;
         if total > max {
@@ -585,9 +725,7 @@ async fn read_buffered_line_into<R: AsyncBufRead + Unpin>(
 }
 
 fn decode_line(line: &[u8]) -> Result<Packet> {
-    let packet: Packet = serde_json::from_slice(line).map_err(ProtoError::from)?;
-    packet.validate()?;
-    Ok(packet)
+    Ok(decode_json(line)?)
 }
 
 fn line_too_large(size: usize, max: usize) -> NetError {
@@ -595,26 +733,38 @@ fn line_too_large(size: usize, max: usize) -> NetError {
 }
 
 async fn exchange_identity(
-    stream: &mut TlsStream<TcpStream>,
+    reader: &mut LinkReader,
+    writer: &mut LinkWriter,
     local: &Identity,
     certificate: &PeerCertificate,
     hello: &DeviceId,
     limits: &LinkLimits,
 ) -> Result<Identity> {
     let packet = local.to_packet()?;
-    let mut line = Vec::new();
     timeout(
         limits.identity_timeout,
-        send_line(stream, &mut line, &packet, MAX_IDENTITY_LINE),
+        send_line(
+            &mut writer.writer,
+            &mut writer.line,
+            &packet,
+            MAX_IDENTITY_LINE,
+        ),
     )
     .await
     .map_err(|_| NetError::Timeout("identity write"))??;
     let packet = timeout(
         limits.identity_timeout,
-        read_line_unbuffered(stream, MAX_IDENTITY_LINE),
+        read_buffered_line_into(&mut reader.reader, &mut reader.line, MAX_IDENTITY_LINE),
     )
     .await
-    .map_err(|_| NetError::Timeout("identity read"))??;
+    .map_err(|_| NetError::Timeout("identity read"))??
+    .ok_or(NetError::LinkClosed)?;
+    if reader.line.capacity() > 64 * 1024 {
+        reader.line = Vec::with_capacity(4096);
+    }
+    if writer.line.capacity() > 64 * 1024 {
+        writer.line = Vec::with_capacity(4096);
+    }
     let identity = Identity::from_packet(&packet)?;
     certificate.check_identity(hello, &identity)?;
     Ok(identity)
@@ -622,7 +772,7 @@ async fn exchange_identity(
 
 pub(crate) fn peer_certificate_der(
     stream: &TlsStream<TcpStream>,
-) -> std::result::Result<Vec<u8>, TlsError> {
+) -> std::result::Result<&[u8], TlsError> {
     let certificates = stream
         .get_ref()
         .1
@@ -634,12 +784,12 @@ pub(crate) fn peer_certificate_der(
             certificates.len()
         )));
     }
-    Ok(certificates[0].as_ref().to_vec())
+    Ok(certificates[0].as_ref())
 }
 
 fn peer_certificate(stream: &TlsStream<TcpStream>) -> Result<PeerCertificate> {
     let der = peer_certificate_der(stream)?;
-    PeerCertificate::parse(&der).map_err(NetError::Tls)
+    PeerCertificate::parse(der).map_err(NetError::Tls)
 }
 
 fn configure_socket(stream: &TcpStream, limits: &LinkLimits) -> Result<()> {

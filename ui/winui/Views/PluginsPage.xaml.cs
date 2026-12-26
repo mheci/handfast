@@ -11,7 +11,10 @@ namespace Handfast.WinUI.Views;
 
 public sealed partial class PluginsPage : Page
 {
-    private sealed record ScopeDeviceOption(string DeviceId, string Label);
+    private sealed record ScopeDeviceOption(string DeviceId, string Label)
+    {
+        public override string ToString() => Label;
+    }
 
     private readonly AppController _controller = App.Controller;
     private readonly RevisionGate _comboGate = new();
@@ -299,7 +302,6 @@ public sealed partial class PluginsPage : Page
 
         _syncingControls = true;
         DeviceScopeCombo.Items.Clear();
-        DeviceScopeCombo.DisplayMemberPath = nameof(ScopeDeviceOption.Label);
         ScopeDeviceOption? selectedOpt = null;
 
         foreach (PairedDevice dev in paired)

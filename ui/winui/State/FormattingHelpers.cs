@@ -549,6 +549,97 @@ public static class FormattingHelpers
         return string.Join(", ", parts);
     }
 
+    /// <summary>
+    /// O(1) phone-tail and case-insensitive email index built once per immutable contact list
+    /// so SMS thread filtering and timeline rendering avoid O(threads * contacts * phones) rescans.
+    /// </summary>
+    public sealed class ContactLookupIndex
+    {
+        private readonly Dictionary<string, string>? _byPhoneTail;
+        private readonly Dictionary<string, string>? _byEmail;
+
+        public ContactLookupIndex(IReadOnlyList<Interop.ContactSummary>? contacts)
+        {
+            if (contacts is null || contacts.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < contacts.Count; i++)
+            {
+                Interop.ContactSummary contact = contacts[i];
+                if (string.IsNullOrWhiteSpace(contact.FullName))
+                {
+                    continue;
+                }
+
+                for (int p = 0; p < contact.Phones.Count; p++)
+                {
+                    string tail = NormalizePhoneTail(contact.Phones[p]);
+                    if (tail.Length > 0)
+                    {
+                        (_byPhoneTail ??= new Dictionary<string, string>(contacts.Count, StringComparer.Ordinal))
+                            .TryAdd(tail, contact.FullName);
+                    }
+                }
+
+                for (int e = 0; e < contact.Emails.Count; e++)
+                {
+                    string email = contact.Emails[e].Trim();
+                    if (email.Length > 0)
+                    {
+                        (_byEmail ??= new Dictionary<string, string>(contacts.Count, StringComparer.OrdinalIgnoreCase))
+                            .TryAdd(email, contact.FullName);
+                    }
+                }
+            }
+        }
+
+        public string ResolveDisplayName(string? address, bool includeAddressWhenResolved = false)
+        {
+            if (string.IsNullOrWhiteSpace(address))
+            {
+                return "Unknown";
+            }
+
+            string trimmed = address.Trim();
+            if (_byPhoneTail is not null)
+            {
+                string targetTail = NormalizePhoneTail(trimmed);
+                if (targetTail.Length > 0 && _byPhoneTail.TryGetValue(targetTail, out string? name))
+                {
+                    return includeAddressWhenResolved ? $"{name} ({trimmed})" : name;
+                }
+            }
+
+            if (_byEmail is not null && _byEmail.TryGetValue(trimmed, out string? emailName))
+            {
+                return includeAddressWhenResolved ? $"{emailName} ({trimmed})" : emailName;
+            }
+
+            return trimmed;
+        }
+
+        public string ResolveConversationTitle(IReadOnlyList<string> addresses, long threadId)
+        {
+            if (addresses.Count == 0)
+            {
+                return $"Conversation #{threadId}";
+            }
+            if (addresses.Count == 1)
+            {
+                return ResolveDisplayName(addresses[0]);
+            }
+
+            var parts = new string[addresses.Count];
+            for (int i = 0; i < addresses.Count; i++)
+            {
+                parts[i] = ResolveDisplayName(addresses[i]);
+            }
+            return string.Join(", ", parts);
+        }
+    }
+
     public static DroppedTextKind ClassifyDroppedTextPayload(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
@@ -690,28 +781,89 @@ public static class FormattingHelpers
         {
             return string.Empty;
         }
-        var sb = new System.Text.StringBuilder(Math.Min(raw.Length, 256));
-        bool prevSpace = true;
-        for (int i = 0; i < raw.Length; i++)
+
+        int start = 0;
+        int end = raw.Length;
+        while (start < end && char.IsWhiteSpace(raw[start]))
+        {
+            start++;
+        }
+        while (end > start && char.IsWhiteSpace(raw[end - 1]))
+        {
+            end--;
+        }
+
+        bool needsCollapse = false;
+        bool prevSpace = false;
+        for (int i = start; i < end; i++)
         {
             char ch = raw[i];
             if (char.IsWhiteSpace(ch))
             {
-                if (!prevSpace)
+                if (ch != ' ' || prevSpace)
+                {
+                    needsCollapse = true;
+                    break;
+                }
+                prevSpace = true;
+            }
+            else
+            {
+                prevSpace = false;
+            }
+        }
+
+        if (!needsCollapse)
+        {
+            return (start == 0 && end == raw.Length)
+                ? raw
+                : raw.Substring(start, end - start);
+        }
+
+        int spanLen = end - start;
+        if (spanLen <= 256)
+        {
+            Span<char> buf = stackalloc char[spanLen];
+            int written = 0;
+            bool ws = false;
+            for (int i = start; i < end; i++)
+            {
+                char ch = raw[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!ws)
+                    {
+                        buf[written++] = ' ';
+                        ws = true;
+                    }
+                }
+                else
+                {
+                    buf[written++] = ch;
+                    ws = false;
+                }
+            }
+            return new string(buf[..written]);
+        }
+
+        var sb = new System.Text.StringBuilder(Math.Min(spanLen, 256));
+        bool prevWs = false;
+        for (int i = start; i < end; i++)
+        {
+            char ch = raw[i];
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevWs)
                 {
                     sb.Append(' ');
-                    prevSpace = true;
+                    prevWs = true;
                 }
             }
             else
             {
                 sb.Append(ch);
-                prevSpace = false;
+                prevWs = false;
             }
-        }
-        if (sb.Length > 0 && sb[^1] == ' ')
-        {
-            sb.Length--;
         }
         return sb.ToString();
     }

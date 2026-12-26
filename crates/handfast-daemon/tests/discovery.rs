@@ -228,7 +228,7 @@ fn stop(mut daemon: Child) {
 
 fn free_tcp_port() -> u16 {
     for port in MIN_TCP_PORT..=MAX_TCP_PORT {
-        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }

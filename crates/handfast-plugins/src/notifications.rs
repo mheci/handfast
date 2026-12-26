@@ -10,8 +10,9 @@ use handfast_runtime::{
     DeviceTelemetry, LogLevel, NotificationTelemetry, Plugin, PluginAction, PluginContext,
     PluginError, PluginEvent, PluginFactory, PluginMeta, PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 const MAX_ID_BYTES: usize = 256;
@@ -40,13 +41,12 @@ fn warn(message: String) -> PluginOutput {
     })
 }
 
-fn string_field(packet: &Packet, key: &str) -> String {
+fn str_field<'a>(packet: &'a Packet, key: &str) -> &'a str {
     packet
         .body
         .get(key)
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .to_string()
 }
 
 fn validate_field(
@@ -84,19 +84,19 @@ fn parse(packet: &Packet, device_id: &DeviceId) -> Result<Incoming, String> {
     if is_cancel {
         return Ok(Incoming::Cancel(id));
     }
-    let app_name = string_field(packet, "appName");
-    let title = string_field(packet, "title");
-    let mut text = string_field(packet, "text");
+    let app_name = str_field(packet, "appName");
+    let title = str_field(packet, "title");
+    let mut text = str_field(packet, "text");
     if title.is_empty() && text.is_empty() {
-        let ticker = string_field(packet, "ticker");
+        let ticker = str_field(packet, "ticker");
         if !ticker.is_empty() {
-            validate_field("ticker", &ticker, MAX_TEXT_BYTES, true)?;
+            validate_field("ticker", ticker, MAX_TEXT_BYTES, true)?;
             text = ticker;
         }
     }
-    validate_field("appName", &app_name, MAX_TEXT_BYTES, false)?;
-    validate_field("title", &title, MAX_TEXT_BYTES, true)?;
-    validate_field("text", &text, MAX_TEXT_BYTES, true)?;
+    validate_field("appName", app_name, MAX_TEXT_BYTES, false)?;
+    validate_field("title", title, MAX_TEXT_BYTES, true)?;
+    validate_field("text", text, MAX_TEXT_BYTES, true)?;
     let reply_id = packet
         .body
         .get("requestReplyId")
@@ -106,7 +106,8 @@ fn parse(packet: &Packet, device_id: &DeviceId) -> Result<Incoming, String> {
     if let Some(reply_id) = reply_id {
         validate_field("requestReplyId", reply_id, MAX_ID_BYTES, false)?;
     }
-    let mut notification = Notification::new(app_name, title, text);
+    let mut notification =
+        Notification::new(app_name.to_string(), title.to_string(), text.to_string());
     notification.id = Some(id);
     notification.reply_id = reply_id.map(ToString::to_string);
     let dismissable = packet
@@ -222,6 +223,15 @@ impl NotificationsPlugin {
         }
     }
 
+    fn is_non_dismissable(&self, id: &str, raw: &str) -> bool {
+        if let Some(item) = self.mirrored.get(id) {
+            return !item.dismissable;
+        }
+        self.mirrored
+            .values()
+            .any(|item| (item.id == id || raw_id(&item.id) == raw) && !item.dismissable)
+    }
+
     /// Queue a dismissal of one of the peer's notifications.
     ///
     /// # Errors
@@ -232,15 +242,11 @@ impl NotificationsPlugin {
             return Err(ControlError::InvalidId);
         }
         let raw = raw_id(id);
-        if self
-            .mirrored
-            .values()
-            .any(|item| (item.id == id || raw_id(&item.id) == raw) && !item.dismissable)
-        {
+        if self.is_non_dismissable(id, raw) {
             return Err(ControlError::InvalidId);
         }
         self.pending.push(
-            Packet::new(types::NOTIFICATION_REQUEST, json!({ "cancel": raw }))
+            helpers::packet_str(types::NOTIFICATION_REQUEST, "cancel", raw.to_string())
                 .map_err(|_| ControlError::InvalidId)?,
         );
         Ok(())
@@ -254,7 +260,7 @@ impl NotificationsPlugin {
     /// constant type and an object body.
     pub fn request_active(&mut self) -> Result<(), ControlError> {
         self.pending.push(
-            Packet::new(types::NOTIFICATION_REQUEST, json!({ "request": true }))
+            helpers::packet_bool(types::NOTIFICATION_REQUEST, "request", true)
                 .map_err(|_| ControlError::InvalidId)?,
         );
         Ok(())
@@ -272,15 +278,15 @@ impl NotificationsPlugin {
         if !valid_reply_message(message) {
             return Err(ControlError::InvalidMessage);
         }
+        let mut body = Map::with_capacity(2);
+        body.insert(
+            "requestReplyId".to_string(),
+            Value::String(raw_id(request_reply_id).to_string()),
+        );
+        body.insert("message".to_string(), Value::String(message.to_string()));
         self.pending.push(
-            Packet::new(
-                types::NOTIFICATION_REPLY,
-                json!({
-                    "requestReplyId": raw_id(request_reply_id),
-                    "message": message,
-                }),
-            )
-            .map_err(|_| ControlError::InvalidMessage)?,
+            helpers::packet_from_map(types::NOTIFICATION_REPLY, body)
+                .map_err(|_| ControlError::InvalidMessage)?,
         );
         Ok(())
     }
@@ -297,14 +303,92 @@ impl NotificationsPlugin {
         if !valid_action_label(action) {
             return Err(ControlError::InvalidMessage);
         }
+        let mut body = Map::with_capacity(2);
+        body.insert("key".to_string(), Value::String(raw_id(key).to_string()));
+        body.insert("action".to_string(), Value::String(action.to_string()));
         self.pending.push(
-            Packet::new(
-                types::NOTIFICATION_ACTION,
-                json!({ "key": raw_id(key), "action": action }),
-            )
-            .map_err(|_| ControlError::InvalidMessage)?,
+            helpers::packet_from_map(types::NOTIFICATION_ACTION, body)
+                .map_err(|_| ControlError::InvalidMessage)?,
         );
         Ok(())
+    }
+
+    fn handle_tick(&mut self) -> PluginOutput {
+        if self.pending.is_empty() {
+            return PluginOutput::new();
+        }
+        let mut output = PluginOutput::new();
+        output.packets = std::mem::take(&mut self.pending);
+        output
+    }
+
+    fn handle_action(&mut self, action: &PluginAction) -> Result<PluginOutput, PluginError> {
+        match action {
+            PluginAction::NotificationDismiss { id } => {
+                if !valid_key(id) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                let raw = raw_id(id).to_string();
+                if self.is_non_dismissable(id, &raw) {
+                    return Err(PluginError::InvalidAction(
+                        "notification is not dismissable".to_string(),
+                    ));
+                }
+                if self.mirrored.remove(id).is_none() {
+                    self.mirrored
+                        .retain(|key, _| key != id && raw_id(key) != raw);
+                }
+                let packet = helpers::packet_str(types::NOTIFICATION_REQUEST, "cancel", raw)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationReply {
+                request_reply_id,
+                message,
+            } => {
+                if !valid_key(request_reply_id) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                if !valid_reply_message(message) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidMessage.to_string(),
+                    ));
+                }
+                let mut body = Map::with_capacity(2);
+                body.insert(
+                    "requestReplyId".to_string(),
+                    Value::String(raw_id(request_reply_id).to_string()),
+                );
+                body.insert("message".to_string(), Value::String(message.clone()));
+                let packet = helpers::packet_from_map(types::NOTIFICATION_REPLY, body)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationAction { key, action } => {
+                if !valid_key(key) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidId.to_string(),
+                    ));
+                }
+                if !valid_action_label(action) {
+                    return Err(PluginError::InvalidAction(
+                        ControlError::InvalidMessage.to_string(),
+                    ));
+                }
+                let mut body = Map::with_capacity(2);
+                body.insert("key".to_string(), Value::String(raw_id(key).to_string()));
+                body.insert("action".to_string(), Value::String(action.clone()));
+                let packet = helpers::packet_from_map(types::NOTIFICATION_ACTION, body)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            PluginAction::NotificationRequestActive => {
+                let packet = helpers::packet_bool(types::NOTIFICATION_REQUEST, "request", true)?;
+                Ok(PluginOutput::new().with_packet(packet))
+            }
+            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
+        }
     }
 
     /// How many control packets are waiting for the next tick.
@@ -428,13 +512,27 @@ impl Plugin for NotificationsPlugin {
         true
     }
 
+    fn try_on_tick(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_tick()))
+    }
+
     async fn on_tick(&mut self, _ctx: &mut PluginContext<'_>) -> Result<PluginOutput, PluginError> {
-        if self.pending.is_empty() {
-            return Ok(PluginOutput::new());
+        Ok(self.handle_tick())
+    }
+
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        if packet.ptype == types::NOTIFICATION {
+            None
+        } else {
+            Some(Ok(PluginOutput::new()))
         }
-        let mut output = PluginOutput::new();
-        output.packets = std::mem::take(&mut self.pending);
-        Ok(output)
     }
 
     async fn on_packet(
@@ -478,83 +576,20 @@ impl Plugin for NotificationsPlugin {
         Ok(output)
     }
 
+    fn try_on_action(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        action: &PluginAction,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(self.handle_action(action))
+    }
+
     async fn on_action(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         action: &PluginAction,
     ) -> Result<PluginOutput, PluginError> {
-        match action {
-            PluginAction::NotificationDismiss { id } => {
-                if !valid_key(id) {
-                    return Err(PluginError::InvalidAction(
-                        ControlError::InvalidId.to_string(),
-                    ));
-                }
-                let raw = raw_id(id).to_string();
-                if self
-                    .mirrored
-                    .values()
-                    .any(|item| (item.id == *id || raw_id(&item.id) == raw) && !item.dismissable)
-                {
-                    return Err(PluginError::InvalidAction(
-                        "notification is not dismissable".to_string(),
-                    ));
-                }
-                self.mirrored
-                    .retain(|key, _| key != id && raw_id(key) != raw);
-                let packet = Packet::new(types::NOTIFICATION_REQUEST, json!({ "cancel": raw }))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            PluginAction::NotificationReply {
-                request_reply_id,
-                message,
-            } => {
-                if !valid_key(request_reply_id) {
-                    return Err(PluginError::InvalidAction(
-                        ControlError::InvalidId.to_string(),
-                    ));
-                }
-                if !valid_reply_message(message) {
-                    return Err(PluginError::InvalidAction(
-                        ControlError::InvalidMessage.to_string(),
-                    ));
-                }
-                let packet = Packet::new(
-                    types::NOTIFICATION_REPLY,
-                    json!({
-                        "requestReplyId": raw_id(request_reply_id),
-                        "message": message,
-                    }),
-                )
-                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            PluginAction::NotificationAction { key, action } => {
-                if !valid_key(key) {
-                    return Err(PluginError::InvalidAction(
-                        ControlError::InvalidId.to_string(),
-                    ));
-                }
-                if !valid_action_label(action) {
-                    return Err(PluginError::InvalidAction(
-                        ControlError::InvalidMessage.to_string(),
-                    ));
-                }
-                let packet = Packet::new(
-                    types::NOTIFICATION_ACTION,
-                    json!({ "key": raw_id(key), "action": action }),
-                )
-                .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            PluginAction::NotificationRequestActive => {
-                let packet = Packet::new(types::NOTIFICATION_REQUEST, json!({ "request": true }))
-                    .map_err(|error| PluginError::InvalidPacket(error.to_string()))?;
-                Ok(PluginOutput::new().with_packet(packet))
-            }
-            _ => Err(PluginError::UnsupportedAction(self.meta().name)),
-        }
+        self.handle_action(action)
     }
 
     fn telemetry(&self, telemetry: &mut DeviceTelemetry) {
@@ -582,6 +617,7 @@ mod tests {
     use handfast_desktop::MockDesktop;
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig};
+    use serde_json::json;
 
     const RAW_ID: &str = "0|com.example|1|null|1000";
 

@@ -22,8 +22,8 @@ pub use event::{BatteryState, Event, LogLevel, PluginEvent};
 pub use handfast_desktop::Desktop;
 pub use host::{DeviceHost, Dispatch};
 pub use plugin::{
-    DesktopRequirement, Plugin, PluginAction, PluginContext, PluginFactory, PluginMeta,
-    PluginOutput, PluginStatus, Registry, RemoteClickButton,
+    plugin_slots_from_metas, DesktopRequirement, Plugin, PluginAction, PluginContext,
+    PluginFactory, PluginMeta, PluginOutput, PluginStatus, Registry, RemoteClickButton,
 };
 pub use telemetry::{
     BatteryTelemetry, ConnectivityTelemetry, ContactSummary, ContactsTelemetry, DeviceTelemetry,

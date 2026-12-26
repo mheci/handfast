@@ -2,6 +2,7 @@
 //!
 //! [`run`] is the daemon composition root.
 
+pub mod cli;
 pub mod control;
 #[cfg(all(feature = "gui", not(windows)))]
 pub mod dialogs;

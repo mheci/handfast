@@ -7,8 +7,9 @@ use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
     PluginOutput,
 };
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
+use crate::helpers;
 use crate::roster;
 
 const ACTIONS: &[(&str, MediaAction)] = &[
@@ -166,14 +167,13 @@ async fn apply(media: &dyn Media, player: &str, request: &Request<'_>) -> Result
 
 /// Build the `kdeconnect.mpris` player list packet.
 fn player_list_packet(players: &[String]) -> Result<Packet, PluginError> {
-    Packet::new(
-        types::MPRIS,
-        json!({
-            "playerList": players,
-            "supportAlbumArtPayload": false,
-        }),
-    )
-    .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    let mut body = Map::with_capacity(2);
+    body.insert(
+        "playerList".to_string(),
+        Value::Array(players.iter().cloned().map(Value::String).collect()),
+    );
+    body.insert("supportAlbumArtPayload".to_string(), Value::Bool(false));
+    helpers::packet_from_map(types::MPRIS, body)
 }
 
 /// Build the `kdeconnect.mpris` now-playing packet for one player.
@@ -181,35 +181,34 @@ fn player_list_packet(players: &[String]) -> Result<Packet, PluginError> {
 /// Field names and units match the desktop client: `pos` and `length` are
 /// milliseconds, `volume` is 0-100 and the capability flags are booleans.
 fn now_playing_packet(player: &str, state: Option<&PlaybackState>) -> Result<Packet, PluginError> {
-    let mut body = serde_json::Map::new();
-    body.insert("player".to_string(), json!(player));
+    let mut body = Map::with_capacity(11);
+    body.insert("player".to_string(), Value::String(player.to_string()));
     match state {
         Some(state) => {
-            body.insert("isPlaying".to_string(), json!(state.playing));
-            body.insert("pos".to_string(), json!(state.position_ms));
-            body.insert("length".to_string(), json!(state.length_ms));
+            body.insert("isPlaying".to_string(), Value::Bool(state.playing));
+            body.insert("pos".to_string(), Value::from(state.position_ms));
+            body.insert("length".to_string(), Value::from(state.length_ms));
             if let Some(title) = &state.title {
-                body.insert("title".to_string(), json!(title));
+                body.insert("title".to_string(), Value::String(title.clone()));
             }
             if let Some(artist) = &state.artist {
-                body.insert("artist".to_string(), json!(artist));
+                body.insert("artist".to_string(), Value::String(artist.clone()));
             }
             if let Some(volume) = state.volume {
-                body.insert("volume".to_string(), json!(volume));
+                body.insert("volume".to_string(), Value::from(volume));
             }
-            body.insert("canPlay".to_string(), json!(true));
-            body.insert("canPause".to_string(), json!(true));
-            body.insert("canGoNext".to_string(), json!(true));
-            body.insert("canGoPrevious".to_string(), json!(true));
+            body.insert("canPlay".to_string(), Value::Bool(true));
+            body.insert("canPause".to_string(), Value::Bool(true));
+            body.insert("canGoNext".to_string(), Value::Bool(true));
+            body.insert("canGoPrevious".to_string(), Value::Bool(true));
         }
         None => {
-            body.insert("isPlaying".to_string(), json!(false));
-            body.insert("canPlay".to_string(), json!(false));
-            body.insert("canPause".to_string(), json!(false));
+            body.insert("isPlaying".to_string(), Value::Bool(false));
+            body.insert("canPlay".to_string(), Value::Bool(false));
+            body.insert("canPause".to_string(), Value::Bool(false));
         }
     }
-    Packet::new(types::MPRIS, Value::Object(body))
-        .map_err(|error| PluginError::InvalidPacket(error.to_string()))
+    helpers::packet_from_map(types::MPRIS, body)
 }
 
 /// Applies MPRIS transport and volume requests to desktop players.
@@ -380,6 +379,7 @@ mod tests {
     use handfast_desktop::{Desktop, MockDesktop, Result as DesktopResult};
     use handfast_proto::{DeviceId, DeviceName, DeviceType};
     use handfast_runtime::{Device, PluginConfig, PluginStatus};
+    use serde_json::json;
 
     struct RecordingMedia {
         players: Vec<String>,

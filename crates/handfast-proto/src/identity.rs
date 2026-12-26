@@ -1,5 +1,6 @@
 //! Device identity, capabilities and pairing bodies.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::error::{ProtoError, Result};
-use crate::packet::{is_valid_packet_type, Packet};
+use crate::packet::{deserialize_packet_id, is_valid_packet_type, Packet};
 use crate::types;
 
 /// Protocol version implemented by this crate.
@@ -26,9 +27,14 @@ pub const MAX_DEVICE_ID_LEN: usize = 38;
 pub const MAX_DEVICE_NAME_LEN: usize = 32;
 
 /// A validated KDE Connect device identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DeviceId(String);
+///
+/// Stored inline (32–38 ASCII bytes) so cloning, hashing, and comparing device
+/// identifiers perform zero heap allocations.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct DeviceId {
+    buf: [u8; MAX_DEVICE_ID_LEN],
+    len: u8,
+}
 
 impl DeviceId {
     /// Validate an existing identifier.
@@ -37,41 +43,109 @@ impl DeviceId {
     ///
     /// Fails when the identifier is outside 32-38 characters or contains
     /// characters outside ASCII alphanumerics, `-` and `_`.
-    pub fn new(value: impl Into<String>) -> Result<Self> {
-        let value = value.into();
-        if !(MIN_DEVICE_ID_LEN..=MAX_DEVICE_ID_LEN).contains(&value.len()) {
+    pub fn new(value: impl AsRef<str>) -> Result<Self> {
+        let value = value.as_ref();
+        let bytes = value.as_bytes();
+        if !(MIN_DEVICE_ID_LEN..=MAX_DEVICE_ID_LEN).contains(&bytes.len()) {
             return Err(ProtoError::Identity(format!(
                 "device id length {} outside {MIN_DEVICE_ID_LEN}-{MAX_DEVICE_ID_LEN}",
-                value.len()
+                bytes.len()
             )));
         }
-        if !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(ProtoError::Identity(
                 "device id contains invalid characters".to_string(),
             ));
         }
-        Ok(Self(value))
+        let mut buf = [0u8; MAX_DEVICE_ID_LEN];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            buf,
+            len: bytes.len() as u8,
+        })
     }
 
     /// Generate a new identifier from a random UUID.
     #[must_use]
     pub fn generate() -> Self {
-        Self(Uuid::new_v4().simple().to_string())
+        let mut buf = [0u8; MAX_DEVICE_ID_LEN];
+        let mut encode_buf = [0u8; 32];
+        let s = Uuid::new_v4().simple().encode_lower(&mut encode_buf);
+        let bytes = s.as_bytes();
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            buf,
+            len: bytes.len() as u8,
+        }
     }
 
     /// Borrow the identifier.
+    #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Debug for DeviceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceId").field(&self.as_str()).finish()
+    }
+}
+
+impl PartialOrd for DeviceId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DeviceId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Serialize for DeviceId {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceId {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DeviceIdVisitor;
+
+        impl serde::de::Visitor<'_> for DeviceIdVisitor {
+            type Value = DeviceId;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a KDE Connect device identifier")
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                DeviceId::new(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(DeviceIdVisitor)
     }
 }
 
 impl std::fmt::Display for DeviceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -88,17 +162,35 @@ impl DeviceName {
     /// `Unnamed device`.
     #[must_use]
     pub fn new(value: &str) -> Self {
-        const FORBIDDEN: &[char] = &[
-            '"', '\'', ',', ';', ':', '.', '!', '?', '(', ')', '[', ']', '<', '>',
-        ];
-        let mut cleaned: String = value
-            .chars()
-            .filter(|ch| !is_unsafe_name_char(*ch) && !FORBIDDEN.contains(ch))
-            .collect();
-        cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        cleaned = cleaned.chars().take(MAX_DEVICE_NAME_LEN).collect();
-        if cleaned.trim().is_empty() {
-            cleaned = "Unnamed device".to_string();
+        let mut cleaned = String::with_capacity(value.len().min(MAX_DEVICE_NAME_LEN * 2));
+        let mut count = 0usize;
+        let mut pending_space = false;
+        for ch in value.chars() {
+            if is_unsafe_name_char(ch) || is_forbidden_name_char(ch) {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if count > 0 {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                if count >= MAX_DEVICE_NAME_LEN {
+                    break;
+                }
+                cleaned.push(' ');
+                count += 1;
+                pending_space = false;
+            }
+            if count >= MAX_DEVICE_NAME_LEN {
+                break;
+            }
+            cleaned.push(ch);
+            count += 1;
+        }
+        if cleaned.is_empty() {
+            cleaned.push_str("Unnamed device");
         }
         Self(cleaned)
     }
@@ -108,6 +200,14 @@ impl DeviceName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[inline]
+fn is_forbidden_name_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | ',' | ';' | ':' | '.' | '!' | '?' | '(' | ')' | '[' | ']' | '<' | '>'
+    )
 }
 
 fn is_unsafe_name_char(ch: char) -> bool {
@@ -302,11 +402,11 @@ impl Identity {
                 packet.ptype
             )));
         }
-        let device_id = required_str(&packet.body, "deviceId")?;
+        let device_id = required_str_ref(&packet.body, "deviceId")?;
         let device_id = DeviceId::new(device_id)?;
-        let device_name = required_str(&packet.body, "deviceName")?;
-        let device_name = DeviceName::new(&device_name);
-        let device_type = DeviceType::from_wire(&required_str(&packet.body, "deviceType")?);
+        let device_name = required_str_ref(&packet.body, "deviceName")?;
+        let device_name = DeviceName::new(device_name);
+        let device_type = DeviceType::from_wire(required_str_ref(&packet.body, "deviceType")?);
         let incoming = required_string_array(&packet.body, "incomingCapabilities")?;
         let outgoing = required_string_array(&packet.body, "outgoingCapabilities")?;
         let capabilities = Capabilities::new(incoming, outgoing)?;
@@ -347,10 +447,9 @@ impl Identity {
     }
 }
 
-fn required_str(body: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
+fn required_str_ref<'a>(body: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str> {
     body.get(key)
         .and_then(Value::as_str)
-        .map(ToString::to_string)
         .ok_or_else(|| ProtoError::Identity(format!("missing {key}")))
 }
 
@@ -441,7 +540,7 @@ impl IdentityHello {
             )));
         }
         let identity = hello_identity(&packet.body)?;
-        let target_device_id = DeviceId::new(required_str(&packet.body, "targetDeviceId")?)?;
+        let target_device_id = DeviceId::new(required_str_ref(&packet.body, "targetDeviceId")?)?;
         let target_protocol_version = target_protocol_version(&packet.body)?;
         if identity.device_id == target_device_id {
             return Err(ProtoError::Identity(
@@ -457,14 +556,14 @@ impl IdentityHello {
 }
 
 fn hello_identity(body: &serde_json::Map<String, Value>) -> Result<Identity> {
-    let device_name = optional_str(body, "deviceName")?.unwrap_or_default();
-    let device_type = optional_str(body, "deviceType")?.unwrap_or_default();
+    let device_name = optional_str_ref(body, "deviceName")?.unwrap_or("");
+    let device_type = optional_str_ref(body, "deviceType")?.unwrap_or("");
     let incoming = optional_string_array(body, "incomingCapabilities")?.unwrap_or_default();
     let outgoing = optional_string_array(body, "outgoingCapabilities")?.unwrap_or_default();
     Ok(Identity {
-        device_id: DeviceId::new(required_str(body, "deviceId")?)?,
-        device_name: DeviceName::new(&device_name),
-        device_type: DeviceType::from_wire(&device_type),
+        device_id: DeviceId::new(required_str_ref(body, "deviceId")?)?,
+        device_name: DeviceName::new(device_name),
+        device_type: DeviceType::from_wire(device_type),
         capabilities: Capabilities::new(incoming, outgoing)?,
         protocol_version: protocol_version(body, "protocolVersion")?,
         tcp_port: optional_tcp_port(body)?,
@@ -491,10 +590,13 @@ fn target_protocol_version(body: &serde_json::Map<String, Value>) -> Result<u8> 
     Ok(version)
 }
 
-fn optional_str(body: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>> {
+fn optional_str_ref<'a>(
+    body: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>> {
     match body.get(key) {
         None => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
         Some(_) => Err(ProtoError::Identity(format!("{key} must be a string"))),
     }
 }
@@ -635,9 +737,9 @@ impl DiscoveryAnnouncement {
                 packet.ptype
             )));
         }
-        let device_id = DeviceId::new(required_str(&packet.body, "deviceId")?)?;
-        let device_name = optional_str(&packet.body, "deviceName")?.unwrap_or_default();
-        let device_type = optional_str(&packet.body, "deviceType")?.unwrap_or_default();
+        let device_id = DeviceId::new(required_str_ref(&packet.body, "deviceId")?)?;
+        let device_name = optional_str_ref(&packet.body, "deviceName")?.unwrap_or("");
+        let device_type = optional_str_ref(&packet.body, "deviceType")?.unwrap_or("");
         let protocol_version = protocol_version(&packet.body, "protocolVersion")?;
         let tcp_port = packet
             .body
@@ -653,9 +755,87 @@ impl DiscoveryAnnouncement {
         }
         Ok(Self {
             device_id,
-            device_name: DeviceName::new(&device_name),
-            device_type: DeviceType::from_wire(&device_type),
+            device_name: DeviceName::new(device_name),
+            device_type: DeviceType::from_wire(device_type),
             protocol_version,
+            tcp_port,
+        })
+    }
+
+    /// Decode a UDP discovery announcement directly from raw JSON bytes without
+    /// materializing the full packet body or capability arrays.
+    ///
+    /// # Errors
+    ///
+    /// Fails on malformed JSON, a non-identity packet type, a missing or
+    /// malformed device ID, an unsupported protocol version, or a `tcpPort`
+    /// outside 1716-1764.
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct WireDiscoveryBody<'a> {
+            #[serde(rename = "deviceId", borrow)]
+            device_id: Option<Cow<'a, str>>,
+            #[serde(rename = "deviceName", default, borrow)]
+            device_name: Cow<'a, str>,
+            #[serde(rename = "deviceType", default, borrow)]
+            device_type: Cow<'a, str>,
+            #[serde(rename = "protocolVersion")]
+            protocol_version: Option<u64>,
+            #[serde(rename = "tcpPort")]
+            tcp_port: Option<u64>,
+        }
+
+        #[derive(Deserialize)]
+        struct WireDiscoveryPacket<'a> {
+            #[serde(rename = "id", default, deserialize_with = "deserialize_packet_id")]
+            id: i64,
+            #[serde(rename = "type", borrow)]
+            ptype: Cow<'a, str>,
+            #[serde(default, borrow)]
+            body: Option<WireDiscoveryBody<'a>>,
+        }
+
+        let wire: WireDiscoveryPacket<'_> = serde_json::from_slice(bytes)?;
+        let _ = wire.id;
+        if wire.ptype != types::IDENTITY {
+            return Err(ProtoError::Identity(format!(
+                "expected {}, got {}",
+                types::IDENTITY,
+                wire.ptype
+            )));
+        }
+        let body = wire
+            .body
+            .ok_or_else(|| ProtoError::Identity("missing deviceId".to_string()))?;
+        let device_id = body
+            .device_id
+            .ok_or_else(|| ProtoError::Identity("missing deviceId".to_string()))?;
+        let device_id = DeviceId::new(device_id.as_ref())?;
+        let version = body
+            .protocol_version
+            .ok_or_else(|| ProtoError::Identity("missing protocolVersion".to_string()))?;
+        let version = u8::try_from(version)
+            .map_err(|_| ProtoError::Identity("protocolVersion out of range".to_string()))?;
+        if version != PROTOCOL_VERSION {
+            return Err(ProtoError::Identity(format!(
+                "unsupported protocol version {version}"
+            )));
+        }
+        let tcp_port = body
+            .tcp_port
+            .ok_or_else(|| ProtoError::Identity("missing tcpPort".to_string()))?;
+        let tcp_port = u16::try_from(tcp_port)
+            .map_err(|_| ProtoError::Identity("invalid tcpPort".to_string()))?;
+        if !(MIN_TCP_PORT..=MAX_TCP_PORT).contains(&tcp_port) {
+            return Err(ProtoError::Identity(format!(
+                "tcpPort {tcp_port} outside {MIN_TCP_PORT}-{MAX_TCP_PORT}"
+            )));
+        }
+        Ok(Self {
+            device_id,
+            device_name: DeviceName::new(body.device_name.as_ref()),
+            device_type: DeviceType::from_wire(body.device_type.as_ref()),
+            protocol_version: version,
             tcp_port,
         })
     }

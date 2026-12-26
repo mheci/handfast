@@ -76,6 +76,35 @@ impl ConnectivityReportPlugin {
     pub const fn new() -> Self {
         Self { last_report: None }
     }
+
+    fn handle_packet(&mut self, packet: &Packet) -> PluginOutput {
+        if packet.ptype != types::CONNECTIVITY_REPORT {
+            return PluginOutput::new();
+        }
+        match parse(packet) {
+            Some(report) => {
+                let summary = report.summary();
+                let subscriptions = report
+                    .subscriptions
+                    .into_iter()
+                    .map(|(slot_id, sub)| SignalSubscription {
+                        slot_id,
+                        network_type: sub.network_type,
+                        signal_strength: sub.strength,
+                    })
+                    .collect();
+                self.last_report = Some(ConnectivityTelemetry { subscriptions });
+                PluginOutput::new().with_event(PluginEvent::Log {
+                    level: LogLevel::Info,
+                    message: summary,
+                })
+            }
+            None => PluginOutput::new().with_event(PluginEvent::Log {
+                level: LogLevel::Warn,
+                message: "discarding malformed connectivity report".to_string(),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -92,37 +121,20 @@ impl Plugin for ConnectivityReportPlugin {
         true
     }
 
+    fn try_on_packet(
+        &mut self,
+        _ctx: &mut PluginContext<'_>,
+        packet: &Packet,
+    ) -> Option<Result<PluginOutput, PluginError>> {
+        Some(Ok(self.handle_packet(packet)))
+    }
+
     async fn on_packet(
         &mut self,
         _ctx: &mut PluginContext<'_>,
         packet: &Packet,
     ) -> Result<PluginOutput, PluginError> {
-        if packet.ptype != types::CONNECTIVITY_REPORT {
-            return Ok(PluginOutput::new());
-        }
-        match parse(packet) {
-            Some(report) => {
-                let summary = report.summary();
-                let subscriptions = report
-                    .subscriptions
-                    .into_iter()
-                    .map(|(slot_id, sub)| SignalSubscription {
-                        slot_id,
-                        network_type: sub.network_type,
-                        signal_strength: sub.strength,
-                    })
-                    .collect();
-                self.last_report = Some(ConnectivityTelemetry { subscriptions });
-                Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                    level: LogLevel::Info,
-                    message: summary,
-                }))
-            }
-            None => Ok(PluginOutput::new().with_event(PluginEvent::Log {
-                level: LogLevel::Warn,
-                message: "discarding malformed connectivity report".to_string(),
-            })),
-        }
+        Ok(self.handle_packet(packet))
     }
 
     async fn on_disconnect(

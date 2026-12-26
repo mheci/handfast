@@ -53,4 +53,51 @@ public sealed record LaunchOptions(string? DataDir, bool StartMinimized, bool Sm
 
         return new LaunchOptions(dataDir, minimized, smokeViews);
     }
+
+    /// <summary>
+    /// Return <c>true</c> when <paramref name="args"/> invokes a CLI or daemon
+    /// command (such as <c>daemon</c>, <c>status</c>, <c>doctor</c>, <c>service</c>,
+    /// <c>update</c>, <c>share</c>, <c>pair</c>, <c>ping</c>, <c>ring</c>,
+    /// <c>remote</c>, <c>identity</c>, <c>version</c>, <c>--version</c>,
+    /// <c>--help</c>, or any unknown subcommand) so <see cref="Program.Main"/>
+    /// can dispatch directly into <c>handfast_cli_main</c> without initializing
+    /// WinRT or WinUI 3 XAML.
+    /// </summary>
+    public static bool ShouldDispatchToCli(string[] args)
+    {
+        bool seenGuiSubcommand = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--smoke-views", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (string.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length)
+                {
+                    // Missing value after `--data-dir`: let clap print usage error.
+                    return true;
+                }
+                i++;
+                continue;
+            }
+            if (arg.StartsWith("--data-dir=", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!seenGuiSubcommand && string.Equals(arg, "gui", StringComparison.OrdinalIgnoreCase))
+            {
+                seenGuiSubcommand = true;
+                continue;
+            }
+            return true;
+        }
+
+        return false;
+    }
 }

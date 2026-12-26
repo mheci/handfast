@@ -58,7 +58,7 @@ async fn startup_binds_the_next_port_and_announces_the_actual_port() {
     let identity = print_identity(directory.path(), occupied_port);
     let device_id = identity["body"]["deviceId"].as_str().unwrap().to_string();
 
-    let occupied = std::net::TcpListener::bind(("0.0.0.0", occupied_port))
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", occupied_port))
         .expect("occupy the configured start port");
     let discovery_port = free_udp_port();
     let receiver = Discovery::bind(receiver_identity(), discovery_port, occupied_port)
@@ -96,7 +96,7 @@ async fn startup_binds_the_next_port_and_logs_the_actual_port() {
     let directory = tempfile::tempdir().unwrap();
     let occupied_port = free_tcp_port_below_max();
 
-    let occupied = std::net::TcpListener::bind(("0.0.0.0", occupied_port))
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", occupied_port))
         .expect("occupy the configured start port");
     let discovery_port = free_udp_port();
 
@@ -429,7 +429,7 @@ async fn unpair_clears_pins_and_stops_the_session() {
 async fn exhausted_range_exits_before_discovery() {
     let _serial = serial().await;
     let directory = tempfile::tempdir().unwrap();
-    let occupied = std::net::TcpListener::bind(("0.0.0.0", MAX_TCP_PORT))
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", MAX_TCP_PORT))
         .expect("occupy the last port in the range");
     let discovery_port = free_udp_port();
     let log = directory.path().join("daemon.log");
@@ -817,7 +817,7 @@ fn stop(mut daemon: Child) {
 
 fn free_tcp_port() -> u16 {
     for port in MIN_TCP_PORT..=MAX_TCP_PORT {
-        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }
@@ -827,7 +827,7 @@ fn free_tcp_port() -> u16 {
 
 fn free_tcp_port_below_max() -> u16 {
     for port in MIN_TCP_PORT..MAX_TCP_PORT {
-        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }
@@ -900,7 +900,7 @@ fn share_url_wire(url: &str) -> WirePacket {
 
 fn free_tcp_port_below_payload() -> u16 {
     for port in MIN_TCP_PORT..PAYLOAD_PORT_MIN {
-        if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
     }
@@ -923,7 +923,7 @@ fn occupy_payload_ports() -> Vec<std::net::TcpListener> {
     let deadline = Instant::now() + Duration::from_secs(3);
     (PAYLOAD_PORT_MIN..=PAYLOAD_PORT_MAX)
         .map(|port| loop {
-            match std::net::TcpListener::bind(("0.0.0.0", port)) {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
                 Ok(listener) => break listener,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::AddrInUse

@@ -28,6 +28,9 @@ const VALIDITY_FUTURE_DAYS: i64 = 3650;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint([u8; 32]);
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 impl Fingerprint {
     /// Hash a DER certificate with SHA-256.
     #[must_use]
@@ -50,22 +53,28 @@ impl Fingerprint {
         &self.0
     }
 
+    #[inline]
+    fn encode_hex_buf(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (idx, &byte) in self.0.iter().enumerate() {
+            out[idx * 2] = HEX_LOWER[usize::from(byte >> 4)];
+            out[idx * 2 + 1] = HEX_LOWER[usize::from(byte & 0x0f)];
+        }
+        out
+    }
+
     /// Lowercase hex, 64 characters.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut hex = String::with_capacity(64);
-        for byte in self.0 {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        hex
+        let buf = self.encode_hex_buf();
+        std::str::from_utf8(&buf).unwrap_or("").to_owned()
     }
 }
 
 impl std::fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_hex())
+        let buf = self.encode_hex_buf();
+        f.write_str(std::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
@@ -492,13 +501,41 @@ pub fn verification_key(spki_a: &[u8], spki_b: &[u8], timestamp: Option<i64>) ->
     hasher.update(first);
     hasher.update(second);
     if let Some(timestamp) = timestamp {
-        hasher.update(timestamp.to_string().as_bytes());
+        let mut ts_buf = [0u8; 20];
+        hasher.update(format_i64_stack(timestamp, &mut ts_buf));
     }
     let digest = hasher.finalize();
-    format!(
-        "{:02X}{:02X}{:02X}{:02X}",
-        digest[0], digest[1], digest[2], digest[3]
-    )
+    let out = [
+        HEX_UPPER[usize::from(digest[0] >> 4)],
+        HEX_UPPER[usize::from(digest[0] & 0x0f)],
+        HEX_UPPER[usize::from(digest[1] >> 4)],
+        HEX_UPPER[usize::from(digest[1] & 0x0f)],
+        HEX_UPPER[usize::from(digest[2] >> 4)],
+        HEX_UPPER[usize::from(digest[2] & 0x0f)],
+        HEX_UPPER[usize::from(digest[3] >> 4)],
+        HEX_UPPER[usize::from(digest[3] & 0x0f)],
+    ];
+    std::str::from_utf8(&out).unwrap_or("").to_owned()
+}
+
+/// Format an `i64` in base-10 into a stack buffer and return the populated slice.
+#[inline]
+fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut n = value.unsigned_abs();
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    &buf[idx..]
 }
 
 struct ParsedCertificate {
@@ -507,46 +544,251 @@ struct ParsedCertificate {
     spki_der: Vec<u8>,
 }
 
-fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, TlsError> {
-    let (rest, certificate) = x509_parser::parse_x509_certificate(der)
-        .map_err(|error| TlsError::Certificate(format!("malformed certificate: {error:?}")))?;
-    if !rest.is_empty() {
-        return Err(TlsError::Certificate(
-            "trailing data after certificate".to_string(),
-        ));
-    }
+/// OID `2.5.4.3` (`id-at-commonName`) encoded in ASN.1 DER.
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 
-    let mut common_names = certificate.subject().iter_common_name();
-    let Some(common_name) = common_names.next() else {
+/// Parsed DER TLV slices: `(tag, full_tlv_bytes, value_bytes, remaining_bytes)`.
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+/// Parsed expected-tag DER slices: `(full_tlv_bytes, value_bytes, remaining_bytes)`.
+type DerTagSlices<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+
+/// Read one strict ASN.1 DER TLV element from `input`.
+///
+/// Returns `(tag, full_tlv_bytes, value_bytes, remaining_bytes)`.
+fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, TlsError> {
+    if input.len() < 2 {
         return Err(TlsError::Certificate(
-            "certificate has no common name".to_string(),
-        ));
-    };
-    if common_names.next().is_some() {
-        return Err(TlsError::Certificate(
-            "certificate has more than one common name".to_string(),
+            "malformed certificate: truncated DER TLV".to_string(),
         ));
     }
-    let common_name = common_name.as_str().map_err(|_| {
-        TlsError::Certificate("certificate common name is not a UTF-8 string".to_string())
+    let tag = input[0];
+    if (tag & 0x1f) == 0x1f {
+        return Err(TlsError::Certificate(
+            "malformed certificate: unsupported high-tag DER encoding".to_string(),
+        ));
+    }
+    let first_len = input[1];
+    let (header_len, val_len) = if first_len < 0x80 {
+        (2usize, usize::from(first_len))
+    } else {
+        let count = usize::from(first_len & 0x7f);
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return Err(TlsError::Certificate(
+                "malformed certificate: invalid DER length".to_string(),
+            ));
+        }
+        if input[2] == 0x00 {
+            return Err(TlsError::Certificate(
+                "malformed certificate: non-minimal DER length".to_string(),
+            ));
+        }
+        let mut len = 0usize;
+        for &byte in &input[2..2 + count] {
+            len = (len << 8) | usize::from(byte);
+        }
+        if len < 0x80 {
+            return Err(TlsError::Certificate(
+                "malformed certificate: non-minimal DER length".to_string(),
+            ));
+        }
+        (2 + count, len)
+    };
+    let end = header_len.checked_add(val_len).ok_or_else(|| {
+        TlsError::Certificate("malformed certificate: DER length overflow".to_string())
     })?;
+    if end > input.len() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: truncated DER value".to_string(),
+        ));
+    }
+    Ok((tag, &input[..end], &input[header_len..end], &input[end..]))
+}
+
+fn expect_der_tag(input: &[u8], expected_tag: u8) -> Result<DerTagSlices<'_>, TlsError> {
+    let (tag, raw, val, rest) = read_der_tlv(input)?;
+    if tag != expected_tag {
+        return Err(TlsError::Certificate(format!(
+            "malformed certificate: expected DER tag 0x{expected_tag:02x}, got 0x{tag:02x}"
+        )));
+    }
+    Ok((raw, val, rest))
+}
+
+fn extract_single_common_name(name_body: &[u8]) -> Result<&str, TlsError> {
+    let mut found: Option<&str> = None;
+    let mut rest = name_body;
+    while !rest.is_empty() {
+        let (_, mut rdn_body, next_rdn) = expect_der_tag(rest, 0x31)?;
+        if rdn_body.is_empty() {
+            return Err(TlsError::Certificate(
+                "malformed certificate: empty RDN SET".to_string(),
+            ));
+        }
+        while !rdn_body.is_empty() {
+            let (_, atv_body, next_atv) = expect_der_tag(rdn_body, 0x30)?;
+            let (_, oid_bytes, atv_rest) = expect_der_tag(atv_body, 0x06)?;
+            let (val_tag, _, val_bytes, atv_tail) = read_der_tlv(atv_rest)?;
+            if !atv_tail.is_empty() {
+                return Err(TlsError::Certificate(
+                    "malformed certificate: trailing bytes in AttributeTypeAndValue".to_string(),
+                ));
+            }
+            if oid_bytes == OID_COMMON_NAME {
+                if found.is_some() {
+                    return Err(TlsError::Certificate(
+                        "certificate has more than one common name".to_string(),
+                    ));
+                }
+                // Accept RFC 5280 DirectoryString / byte-string ASN.1 string
+                // tags matching x509-parser's `as_str()`.
+                let is_byte_string =
+                    matches!(val_tag, 0x0C | 0x12 | 0x13 | 0x14 | 0x16 | 0x1A | 0x1B);
+                if !is_byte_string {
+                    return Err(TlsError::Certificate(
+                        "certificate common name is not a UTF-8 string".to_string(),
+                    ));
+                }
+                let text = std::str::from_utf8(val_bytes).map_err(|_| {
+                    TlsError::Certificate(
+                        "certificate common name is not a UTF-8 string".to_string(),
+                    )
+                })?;
+                found = Some(text);
+            }
+            rdn_body = next_atv;
+        }
+        rest = next_rdn;
+    }
+    let common_name =
+        found.ok_or_else(|| TlsError::Certificate("certificate has no common name".to_string()))?;
     if common_name.is_empty() {
         return Err(TlsError::Certificate(
             "certificate common name is empty".to_string(),
         ));
     }
+    Ok(common_name)
+}
+
+struct RawCertificateSlices<'a> {
+    #[cfg(test)]
+    issuer_body: &'a [u8],
+    #[cfg(test)]
+    not_before: (u8, &'a [u8]),
+    #[cfg(test)]
+    not_after: (u8, &'a [u8]),
+    subject_body: &'a [u8],
+    spki_raw: &'a [u8],
+    public_key: &'a [u8],
+}
+
+fn parse_raw_certificate_slices(der: &[u8]) -> Result<RawCertificateSlices<'_>, TlsError> {
+    let (_, cert_body, trailing) = expect_der_tag(der, 0x30)?;
+    if !trailing.is_empty() {
+        return Err(TlsError::Certificate(
+            "trailing data after certificate".to_string(),
+        ));
+    }
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (_, mut tbs_rest, cert_rest) = expect_der_tag(cert_body, 0x30)?;
+    let (_, _, cert_rest) = expect_der_tag(cert_rest, 0x30)?;
+    let (_, sig_bits, cert_tail) = expect_der_tag(cert_rest, 0x03)?;
+    if sig_bits.is_empty() || sig_bits[0] > 7 || !cert_tail.is_empty() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: invalid signatureValue".to_string(),
+        ));
+    }
+
+    // TBSCertificate: optional [0] EXPLICIT version
+    if tbs_rest.first() == Some(&0xA0) {
+        let (_, ver_wrap, next) = expect_der_tag(tbs_rest, 0xA0)?;
+        let (_, ver_int, ver_tail) = expect_der_tag(ver_wrap, 0x02)?;
+        if ver_int.is_empty() || !ver_tail.is_empty() {
+            return Err(TlsError::Certificate(
+                "malformed certificate: invalid version".to_string(),
+            ));
+        }
+        tbs_rest = next;
+    }
+
+    // serialNumber INTEGER
+    let (_, serial, tbs_rest) = expect_der_tag(tbs_rest, 0x02)?;
+    if serial.is_empty() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: empty serialNumber".to_string(),
+        ));
+    }
+    // signature AlgorithmIdentifier SEQUENCE
+    let (_, _, tbs_rest) = expect_der_tag(tbs_rest, 0x30)?;
+    // issuer Name SEQUENCE
+    let (_, issuer_body, tbs_rest) = expect_der_tag(tbs_rest, 0x30)?;
+    // validity Validity SEQUENCE { notBefore, notAfter }
+    let (_, validity_body, tbs_rest) = expect_der_tag(tbs_rest, 0x30)?;
+    let (nb_tag, _, nb_bytes, val_rest) = read_der_tlv(validity_body)?;
+    let (na_tag, _, na_bytes, val_tail) = read_der_tlv(val_rest)?;
+    if !matches!(nb_tag, 0x17 | 0x18) || !matches!(na_tag, 0x17 | 0x18) || !val_tail.is_empty() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: invalid validity".to_string(),
+        ));
+    }
+    // subject Name SEQUENCE
+    let (_, subject_body, tbs_rest) = expect_der_tag(tbs_rest, 0x30)?;
+    // subjectPublicKeyInfo SubjectPublicKeyInfo SEQUENCE
+    let (spki_raw, spki_body, mut tbs_rest) = expect_der_tag(tbs_rest, 0x30)?;
+    let (_, _, spki_rest) = expect_der_tag(spki_body, 0x30)?;
+    let (_, pk_bits, spki_tail) = expect_der_tag(spki_rest, 0x03)?;
+    if pk_bits.len() < 2 || pk_bits[0] != 0 || !spki_tail.is_empty() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: invalid subjectPublicKey".to_string(),
+        ));
+    }
+
+    // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions.
+    if tbs_rest.first() == Some(&0x81) {
+        let (_, _, next) = expect_der_tag(tbs_rest, 0x81)?;
+        tbs_rest = next;
+    }
+    if tbs_rest.first() == Some(&0x82) {
+        let (_, _, next) = expect_der_tag(tbs_rest, 0x82)?;
+        tbs_rest = next;
+    }
+    if tbs_rest.first() == Some(&0xA3) {
+        let (_, _, next) = expect_der_tag(tbs_rest, 0xA3)?;
+        tbs_rest = next;
+    }
+    if !tbs_rest.is_empty() {
+        return Err(TlsError::Certificate(
+            "malformed certificate: unexpected trailing tbsCertificate fields".to_string(),
+        ));
+    }
+
+    #[cfg(not(test))]
+    let _ = (issuer_body, nb_bytes, na_bytes);
+
+    Ok(RawCertificateSlices {
+        #[cfg(test)]
+        issuer_body,
+        #[cfg(test)]
+        not_before: (nb_tag, nb_bytes),
+        #[cfg(test)]
+        not_after: (na_tag, na_bytes),
+        subject_body,
+        spki_raw,
+        public_key: &pk_bits[1..],
+    })
+}
+
+fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, TlsError> {
+    let slices = parse_raw_certificate_slices(der)?;
+    let common_name = extract_single_common_name(slices.subject_body)?;
     let device_id = DeviceId::new(common_name)
         .map_err(|error| TlsError::Certificate(format!("certificate common name: {error}")))?;
 
     Ok(ParsedCertificate {
         device_id,
-        public_key: certificate
-            .tbs_certificate
-            .subject_pki
-            .subject_public_key
-            .data
-            .to_vec(),
-        spki_der: certificate.tbs_certificate.subject_pki.raw.to_vec(),
+        public_key: slices.public_key.to_vec(),
+        spki_der: slices.spki_raw.to_vec(),
     })
 }
 
@@ -556,7 +798,40 @@ mod tests {
     use handfast_proto::{Capabilities, DeviceName, DeviceType};
     use rcgen::{BasicConstraints, IsCa, Issuer};
     use sha2::{Digest, Sha256};
-    use x509_parser::parse_x509_certificate;
+
+    fn parse_x509_time_unix(tag: u8, bytes: &[u8]) -> i64 {
+        let s = std::str::from_utf8(bytes).expect("X.509 time is ASCII");
+        let (year, rest) = match tag {
+            0x17 => {
+                assert_eq!(s.len(), 13, "UTCTime length: {s}");
+                let yy: i32 = s[0..2].parse().expect("YY");
+                let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+                (year, &s[2..])
+            }
+            0x18 => {
+                assert_eq!(s.len(), 15, "GeneralizedTime length: {s}");
+                let year: i32 = s[0..4].parse().expect("YYYY");
+                (year, &s[4..])
+            }
+            other => panic!("unexpected X.509 time tag 0x{other:02x}"),
+        };
+        assert!(rest.ends_with('Z'), "X.509 time must be UTC: {s}");
+        let month: u8 = rest[0..2].parse().expect("MM");
+        let day: u8 = rest[2..4].parse().expect("DD");
+        let hour: u8 = rest[4..6].parse().expect("hh");
+        let minute: u8 = rest[6..8].parse().expect("mm");
+        let second: u8 = rest[8..10].parse().expect("ss");
+        let date = time::Date::from_calendar_date(
+            year,
+            time::Month::try_from(month).expect("valid month"),
+            day,
+        )
+        .expect("valid calendar date");
+        let clock = time::Time::from_hms(hour, minute, second).expect("valid clock time");
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp()
+    }
 
     const DEVICE_A: &str = "0123456789abcdef0123456789abcdef";
     const DEVICE_B: &str = "fedcba9876543210fedcba9876543210";
@@ -674,37 +949,23 @@ mod tests {
     #[test]
     fn generated_certificate_has_device_id_common_name_and_android_window() {
         let identity = TlsIdentity::generate(device_id(DEVICE_A)).expect("generate identity");
-        let (rest, certificate) =
-            parse_x509_certificate(identity.cert_der()).expect("the generated certificate parses");
-        assert!(rest.is_empty());
+        let slices = parse_raw_certificate_slices(identity.cert_der())
+            .expect("the generated certificate parses");
 
-        let mut common_names = certificate.subject().iter_common_name();
-        let common_name = common_names
-            .next()
-            .expect("the certificate has a common name")
-            .as_str()
-            .expect("the common name is a string");
-        assert_eq!(common_name, DEVICE_A);
-        assert!(common_names.next().is_none(), "exactly one common name");
+        let subject_common_name =
+            extract_single_common_name(slices.subject_body).expect("exactly one subject CN");
+        assert_eq!(subject_common_name, DEVICE_A);
 
-        let issuer_common_name = certificate
-            .issuer()
-            .iter_common_name()
-            .next()
-            .and_then(|name| name.as_str().ok());
-        let subject_common_name = certificate
-            .subject()
-            .iter_common_name()
-            .next()
-            .and_then(|name| name.as_str().ok());
+        let issuer_common_name =
+            extract_single_common_name(slices.issuer_body).expect("exactly one issuer CN");
         assert_eq!(
             issuer_common_name, subject_common_name,
             "the generated certificate is self-issued"
         );
 
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let not_before = certificate.validity().not_before.timestamp();
-        let not_after = certificate.validity().not_after.timestamp();
+        let not_before = parse_x509_time_unix(slices.not_before.0, slices.not_before.1);
+        let not_after = parse_x509_time_unix(slices.not_after.0, slices.not_after.1);
         let day = 24 * 60 * 60;
         assert!((now - not_before - VALIDITY_PAST_DAYS * day).abs() < 2 * day);
         assert!((not_after - now - VALIDITY_FUTURE_DAYS * day).abs() < 2 * day);
