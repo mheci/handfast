@@ -21,12 +21,12 @@ gui = ["dep:rune", "dep:rune-kit"]
 
 [dependencies]
 clap.workspace = true
-handfast-desktop = { path = "../handfast-desktop", version = "0.3.0" }
-handfast-net = { path = "../handfast-net", version = "0.3.0" }
-handfast-plugins = { path = "../handfast-plugins", version = "0.3.0" }
-handfast-proto = { path = "../handfast-proto", version = "0.3.0" }
-handfast-runtime = { path = "../handfast-runtime", version = "0.3.0" }
-handfast-store = { path = "../handfast-store", version = "0.3.0" }
+handfast-desktop = { path = "../handfast-desktop", version = "0.4.0" }
+handfast-net = { path = "../handfast-net", version = "0.4.0" }
+handfast-plugins = { path = "../handfast-plugins", version = "0.4.0" }
+handfast-proto = { path = "../handfast-proto", version = "0.4.0" }
+handfast-runtime = { path = "../handfast-runtime", version = "0.4.0" }
+handfast-store = { path = "../handfast-store", version = "0.4.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -84,8 +84,8 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 async-trait.workspace = true
-handfast-net = { path = "../handfast-net", version = "0.3.0", features = ["test-support"] }
-handfast-testkit = { path = "../handfast-testkit", version = "0.3.0" }
+handfast-net = { path = "../handfast-net", version = "0.4.0", features = ["test-support"] }
+handfast-testkit = { path = "../handfast-testkit", version = "0.4.0" }
 redb.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

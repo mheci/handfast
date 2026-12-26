@@ -26,7 +26,7 @@
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <Product>Handfast</Product>
     <Company>Handfast</Company>
     <FileDescription>Handfast</FileDescription>

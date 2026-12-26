@@ -7,6 +7,33 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+### Features
+
+- feat: Linux Rune GUI rewrite, WinUI 3 polish, seamless installer, and Handfast branding (#328) (`cbb28d1`)
+
+### Fixes & Performance
+
+- fix(deps): update cargo runtime minor and patch dependencies (#334) (`f1be73d`)
+- fix(winui-deps): update dependency microsoft.windowsappsdk to v2 (#327) (`383956d`)
+- fix(winui-deps): update dependency microsoft.windowsappsdk to 1.8.260921001 (#325) (`56911de`)
+- fix(deps): update rust crate tokio to 1.55.0 (#329) (`a7a609d`)
+
+### Maintenance
+
+- chore(ci): update github actions and ci containers (#338) (`fcdc372`)
+- chore(ci): update dependency rust to nightly-2026-12-25 (#337) (`4203b61`)
+- chore(ci): update taiki-e/install-action digest to f3a5dec (#336) (`5ded597`)
+- chore(ci): update dependency rust to nightly-2026-12-24 (#335) (`1ad6523`)
+- chore(ci): update github actions and ci containers (#333) (`b9e0435`)
+- chore(deps): lock file maintenance (#330) (`931b0c1`)
+- chore(ci): update github actions and ci containers (#332) (`76ecdea`)
+- chore(ci): update github actions and ci containers (#326) (`192b1fc`)
+- chore(ci): update dependency rust to nightly-2026-12-21 (#331) (`bd1050b`)
+- chore(fuzz): update fuzz cargo dependencies (#324) (`157fde0`)
+- chore(ci): update dependency dotnet-sdk to v10.0.405 (#323) (`cb30269`)
+
 ### Added
 - Windows 11 `.msi` installer branding (`ARPPRODUCTICON`, Start Menu shortcut AUMID), immediate post-install daemon startup (`ServiceStart`), per-user WinUI 3 tray logon autostart (`HKCU\...\Run\Handfast`), and silent opt-out via `ENABLE_AUTOSTART=0`.
 - Console-free Windows 11 daemon logon execution when launched from Task Scheduler with `--log-file` as the sole console process, plus `HKCU\...\Run` tray autostart registration in `handfast service install` / cleanup in `handfast service uninstall`.

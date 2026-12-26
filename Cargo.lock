@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "fs4",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "handfast-proto",
  "handfast-testkit",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-plugins"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "handfast-desktop",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "redb",
  "serde",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "handfast-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "handfast-plugins",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "sha2",
