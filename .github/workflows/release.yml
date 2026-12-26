@@ -331,8 +331,12 @@ jobs:
         if: steps.signing.outputs.sign == 'true'
         shell: pwsh
         run: |
-          & $env:SIGNTOOL verify /pa /all target\release\handfast.exe
-          if ($LASTEXITCODE -ne 0) { throw "signature verification failed for handfast.exe" }
+          foreach ($bin in @("target\release\handfast.exe", "target\release\handfast_daemon.dll", "target\release\winui\Handfast.exe")) {
+            if (Test-Path $bin) {
+              & $env:SIGNTOOL verify /pa /all $bin
+              if ($LASTEXITCODE -ne 0) { throw "signature verification failed for $bin" }
+            }
+          }
           Get-ChildItem "dist\*.msi" | ForEach-Object {
             & $env:SIGNTOOL verify /pa /all $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "signature verification failed for $($_.Name)" }
