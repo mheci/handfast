@@ -12,9 +12,9 @@ crate-type = ["cdylib"]
 doc = false
 
 [dependencies]
-handfast-daemon = { path = "../handfast-daemon", version = "0.3.0" }
-handfast-proto = { path = "../handfast-proto", version = "0.3.0" }
-handfast-runtime = { path = "../handfast-runtime", version = "0.3.0" }
+handfast-daemon = { path = "../handfast-daemon", version = "0.4.0" }
+handfast-proto = { path = "../handfast-proto", version = "0.4.0" }
+handfast-runtime = { path = "../handfast-runtime", version = "0.4.0" }
 serde.workspace = true
 serde_json.workspace = true
 
