@@ -197,6 +197,10 @@ public sealed class AppController
 
     public LogTailSnapshot LogSnapshot { get; private set; } = new();
     public LogLevelFilter ActiveLogLevel { get; set; } = LogLevelFilter.All;
+    private readonly List<string> _pendingSendToFiles = [];
+
+    public IReadOnlyList<string> PendingSendToFiles => _pendingSendToFiles;
+
     public string LogSearch { get; set; } = string.Empty;
     public bool LogAutoScroll { get; set; } = true;
 
@@ -437,7 +441,9 @@ public sealed class AppController
     // Startup, Tray & Window Lifecycle
     // -----------------------------------------------------------------------
 
-    public async Task InitializeAsync(bool cliMinimized)
+    public async Task InitializeAsync(
+        bool cliMinimized,
+        IReadOnlyList<string>? initialSendToPaths = null)
     {
         try
         {
@@ -461,7 +467,8 @@ public sealed class AppController
             PushWarningToast("System Tray Unavailable", "Window controls will be used instead of the tray icon.");
         }
 
-        bool startHidden = (cliMinimized || Prefs.StartMinimized) && TraySupported;
+        bool hasSendTo = initialSendToPaths is { Count: > 0 };
+        bool startHidden = !hasSendTo && (cliMinimized || Prefs.StartMinimized) && TraySupported;
         WindowVisible = !startHidden;
         RaiseOnUi(WindowVisibilityRequested, WindowVisible);
         UpdatePollTimerCadence();
@@ -488,6 +495,11 @@ public sealed class AppController
         if (!DaemonExplicitlyStopped && ConnectionKind == DaemonConnectionKind.Stopped)
         {
             await EnsureDaemonRunningAsync();
+        }
+
+        if (hasSendTo && initialSendToPaths is not null)
+        {
+            await HandleSendToFilesAsync(initialSendToPaths);
         }
     }
 
@@ -876,6 +888,12 @@ public sealed class AppController
                 if (!string.IsNullOrEmpty(ev.DeviceId))
                 {
                     _ = ExecutePluginActionAsync(ev.DeviceId, PluginActions.FindMyPhone(), "Ringing device...");
+                }
+                break;
+            case "send_to_files":
+                if (ev.Paths is { Count: > 0 })
+                {
+                    _ = HandleSendToFilesAsync(ev.Paths);
                 }
                 break;
             case "quit":
@@ -1676,6 +1694,153 @@ public sealed class AppController
         }
 
         await RefreshSnapshotAsync();
+    }
+
+    /// <summary>
+    /// Handle file/folder paths passed from Windows Explorer <c>Send to -&gt; Handfast</c>.
+    /// Shows the window on the Share workspace and immediately sends when exactly one
+    /// paired device is connected, or queues the files for one-click device selection
+    /// when zero or multiple paired devices are connected.
+    /// </summary>
+    public async Task HandleSendToFilesAsync(IReadOnlyList<string> rawPaths)
+    {
+        List<string> expanded = ExpandSendToPaths(rawPaths);
+        if (expanded.Count == 0)
+        {
+            return;
+        }
+
+        if (!WindowVisible)
+        {
+            SetWindowVisible(true);
+        }
+        NavigateTo(NavWorkspace.Share);
+
+        if (ConnectionKind == DaemonConnectionKind.Stopped)
+        {
+            await EnsureDaemonRunningAsync();
+        }
+        else if (Snapshot is null)
+        {
+            await RefreshSnapshotAsync();
+        }
+
+        List<PairedDevice> connected = GetConnectedPairedDevices();
+        if (connected.Count == 1)
+        {
+            PairedDevice target = connected[0];
+            _pendingSendToFiles.Clear();
+            SelectDevice(target.DeviceId);
+            await ShareFilesAsync(target.DeviceId, expanded);
+            return;
+        }
+
+        _pendingSendToFiles.Clear();
+        _pendingSendToFiles.AddRange(expanded);
+        string noun = expanded.Count == 1 ? "file" : "files";
+        if (connected.Count > 1)
+        {
+            PushInfoToast(
+                "Choose a Device",
+                $"{expanded.Count} {noun} ready — pick which connected device should receive them.");
+        }
+        else
+        {
+            PushWarningToast(
+                "No Connected Device",
+                $"{expanded.Count} {noun} queued — connect your phone to send.");
+        }
+        RaiseStateChanged();
+    }
+
+    /// <summary>
+    /// Send all queued <see cref="PendingSendToFiles"/> to <paramref name="deviceId"/>.
+    /// </summary>
+    public async Task SendPendingSendToFilesAsync(string deviceId)
+    {
+        if (_pendingSendToFiles.Count == 0 || string.IsNullOrWhiteSpace(deviceId))
+        {
+            return;
+        }
+        string[] batch = [.. _pendingSendToFiles];
+        _pendingSendToFiles.Clear();
+        SelectDevice(deviceId);
+        RaiseStateChanged();
+        await ShareFilesAsync(deviceId, batch);
+    }
+
+    /// <summary>
+    /// Dismiss any queued Explorer <c>Send to</c> files without sending.
+    /// </summary>
+    public void ClearPendingSendToFiles()
+    {
+        if (_pendingSendToFiles.Count == 0)
+        {
+            return;
+        }
+        _pendingSendToFiles.Clear();
+        RaiseStateChanged();
+    }
+
+    private List<PairedDevice> GetConnectedPairedDevices()
+    {
+        var result = new List<PairedDevice>();
+        List<PairedDevice>? paired = Snapshot?.Status.Paired;
+        if (paired is null)
+        {
+            return result;
+        }
+        for (int i = 0; i < paired.Count; i++)
+        {
+            if (paired[i].Connected)
+            {
+                result.Add(paired[i]);
+            }
+        }
+        return result;
+    }
+
+    private static List<string> ExpandSendToPaths(IReadOnlyList<string> rawPaths)
+    {
+        const int MaxSendToFiles = 500;
+        var results = new List<string>(rawPaths.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < rawPaths.Count && results.Count < MaxSendToFiles; i++)
+        {
+            string trimmed = (rawPaths[i] ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                continue;
+            }
+            if (Directory.Exists(trimmed))
+            {
+                try
+                {
+                    foreach (string nested in Directory.EnumerateFiles(trimmed, "*", SearchOption.AllDirectories))
+                    {
+                        if (results.Count >= MaxSendToFiles)
+                        {
+                            break;
+                        }
+                        if (seen.Add(nested))
+                        {
+                            results.Add(nested);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable directory entries cleanly.
+                }
+            }
+            else if (seen.Add(trimmed))
+            {
+                results.Add(trimmed);
+            }
+        }
+
+        return results;
     }
 
     private void RecordTransferHistory(string deviceId, string fileName, ulong? bytes, string? error)

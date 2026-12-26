@@ -148,9 +148,68 @@ public sealed partial class SharePage : Page
         }
 
         UpdateInputButtonsState(hasTarget);
+        RenderSendToQueue(snap);
         RenderInFlightTransfers(snap, snap.Status.Transfers, advanced);
         RenderHistory(snap, snap.Status.IncomingDir, advanced);
     }
+
+    private void RenderSendToQueue(GuiSnapshot snap)
+    {
+        IReadOnlyList<string> queued = _controller.PendingSendToFiles;
+        if (queued.Count == 0)
+        {
+            SendToQueueCard.Visibility = Visibility.Collapsed;
+            SendToDeviceButtonsPanel.Children.Clear();
+            return;
+        }
+
+        SendToQueueCard.Visibility = Visibility.Visible;
+        string noun = queued.Count == 1 ? "File" : "Files";
+        SendToQueueTitleText.Text = $"Send to Device · {queued.Count} {noun} Queued";
+
+        var previewNames = new List<string>(Math.Min(4, queued.Count));
+        for (int i = 0; i < queued.Count && i < 4; i++)
+        {
+            string name = Path.GetFileName(queued[i]);
+            previewNames.Add(string.IsNullOrEmpty(name) ? queued[i] : name);
+        }
+        string preview = string.Join("  ·  ", previewNames);
+        if (queued.Count > 4)
+        {
+            preview += $"  (+{queued.Count - 4} more)";
+        }
+        SendToQueueSummaryText.Text = preview;
+
+        SendToDeviceButtonsPanel.Children.Clear();
+        int connectedCount = 0;
+        for (int i = 0; i < snap.Status.Paired.Count; i++)
+        {
+            PairedDevice dev = snap.Status.Paired[i];
+            if (!dev.Connected)
+            {
+                continue;
+            }
+            connectedCount++;
+            string deviceId = dev.DeviceId;
+            var btn = new Button
+            {
+                Content = $"Send to {dev.DeviceName}",
+                Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            };
+            AutomationProperties.SetName(btn, $"Send queued files to {dev.DeviceName}");
+            btn.Click += (_, _) => _ = _controller.SendPendingSendToFilesAsync(deviceId);
+            SendToDeviceButtonsPanel.Children.Add(btn);
+        }
+
+        if (connectedCount == 0)
+        {
+            SendToDeviceButtonsPanel.Children.Add(
+                FluentCardBuilder.CaptionText("Connect a paired device to send these files."));
+        }
+    }
+
+    private void OnClearSendToQueueClicked(object sender, RoutedEventArgs e) =>
+        _controller.ClearPendingSendToFiles();
 
     private void UpdateInputButtonsState(bool hasTarget)
     {

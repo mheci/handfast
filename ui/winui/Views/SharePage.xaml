@@ -23,6 +23,42 @@
                 ActionClicked="OnStartDaemonClicked" />
 
             <StackPanel x:Name="RunningContainer" Spacing="16" Visibility="Collapsed">
+                <Border
+                    x:Name="SendToQueueCard"
+                    Style="{StaticResource FluentCardStyle}"
+                    Padding="18,16"
+                    Visibility="Collapsed">
+                    <StackPanel Spacing="10">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock
+                                    x:Name="SendToQueueTitleText"
+                                    Text="Ready to Send Files"
+                                    FontSize="15"
+                                    FontWeight="SemiBold" />
+                                <TextBlock
+                                    x:Name="SendToQueueSummaryText"
+                                    Style="{StaticResource CaptionSecondaryTextStyle}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button
+                                Grid.Column="1"
+                                Content="Clear"
+                                VerticalAlignment="Top"
+                                AutomationProperties.Name="Clear queued Send To files"
+                                Click="OnClearSendToQueueClicked" />
+                        </Grid>
+                        <StackPanel
+                            x:Name="SendToDeviceButtonsPanel"
+                            Orientation="Horizontal"
+                            Spacing="8" />
+                    </StackPanel>
+                </Border>
+
                 <InfoBar
                     x:Name="NoTargetWarningBar"
                     IsOpen="False"

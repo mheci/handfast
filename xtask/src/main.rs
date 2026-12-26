@@ -1429,6 +1429,9 @@ mod tests {
             "Return=\"asyncNoWait\"",
             "WixQuietExec64",
             "Target=\"[INSTALLFOLDER]Handfast.exe\"",
+            "SendToFolder",
+            "SendToShortcut",
+            "Arguments=\"--send-to\"",
             "ARPPRODUCTICON",
             "AllowSameVersionUpgrades=\"yes\"",
         ] {

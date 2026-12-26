@@ -50,7 +50,6 @@ pub mod widgets;
 pub mod worker;
 
 use self::log_viewer::LogViewer;
-use self::prefs::GuiPrefs;
 use self::theme::{
     ThemeMode, Tone, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, SPACE_MD, SPACE_SM,
     SPACE_XS,
@@ -70,6 +69,7 @@ use self::widgets::ToastManager;
 use self::worker::{
     build_tray_snapshot, spawn_worker, DaemonState, WorkerCommand, WorkerUpdate, LOG_FILE,
 };
+use crate::prefs::GuiPrefs;
 
 /// Active fallback dialog request spawned through `zenity` / `kdialog` when XDG portal is unavailable.
 enum FallbackPickerKind {
@@ -1260,6 +1260,10 @@ impl HandfastApp {
                     });
                 }
             }
+            TrayEvent::SendToFiles { .. } => {
+                self.set_window_visible(true);
+                self.active_view = NavView::Share;
+            }
             TrayEvent::Quit => {
                 self.request_quit(tx);
             }
@@ -1881,6 +1885,7 @@ fn encode_tray_menu_id(event: &TrayEvent) -> String {
         } => format!("reject:{device_id}\t{fingerprint}"),
         TrayEvent::PingDevice { device_id } => format!("ping:{device_id}"),
         TrayEvent::RingDevice { device_id } => format!("ring:{device_id}"),
+        TrayEvent::SendToFiles { .. } => "show".to_string(),
         TrayEvent::Quit => "quit".to_string(),
     }
 }

@@ -145,6 +145,36 @@ internal static class FormattingAndUiTests
         Assert(LaunchOptions.ShouldDispatchToCli(["--help"]), "--help dispatches to CLI");
         Assert(LaunchOptions.ShouldDispatchToCli(["gui", "--help"]), "gui --help dispatches to CLI");
         Assert(LaunchOptions.ShouldDispatchToCli(["--data-dir"]), "dangling --data-dir dispatches to CLI for usage error");
+
+        // Windows Explorer "Send to -> Handfast" (`--send-to <paths...>`) routing and auto-send vs device picker
+        Assert(!LaunchOptions.ShouldDispatchToCli(["--send-to", @"C:\Desktop\photo.png", @"C:\Desktop\doc.pdf"]), "--send-to launches WinUI GUI");
+        LaunchOptions sendToParsed = LaunchOptions.Parse(["--data-dir", @"C:\Data", "--minimized", "--send-to", @"C:\Desktop\photo.png", @"C:\Desktop\doc.pdf"]);
+        AssertEqual(@"C:\Data", sendToParsed.DataDir, "SendTo DataDir preserved");
+        Assert(!sendToParsed.StartMinimized, "SendTo overrides StartMinimized so window opens");
+        Assert(sendToParsed.HasSendToPaths, "SendTo paths parsed");
+        AssertEqual(2, sendToParsed.SendToPaths!.Count, "SendTo preserves all file paths");
+
+        // 1 connected paired phone -> auto-sends immediately to that phone
+        backend.SharedFiles.Clear();
+        await ctrl.HandleSendToFilesAsync([@"C:\Desktop\photo.png"]);
+        AssertEqual(NavWorkspace.Share, ctrl.ActiveWorkspace, "SendTo navigates to Share workspace");
+        AssertEqual(0, ctrl.PendingSendToFiles.Count, "Single connected phone auto-sends without queueing");
+        AssertEqual(1, backend.SharedFiles.Count, "Single connected phone received file immediately");
+        AssertEqual("a1b2c3d4e5f60718293a4b5c6d7e8f90", backend.SharedFiles[0].DeviceId, "Auto-sent to the connected phone");
+
+        // 2 connected paired phones -> queues files for one-click device choice, then sends on pick
+        backend.SnapshotResult = RunningSnapshotWithPeers(
+            ("a1b2c3d4e5f60718293a4b5c6d7e8f90", "Phone A", true, false),
+            ("b2c3d4e5f60718293a4b5c6d7e8f90a1", "Phone B", true, false));
+        await ctrl.RefreshSnapshotAsync(forceFull: true);
+        backend.SharedFiles.Clear();
+        await ctrl.HandleSendToFilesAsync([@"C:\Desktop\a.png", @"C:\Desktop\b.pdf"]);
+        AssertEqual(2, ctrl.PendingSendToFiles.Count, "Multiple connected phones queue SendTo files");
+        AssertEqual(0, backend.SharedFiles.Count, "Does not guess between multiple connected phones");
+        await ctrl.SendPendingSendToFilesAsync("b2c3d4e5f60718293a4b5c6d7e8f90a1");
+        AssertEqual(0, ctrl.PendingSendToFiles.Count, "Queue cleared after sending to chosen phone");
+        AssertEqual(2, backend.SharedFiles.Count, "Both queued files sent to chosen phone");
+        AssertEqual("b2c3d4e5f60718293a4b5c6d7e8f90a1", backend.SharedFiles[0].DeviceId, "Sent to Phone B");
     }
 
     // -----------------------------------------------------------------------

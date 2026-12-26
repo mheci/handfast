@@ -45,7 +45,7 @@ public partial class App : Application
 
         Controller = new AppController(new HandfastBridgeBackend(LaunchOptions.Current.DataDir));
 
-        if (LaunchOptions.Current.StartMinimized)
+        if (LaunchOptions.Current.StartMinimized && !LaunchOptions.Current.HasSendToPaths)
         {
             // Zero-XAML tray-only logon autostart: defer MainWindow construction, XAML parsing,
             // NavigationView, and Mica backdrop allocation until first user window activation.

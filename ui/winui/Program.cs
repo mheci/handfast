@@ -27,7 +27,9 @@ public static class Program
             // named-mutex + wake-event guard before initializing WinUI XAML.
             try
             {
-                if (!HandfastBridge.SingleInstanceAcquire(LaunchOptions.Current.DataDir))
+                if (!HandfastBridge.SingleInstanceAcquire(
+                    LaunchOptions.Current.DataDir,
+                    LaunchOptions.Current.SendToPaths))
                 {
                     return 0;
                 }

@@ -10,6 +10,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [0.4.0] - 2026-12-26
 
 ### Added
+- **Windows Explorer "Send to -> Handfast"**: The Windows `.msi` installer now registers a per-user `SendToFolder` shortcut (`Handfast.exe --send-to`) so right-clicking files or folders on the desktop/Explorer sends them immediately to your connected phone (or opens a one-click device picker on the Share page when multiple or zero phones are connected), with atomic single-instance handoff into an already-running tray instance.
 - **Unified Single-Binary Windows Architecture**: Merged the Windows WinUI 3 desktop studio, system tray, headless background daemon, and CLI into ONE single `Handfast.exe` in `%LOCALAPPDATA%\Handfast\` (eliminating the `winui\` subfolder, duplicate `.exe` binaries, and multi-binary Windows Defender Firewall popups), with `handfast_cli_main` dispatching CLI/daemon subcommands before WinRT/XAML loads (`xaml_loaded=False` in daemon mode).
 - Windows 11 `.msi` installer branding (`ARPPRODUCTICON`, Start Menu shortcut AUMID), immediate post-install daemon startup (`ServiceStart`), per-user WinUI 3 tray logon autostart (`HKCU\...\Run\Handfast`), and silent opt-out via `ENABLE_AUTOSTART=0`.
 - Console-free Windows 11 daemon logon execution when launched from Task Scheduler with `--log-file` as the sole console process, plus `HKCU\...\Run` tray autostart registration in `handfast service install` / cleanup in `handfast service uninstall`.

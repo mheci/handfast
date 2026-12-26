@@ -67,17 +67,29 @@ public static partial class HandfastBridge
 
     /// <summary>
     /// Acquire the per-<c>data_dir</c> GUI single-instance guard. Returns <c>true</c>
-    /// if this process is primary, or <c>false</c> after signaling an existing instance.
+    /// if this process is primary, or <c>false</c> after signaling an existing instance
+    /// (and optionally handing off Windows Explorer <c>--send-to</c> file paths).
     /// </summary>
-    public static bool SingleInstanceAcquire(string? dataDir = null)
+    public static bool SingleInstanceAcquire(
+        string? dataDir = null,
+        IReadOnlyList<string>? sendToPaths = null)
     {
         SingleInstancePayload payload = CallBridge(
-            EffectiveDataDir(dataDir),
-            static (w, dir) =>
+            (Dir: EffectiveDataDir(dataDir), Paths: sendToPaths),
+            static (w, state) =>
             {
                 w.WriteStartObject();
                 w.WriteString("op"u8, "single_instance_acquire"u8);
-                w.WriteString("data_dir"u8, dir);
+                w.WriteString("data_dir"u8, state.Dir);
+                if (state.Paths is { Count: > 0 })
+                {
+                    w.WriteStartArray("send_to_paths"u8);
+                    for (int i = 0; i < state.Paths.Count; i++)
+                    {
+                        w.WriteStringValue(state.Paths[i]);
+                    }
+                    w.WriteEndArray();
+                }
                 w.WriteEndObject();
             },
             BridgeJsonContext.Default.SingleInstanceEnvelope);

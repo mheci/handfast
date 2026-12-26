@@ -83,7 +83,9 @@ public sealed partial class MainWindow : Window
                 WindowInterop.ScheduleStartupHeapCompaction();
             }
         }
-        _ = _controller.InitializeAsync(LaunchOptions.Current.StartMinimized);
+        _ = _controller.InitializeAsync(
+            LaunchOptions.Current.StartMinimized,
+            LaunchOptions.Current.SendToPaths);
     }
 
     public void AttachFromDeferredTrayStart()

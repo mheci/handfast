@@ -1238,11 +1238,12 @@ public sealed record TrayEventDto
     /// One of: <c>toggle_window</c>, <c>show_window</c>, <c>hide_window</c>,
     /// <c>start_daemon</c>, <c>stop_daemon</c>, <c>open_incoming</c>,
     /// <c>accept_pairing</c>, <c>reject_pairing</c>, <c>ping_device</c>,
-    /// <c>ring_device</c>, <c>quit</c>.
+    /// <c>ring_device</c>, <c>send_to_files</c>, <c>quit</c>.
     /// </summary>
     [JsonPropertyName("kind")] public string Kind { get; set; } = "";
     [JsonPropertyName("device_id")] public string? DeviceId { get; set; }
     [JsonPropertyName("fingerprint")] public string? Fingerprint { get; set; }
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
 }
 
 // ---------------------------------------------------------------------------

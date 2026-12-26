@@ -1,28 +1,53 @@
 namespace Handfast.WinUI.Interop;
 
 /// <summary>
-/// Parsed command-line launch options passed by <c>handfast.exe gui</c> or a direct invocation.
+/// Parsed command-line launch options passed by <c>handfast.exe gui</c>,
+/// Windows Explorer <c>Send to -&gt; Handfast</c> (<c>--send-to</c>), or a direct invocation.
 /// </summary>
-public sealed record LaunchOptions(string? DataDir, bool StartMinimized, bool SmokeViews = false)
+public sealed record LaunchOptions(
+    string? DataDir,
+    bool StartMinimized,
+    bool SmokeViews = false,
+    IReadOnlyList<string>? SendToPaths = null)
 {
     /// <summary>
     /// Process-wide launch options populated by <see cref="Program.Main"/>.
     /// </summary>
-    public static LaunchOptions Current { get; internal set; } = new(null, false, false);
+    public static LaunchOptions Current { get; internal set; } = new(null, false, false, null);
+
+    /// <summary>
+    /// Whether this launch carries one or more Explorer <c>--send-to</c> file/folder paths.
+    /// </summary>
+    public bool HasSendToPaths => SendToPaths is { Count: > 0 };
 
     /// <summary>
     /// Parse <c>--data-dir &lt;path&gt;</c>, <c>--data-dir=&lt;path&gt;</c>,
-    /// <c>--minimized</c>, <c>--tray</c>, and <c>--smoke-views</c>.
+    /// <c>--minimized</c>, <c>--tray</c>, <c>--smoke-views</c>, and
+    /// <c>--send-to &lt;path1&gt; [path2 ...]</c>.
     /// </summary>
     public static LaunchOptions Parse(string[] args)
     {
         string? dataDir = null;
         bool minimized = false;
         bool smokeViews = false;
+        List<string>? sendToPaths = null;
 
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
+            if (string.Equals(arg, "--send-to", StringComparison.OrdinalIgnoreCase))
+            {
+                sendToPaths ??= [];
+                for (int j = i + 1; j < args.Length; j++)
+                {
+                    string candidate = args[j].Trim();
+                    if (!string.IsNullOrEmpty(candidate))
+                    {
+                        sendToPaths.Add(candidate);
+                    }
+                }
+                break;
+            }
             if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
             {
@@ -51,7 +76,12 @@ public sealed record LaunchOptions(string? DataDir, bool StartMinimized, bool Sm
             }
         }
 
-        return new LaunchOptions(dataDir, minimized, smokeViews);
+        if (sendToPaths is { Count: > 0 })
+        {
+            minimized = false;
+        }
+
+        return new LaunchOptions(dataDir, minimized, smokeViews, sendToPaths);
     }
 
     /// <summary>
@@ -70,6 +100,10 @@ public sealed record LaunchOptions(string? DataDir, bool StartMinimized, bool Sm
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
+            if (string.Equals(arg, "--send-to", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
             if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--smoke-views", StringComparison.OrdinalIgnoreCase))

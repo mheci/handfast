@@ -244,13 +244,15 @@ pub(crate) async fn accept_handshake(
     })
 }
 
-/// Default IPv4 bind address: `127.0.0.1` inside unit tests or headless/loopback
-/// test runs so Windows Defender Firewall never prompts for ephemeral test binaries,
-/// and `0.0.0.0` for production LAN daemons.
+/// Default IPv4 bind address: `127.0.0.1` when `HANDFAST_LOOPBACK_ONLY` is set
+/// (or on Windows inside tests/headless runs so Windows Defender Firewall never
+/// prompts for ephemeral test binaries), and `0.0.0.0` for production LAN daemons
+/// and Unix UDP broadcast tests.
 pub(crate) fn default_bind_ip() -> std::net::Ipv4Addr {
-    if cfg!(any(test, feature = "test-support"))
-        || std::env::var_os("HANDFAST_LOOPBACK_ONLY").is_some()
-        || std::env::var_os("HANDFAST_HEADLESS_DESKTOP").is_some()
+    if std::env::var_os("HANDFAST_LOOPBACK_ONLY").is_some()
+        || (cfg!(windows)
+            && (cfg!(any(test, feature = "test-support"))
+                || std::env::var_os("HANDFAST_HEADLESS_DESKTOP").is_some()))
     {
         std::net::Ipv4Addr::LOCALHOST
     } else {

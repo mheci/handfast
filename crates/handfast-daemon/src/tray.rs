@@ -116,6 +116,12 @@ pub enum TrayEvent {
         /// Peer device ID.
         device_id: String,
     },
+    /// Send one or more local files/folders handed off from Windows Explorer
+    /// ("Send to -> Handfast") to an already-running primary GUI instance.
+    SendToFiles {
+        /// Local file or folder paths to send.
+        paths: Vec<PathBuf>,
+    },
     /// Exit the Handfast GUI cleanly (and remove the tray icon).
     Quit,
 }
@@ -499,6 +505,85 @@ pub enum SingleInstanceStatus {
     SignaledExisting,
 }
 
+/// Maximum number of paths accepted in a single Explorer "Send to" handoff.
+const MAX_SEND_TO_PATHS: usize = 512;
+
+/// Filename prefix for atomic per-invocation Send To handoff files stored
+/// inside the user-private `data_dir`.
+const SEND_TO_FILE_PREFIX: &str = "sendto-handoff-";
+
+/// Atomically persist `paths` into `data_dir` so an already-running primary GUI
+/// instance can pick them up immediately when woken by [`GuiSingleInstance`].
+///
+/// # Errors
+///
+/// Fails when `data_dir` cannot be created or the handoff file cannot be written.
+pub fn enqueue_send_to_paths(data_dir: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let filtered: Vec<&Path> = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .take(MAX_SEND_TO_PATHS)
+        .collect();
+    if filtered.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data_dir)?;
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let final_path = data_dir.join(format!("{SEND_TO_FILE_PREFIX}{pid}-{nonce:06}.json"));
+    let temp_path = data_dir.join(format!(".{SEND_TO_FILE_PREFIX}{pid}-{nonce:06}.tmp"));
+    let payload =
+        serde_json::to_vec(&filtered).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&temp_path, payload)?;
+    match std::fs::rename(&temp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Drain and delete all queued Explorer "Send to" handoff files in `data_dir`.
+#[must_use]
+pub fn drain_send_to_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    name.starts_with(SEND_TO_FILE_PREFIX) && name.ends_with(".json")
+                })
+        })
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let bytes = std::fs::read(&file);
+        let _ = std::fs::remove_file(&file);
+        if let Ok(bytes) = bytes {
+            if let Ok(mut batch) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
+                for path in batch.drain(..) {
+                    if !path.as_os_str().is_empty() && out.len() < MAX_SEND_TO_PATHS {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Per-`data_dir` single-instance guard for `handfast gui`.
 pub struct GuiSingleInstance {
     #[cfg(windows)]
@@ -690,6 +775,29 @@ mod tests {
             .expect("primary instance wake callback should fire");
 
         drop(primary);
+    }
+
+    #[test]
+    fn enqueue_and_drain_send_to_paths_round_trips_and_cleans_files() {
+        let dir = tempfile::tempdir().expect("create temp data_dir");
+        let batch_a = vec![
+            PathBuf::from(r"C:\Users\me\Desktop\photo.png"),
+            PathBuf::from(r"C:\Users\me\Desktop\notes.txt"),
+        ];
+        let batch_b = vec![PathBuf::from(r"C:\Users\me\Documents\report.pdf")];
+
+        enqueue_send_to_paths(dir.path(), &batch_a).expect("enqueue batch_a");
+        enqueue_send_to_paths(dir.path(), &batch_b).expect("enqueue batch_b");
+
+        let drained = drain_send_to_paths(dir.path());
+        assert_eq!(drained.len(), 3);
+        assert_eq!(drained[0], batch_a[0]);
+        assert_eq!(drained[1], batch_a[1]);
+        assert_eq!(drained[2], batch_b[0]);
+
+        // Second drain is empty and no stale handoff files remain.
+        assert!(drain_send_to_paths(dir.path()).is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(windows)]

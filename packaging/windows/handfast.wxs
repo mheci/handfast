@@ -83,6 +83,7 @@
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="WinUIComponents" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="SendToShortcut" />
       <ComponentRef Id="AutostartRegistry" />
     </Feature>
 
@@ -91,6 +92,7 @@
         <Directory Id="INSTALLFOLDER" Name="Handfast" />
       </Directory>
       <Directory Id="ProgramMenuFolder" />
+      <Directory Id="SendToFolder" />
     </Directory>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
@@ -115,6 +117,18 @@
       <RegistryValue Root="HKCU" Key="Software\Classes\AppUserModelId\Handfast"
                      Name="DisplayName" Type="string" Value="Handfast" />
       <RegistryValue Root="HKCU" Key="Software\Handfast" Name="StartMenuShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="SendToShortcut" Directory="SendToFolder"
+               Guid="A9F2D4E1-6C38-4B7A-8E51-2D9C4F7A1B82">
+      <Shortcut Id="HandfastSendToShortcut" Name="Handfast"
+                Description="Send files to a paired device with Handfast"
+                Target="[INSTALLFOLDER]Handfast.exe"
+                Arguments="--send-to"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="HandfastIcon.ico" />
+      <RegistryValue Root="HKCU" Key="Software\Handfast" Name="SendToShortcut"
                      Type="integer" Value="1" KeyPath="yes" />
     </Component>
 

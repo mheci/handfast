@@ -38,7 +38,8 @@ use handfast_daemon::service::{
 };
 use handfast_daemon::studio_client::{IncrementalSnapshotOutcome, SnapshotOutcome, StudioClient};
 use handfast_daemon::tray::{
-    GuiSingleInstance, SingleInstanceStatus, TrayEvent, TrayHandle, TraySnapshot,
+    drain_send_to_paths, enqueue_send_to_paths, GuiSingleInstance, SingleInstanceStatus, TrayEvent,
+    TrayHandle, TraySnapshot,
 };
 use handfast_daemon::update::{Authenticode, GitHub, Updater};
 
@@ -318,8 +319,13 @@ pub enum BridgeOp {
     CheckUpdates,
     /// Download, verify (SHA-256 + Authenticode), and install the latest release.
     ApplyUpdate,
-    /// Acquire the per-`data_dir` single-instance GUI lock, or signal the primary window.
-    SingleInstanceAcquire,
+    /// Acquire the per-`data_dir` single-instance GUI lock, or signal the primary window
+    /// (optionally handing off Windows Explorer "Send to" file paths).
+    SingleInstanceAcquire {
+        /// Optional file/folder paths from `--send-to` to hand off to an active primary instance.
+        #[serde(default)]
+        send_to_paths: Vec<PathBuf>,
+    },
     /// Start the native Win32 system tray icon and popup menu thread.
     TrayStart {
         /// Initial tray state snapshot.
@@ -666,6 +672,7 @@ impl TrayEventSignal {
 }
 
 struct TrayBridgeState {
+    data_dir: PathBuf,
     single_instance: Option<GuiSingleInstance>,
     wake_tx: mpsc::Sender<TrayEvent>,
     wake_rx: mpsc::Receiver<TrayEvent>,
@@ -675,9 +682,10 @@ struct TrayBridgeState {
 }
 
 impl TrayBridgeState {
-    fn new() -> Self {
+    fn new(data_dir: PathBuf) -> Self {
         let (wake_tx, wake_rx) = mpsc::channel();
         Self {
+            data_dir,
             single_instance: None,
             wake_tx,
             wake_rx,
@@ -689,8 +697,18 @@ impl TrayBridgeState {
 
     fn drain_events(&self) -> Vec<TrayEvent> {
         let mut events = Vec::new();
+        let mut woke_from_second_instance = false;
         while let Ok(ev) = self.wake_rx.try_recv() {
+            if matches!(ev, TrayEvent::ShowWindow) {
+                woke_from_second_instance = true;
+            }
             events.push(ev);
+        }
+        if woke_from_second_instance {
+            let paths = drain_send_to_paths(&self.data_dir);
+            if !paths.is_empty() {
+                events.push(TrayEvent::SendToFiles { paths });
+            }
         }
         if let Some(rx) = &self.tray_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -1122,17 +1140,30 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             })
         }
 
-        BridgeOp::SingleInstanceAcquire => {
+        BridgeOp::SingleInstanceAcquire { send_to_paths } => {
             let key = normalize_dir_key(data_dir);
             let mut reg = tray_registry()
                 .lock()
                 .map_err(|_| "tray registry mutex poisoned".to_string())?;
-            let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
+            let entry = reg
+                .entry(key)
+                .or_insert_with(|| TrayBridgeState::new(data_dir.to_path_buf()));
             if entry.single_instance.is_some() {
                 return serialize_ok(&PrimaryResp { is_primary: true });
             }
+            let queued = if !send_to_paths.is_empty() {
+                enqueue_send_to_paths(data_dir, &send_to_paths).map_err(|e| e.to_string())?;
+                true
+            } else {
+                false
+            };
             match GuiSingleInstance::acquire_or_signal(data_dir).map_err(|e| e.to_string())? {
                 SingleInstanceStatus::Primary(guard) => {
+                    if queued {
+                        // Primary cold-start handles `LaunchOptions.Current.SendToPaths` directly;
+                        // drain the handoff file so it is not replayed on a future wakeup.
+                        let _ = drain_send_to_paths(data_dir);
+                    }
                     let wake_signal = Arc::clone(&entry.signal);
                     let _ = guard.spawn_wake_listener(
                         entry.wake_tx.clone(),
@@ -1155,7 +1186,9 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             let mut reg = tray_registry()
                 .lock()
                 .map_err(|_| "tray registry mutex poisoned".to_string())?;
-            let entry = reg.entry(key).or_insert_with(TrayBridgeState::new);
+            let entry = reg
+                .entry(key)
+                .or_insert_with(|| TrayBridgeState::new(data_dir.to_path_buf()));
             if let Some(existing) = &entry.tray {
                 existing.update(snapshot);
                 return serialize_ok(&SupportedResp { supported: true });
@@ -1641,6 +1674,36 @@ mod tests {
         assert_eq!(woke["ok"], true);
         assert_eq!(woke["data"]["shutdown"], false);
         assert_eq!(woke["data"]["events"][0]["kind"], "show_window");
+
+        // 3b. Blocking wait also receives `send_to_files` when a second instance
+        // queues Explorer "Send to" paths before signaling wakeup.
+        let send_wait_dir = data_dir.clone();
+        let send_waiter = std::thread::spawn(move || {
+            call_c_abi(&json!({
+                "op": "tray_wait_events",
+                "data_dir": send_wait_dir,
+                "timeout_ms": 5000,
+            }))
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        enqueue_send_to_paths(dir.path(), &[PathBuf::from(r"C:\Desktop\photo.png")])
+            .expect("enqueue send_to_paths");
+        let sig2 = GuiSingleInstance::acquire_or_signal(dir.path()).expect("signal primary again");
+        assert!(matches!(sig2, SingleInstanceStatus::SignaledExisting));
+        let woke_send = send_waiter.join().expect("send_to waiter thread joins");
+        assert_eq!(woke_send["ok"], true);
+        let events = woke_send["data"]["events"]
+            .as_array()
+            .expect("events array");
+        assert!(
+            events.iter().any(|e| {
+                e["kind"] == "send_to_files"
+                    && e["paths"][0]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("photo.png"))
+            }),
+            "expected send_to_files event in {events:?}"
+        );
 
         // 4. Blocking wait wakes immediately with shutdown=true on tray_shutdown.
         let shut_dir = data_dir.clone();
