@@ -62,7 +62,7 @@ public sealed class AppController
 
     public AppController(IDaemonBackend? backend = null, IUiDispatcher? dispatcher = null)
     {
-        _backend = backend ?? new HandfastBridgeBackend();
+        _backend = backend ?? new HandfastBridge();
         _dispatcher = dispatcher ?? new WinUiDispatcher();
         DataDir = _backend.DataDir;
 

@@ -9,17 +9,19 @@ using System.Text.Json.Serialization.Metadata;
 namespace Handfast.WinUI.Interop;
 
 /// <summary>
-/// Thread-safe, zero-copy P/Invoke bridge into the native Rust <c>handfast_daemon.dll</c>
-/// C-ABI JSON entrypoint (<c>handfast_ffi_call</c> / <c>handfast_ffi_free</c>), powered by
-/// pooled UTF-8 writers and source-generated <see cref="BridgeJsonContext"/> span deserialization.
+/// Thread-safe, zero-copy P/Invoke bridge and production <see cref="IDaemonBackend"/>
+/// adapter into the native Rust <c>handfast_daemon.dll</c> C-ABI JSON entrypoint
+/// (<c>handfast_ffi_call</c> / <c>handfast_ffi_free</c>), powered by pooled UTF-8 writers
+/// and source-generated <see cref="BridgeJsonContext"/> span deserialization.
 /// </summary>
-public static partial class HandfastBridge
+public sealed partial class HandfastBridge : IDaemonBackend
 {
     private const string NativeDllName = "handfast_daemon";
     private const int InitialRequestBufferCapacity = 512;
     private const int MaxRetainedRequestBufferCapacity = 65_536;
 
     private delegate void RequestWriter<in TState>(Utf8JsonWriter writer, TState state);
+    private delegate TResult SpanResponseParser<out TResult>(ReadOnlySpan<byte> utf8);
 
     [ThreadStatic]
     private static ArrayBufferWriter<byte>? t_requestBuffer;
@@ -31,10 +33,24 @@ public static partial class HandfastBridge
     private static volatile bool s_legacySnapshotIfChangedFallback;
     private static volatile bool s_legacyTrayWaitFallback;
 
+    private readonly object _trayWaitGate = new();
+    private readonly AutoResetEvent _trayWaitSignal = new(false);
+    private Thread? _trayWaitThread;
+    private TaskCompletionSource<TrayWaitResult>? _pendingTrayWaitTcs;
+    private ulong _pendingTrayTimeoutMs = 30_000;
+    private volatile bool _trayShutDown;
+
     static HandfastBridge()
     {
         NativeLibrary.SetDllImportResolver(typeof(HandfastBridge).Assembly, ResolveNativeLibrary);
     }
+
+    public HandfastBridge(string? overrideDataDir = null)
+    {
+        DataDir = EffectiveDataDir(overrideDataDir);
+    }
+
+    public string DataDir { get; }
 
     /// <summary>Resolve the effective state directory (<c>--data-dir</c> or <c>%LOCALAPPDATA%\handfast</c>).</summary>
     public static string EffectiveDataDir(string? overrideDir = null)
@@ -62,8 +78,15 @@ public static partial class HandfastBridge
     }
 
     // -----------------------------------------------------------------------
-    // Single-instance, System Tray & Realtime Input (synchronous fast paths)
+    // Process Entrypoint & Single-Instance Guard (static pre-window helpers)
     // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Run the full Handfast CLI &amp; daemon entrypoint inside <c>handfast_daemon.dll</c>
+    /// before WinRT/WinUI initializes so one single <c>Handfast.exe</c> serves GUI,
+    /// daemon, and CLI modes under one Windows Firewall identity.
+    /// </summary>
+    public static int RunCliMain() => handfast_cli_main();
 
     /// <summary>
     /// Acquire the per-<c>data_dir</c> GUI single-instance guard. Returns <c>true</c>
@@ -96,11 +119,14 @@ public static partial class HandfastBridge
         return payload.IsPrimary;
     }
 
-    /// <summary>Start the audited Rust Win32 <c>Shell_NotifyIconW</c> tray thread.</summary>
-    public static bool TrayStart(TraySnapshotDto snapshot, string? dataDir = null)
+    // -----------------------------------------------------------------------
+    // IDaemonBackend: System Tray & Realtime Input
+    // -----------------------------------------------------------------------
+
+    public bool TrayStart(TraySnapshotDto snapshot)
     {
         TrayStartPayload payload = CallBridge(
-            (Dir: EffectiveDataDir(dataDir), Snapshot: snapshot),
+            (Dir: DataDir, Snapshot: snapshot),
             static (w, s) =>
             {
                 w.WriteStartObject();
@@ -114,10 +140,9 @@ public static partial class HandfastBridge
         return payload.Supported;
     }
 
-    /// <summary>Update tray icon badge, tooltip, and dynamic context menu.</summary>
-    public static void TrayUpdate(TraySnapshotDto snapshot, string? dataDir = null) =>
+    public void TrayUpdate(TraySnapshotDto snapshot) =>
         CallBridgeAck(
-            (Dir: EffectiveDataDir(dataDir), Snapshot: snapshot),
+            (Dir: DataDir, Snapshot: snapshot),
             static (w, s) =>
             {
                 w.WriteStartObject();
@@ -128,11 +153,10 @@ public static partial class HandfastBridge
                 w.WriteEndObject();
             });
 
-    /// <summary>Drain all queued tray and single-instance wakeup events without blocking.</summary>
-    public static List<TrayEventDto> TrayDrainEvents(string? dataDir = null)
+    public List<TrayEventDto> TrayDrainEvents()
     {
         TrayDrainPayload payload = CallBridge(
-            EffectiveDataDir(dataDir),
+            DataDir,
             static (w, dir) =>
             {
                 w.WriteStartObject();
@@ -144,19 +168,107 @@ public static partial class HandfastBridge
         return payload.Events ?? [];
     }
 
-    /// <summary>
-    /// Block on the Rust <c>Condvar</c> at 0% CPU until at least one tray or single-instance
-    /// wakeup event arrives, <c>tray_shutdown</c> is invoked, or <paramref name="timeoutMs"/> elapses.
-    /// </summary>
-    public static TrayWaitResult TrayWaitEvents(ulong timeoutMs = 30_000, string? dataDir = null)
+    public Task<TrayWaitResult> TrayWaitEventsAsync(ulong timeoutMs = 30_000, CancellationToken ct = default)
     {
-        string dir = EffectiveDataDir(dataDir);
+        TaskCompletionSource<TrayWaitResult> tcs;
+        lock (_trayWaitGate)
+        {
+            if (_trayShutDown)
+            {
+                return Task.FromResult(TrayWaitResult.ShutDownResult);
+            }
+
+            tcs = new TaskCompletionSource<TrayWaitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingTrayWaitTcs = tcs;
+            _pendingTrayTimeoutMs = timeoutMs;
+
+            if (_trayWaitThread is null)
+            {
+                _trayWaitThread = new Thread(TrayWaitThreadMain)
+                {
+                    IsBackground = true,
+                    Name = "Handfast.TrayWait",
+                };
+                _trayWaitThread.Start();
+            }
+
+            _trayWaitSignal.Set();
+        }
+
+        return ct.CanBeCanceled ? AttachCancellationAsync(tcs.Task, ct) : tcs.Task;
+    }
+
+    public void TrayShutdown()
+    {
+        TaskCompletionSource<TrayWaitResult>? pending;
+        lock (_trayWaitGate)
+        {
+            _trayShutDown = true;
+            pending = _pendingTrayWaitTcs;
+            _pendingTrayWaitTcs = null;
+        }
+
+        try
+        {
+            CallSimpleOpAck("tray_shutdown"u8, DataDir);
+        }
+        catch
+        {
+            // Best-effort cleanup during exit.
+        }
+
+        _trayWaitSignal.Set();
+        pending?.TrySetResult(TrayWaitResult.ShutDownResult);
+    }
+
+    private void TrayWaitThreadMain()
+    {
+        while (!_trayShutDown)
+        {
+            _trayWaitSignal.WaitOne();
+            if (_trayShutDown)
+            {
+                break;
+            }
+
+            TaskCompletionSource<TrayWaitResult>? tcs;
+            ulong timeoutMs;
+            lock (_trayWaitGate)
+            {
+                tcs = _pendingTrayWaitTcs;
+                _pendingTrayWaitTcs = null;
+                timeoutMs = _pendingTrayTimeoutMs;
+            }
+
+            if (tcs is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                TrayWaitResult res = TrayWaitEventsSync(timeoutMs);
+                if (res.Shutdown)
+                {
+                    _trayShutDown = true;
+                }
+                tcs.TrySetResult(res);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+    }
+
+    private TrayWaitResult TrayWaitEventsSync(ulong timeoutMs)
+    {
         if (!s_legacyTrayWaitFallback)
         {
             try
             {
                 return CallBridgeSpan(
-                    (Dir: dir, TimeoutMs: timeoutMs),
+                    (Dir: DataDir, TimeoutMs: timeoutMs),
                     static (w, s) =>
                     {
                         w.WriteStartObject();
@@ -176,44 +288,24 @@ public static partial class HandfastBridge
         Thread.Sleep((int)Math.Clamp(timeoutMs, 50UL, 250UL));
         return new TrayWaitResult
         {
-            Events = TrayDrainEvents(dir),
+            Events = TrayDrainEvents(),
             Shutdown = false,
         };
     }
 
-    /// <summary>Shut down the Rust tray thread cleanly (<c>NIM_DELETE</c>).</summary>
-    public static void TrayShutdown(string? dataDir = null)
+    private static async Task<TrayWaitResult> AttachCancellationAsync(Task<TrayWaitResult> task, CancellationToken ct)
     {
-        try
-        {
-            CallBridgeAck(
-                EffectiveDataDir(dataDir),
-                static (w, dir) =>
-                {
-                    w.WriteStartObject();
-                    w.WriteString("op"u8, "tray_shutdown"u8);
-                    w.WriteString("data_dir"u8, dir);
-                    w.WriteEndObject();
-                });
-        }
-        catch
-        {
-            // Best-effort cleanup during exit.
-        }
+        var cancelTcs = new TaskCompletionSource<TrayWaitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration reg = ct.Register(
+            static s => ((TaskCompletionSource<TrayWaitResult>)s!).TrySetCanceled(),
+            cancelTcs);
+        Task<TrayWaitResult> completed = await Task.WhenAny(task, cancelTcs.Task).ConfigureAwait(false);
+        return await completed.ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Zero-allocation synchronous realtime pointer/scroll/presenter delta dispatch for
-    /// <see cref="State.AppController"/>'s dedicated realtime input pump thread.
-    /// </summary>
-    public static void SendRealtimePointer(
-        string deviceId,
-        RealtimePointerKind kind,
-        int dx,
-        int dy,
-        string? dataDir = null) =>
+    public void SendRealtimePointer(string deviceId, RealtimePointerKind kind, int dx, int dy) =>
         CallBridgeAck(
-            (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, Kind: kind, Dx: dx, Dy: dy),
+            (Dir: DataDir, DeviceId: deviceId, Kind: kind, Dx: dx, Dy: dy),
             static (w, s) =>
             {
                 w.WriteStartObject();
@@ -247,22 +339,24 @@ public static partial class HandfastBridge
             });
 
     // -----------------------------------------------------------------------
-    // Async daemon control, telemetry, actions, config, prefs, service & update
+    // IDaemonBackend: Daemon Control, Telemetry, Actions, Config & Host Ops
     // -----------------------------------------------------------------------
 
-    public static Task<GuiSnapshotResult> GetGuiSnapshotAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() => GetGuiSnapshotSync(EffectiveDataDir(dataDir)), ct);
+    public Task<GuiSnapshotResult> GetGuiSnapshotAsync(CancellationToken ct = default) =>
+        Task.Run(() => GetGuiSnapshotSync(DataDir), ct);
 
-    public static GuiSnapshotIfChangedResult GetGuiSnapshotIfChanged(
+    public ValueTask<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
         ulong? sinceRevision,
-        string? dataDir = null) =>
-        GetGuiSnapshotIfChangedSync(sinceRevision, EffectiveDataDir(dataDir));
-
-    public static Task<GuiSnapshotIfChangedResult> GetGuiSnapshotIfChangedAsync(
-        ulong? sinceRevision,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() => GetGuiSnapshotIfChangedSync(sinceRevision, EffectiveDataDir(dataDir)), ct);
+        CancellationToken ct = default)
+    {
+        if (Thread.CurrentThread.IsBackground)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(GetGuiSnapshotIfChangedSync(sinceRevision, DataDir));
+        }
+        return new ValueTask<GuiSnapshotIfChangedResult>(
+            Task.Run(() => GetGuiSnapshotIfChangedSync(sinceRevision, DataDir), ct));
+    }
 
     private static GuiSnapshotResult GetGuiSnapshotSync(string dir) =>
         CallBridgeSpan(
@@ -294,32 +388,30 @@ public static partial class HandfastBridge
         }
 
         GuiSnapshotResult legacy = GetGuiSnapshotSync(dir);
-        return new GuiSnapshotIfChangedResult
-        {
-            DaemonState = legacy.DaemonState,
-            Error = legacy.Error,
-            Revision = legacy.Snapshot?.Revision ?? 0,
-            UptimeSecs = legacy.Snapshot?.Status.UptimeSecs ?? 0,
-            Changed = true,
-            Snapshot = legacy.Snapshot,
-            LegacyFallback = legacy.LegacyFallback,
-        };
+        return new GuiSnapshotIfChangedResult(
+            legacy.DaemonState,
+            legacy.Error,
+            legacy.Snapshot?.Revision ?? 0,
+            legacy.Snapshot?.Status.UptimeSecs ?? 0,
+            changed: true,
+            legacy.Snapshot,
+            legacy.LegacyFallback);
     }
 
-    public static Task StartDaemonAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() => CallSimpleOpAck("start_daemon"u8, EffectiveDataDir(dataDir)), ct);
+    public Task StartDaemonAsync(CancellationToken ct = default) =>
+        Task.Run(() => CallSimpleOpAck("start_daemon"u8, DataDir), ct);
 
-    public static Task StopDaemonAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() => CallSimpleOpAck("stop_daemon"u8, EffectiveDataDir(dataDir)), ct);
+    public Task StopDaemonAsync(CancellationToken ct = default) =>
+        Task.Run(() => CallSimpleOpAck("stop_daemon"u8, DataDir), ct);
 
-    public static Task RestartDaemonAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() => CallSimpleOpAck("restart_daemon"u8, EffectiveDataDir(dataDir)), ct);
+    public Task RestartDaemonAsync(CancellationToken ct = default) =>
+        Task.Run(() => CallSimpleOpAck("restart_daemon"u8, DataDir), ct);
 
-    public static Task<string> PairRequestAsync(string deviceId, string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<string> PairRequestAsync(string deviceId, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             PairRequestPayload payload = CallBridge(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId),
+                (Dir: DataDir, DeviceId: deviceId),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -332,16 +424,15 @@ public static partial class HandfastBridge
             return payload.VerificationKey ?? "";
         }, ct);
 
-    public static Task PairingDecisionAsync(
+    public Task PairingDecisionAsync(
         string deviceId,
         bool accept,
         string fingerprint,
-        string? dataDir = null,
         CancellationToken ct = default) =>
-        RunAsync(() =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, Accept: accept, Fingerprint: fingerprint),
+                (Dir: DataDir, DeviceId: deviceId, Accept: accept, Fingerprint: fingerprint),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -354,11 +445,11 @@ public static partial class HandfastBridge
                 });
         }, ct);
 
-    public static Task UnpairAsync(string deviceId, string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task UnpairAsync(string deviceId, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId),
+                (Dir: DataDir, DeviceId: deviceId),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -369,15 +460,11 @@ public static partial class HandfastBridge
                 });
         }, ct);
 
-    public static Task PluginActionAsync(
-        string deviceId,
-        PluginActionPayload action,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task PluginActionAsync(string deviceId, PluginActionPayload action, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, Action: action),
+                (Dir: DataDir, DeviceId: deviceId, Action: action),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -390,15 +477,11 @@ public static partial class HandfastBridge
                 });
         }, ct);
 
-    public static Task CancelTransferAsync(
-        string deviceId,
-        ulong transferId,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task CancelTransferAsync(string deviceId, ulong transferId, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, TransferId: transferId),
+                (Dir: DataDir, DeviceId: deviceId, TransferId: transferId),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -410,15 +493,11 @@ public static partial class HandfastBridge
                 });
         }, ct);
 
-    public static Task<ulong> ShareFileAsync(
-        string deviceId,
-        string path,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<ulong> ShareFileAsync(string deviceId, string path, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             ShareFilePayload payload = CallBridge(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, Path: path),
+                (Dir: DataDir, DeviceId: deviceId, Path: path),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -432,43 +511,32 @@ public static partial class HandfastBridge
             return payload.Bytes;
         }, ct);
 
-    public static Task SetGlobalPluginEnabledAsync(
-        string plugin,
-        bool? enabled,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task SetGlobalPluginEnabledAsync(string plugin, bool? enabled, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), Plugin: plugin, Enabled: enabled),
+                (Dir: DataDir, Plugin: plugin, Enabled: enabled),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
                     w.WriteString("op"u8, "set_global_plugin_enabled"u8);
                     w.WriteString("data_dir"u8, s.Dir);
                     w.WriteString("plugin"u8, s.Plugin);
-                    if (s.Enabled.HasValue)
-                    {
-                        w.WriteBoolean("enabled"u8, s.Enabled.Value);
-                    }
-                    else
-                    {
-                        w.WriteNull("enabled"u8);
-                    }
+                    if (s.Enabled.HasValue) w.WriteBoolean("enabled"u8, s.Enabled.Value);
+                    else w.WriteNull("enabled"u8);
                     w.WriteEndObject();
                 });
         }, ct);
 
-    public static Task SetDevicePluginEnabledAsync(
+    public Task SetDevicePluginEnabledAsync(
         string deviceId,
         string plugin,
         bool? enabled,
-        string? dataDir = null,
         CancellationToken ct = default) =>
-        RunAsync(() =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId, Plugin: plugin, Enabled: enabled),
+                (Dir: DataDir, DeviceId: deviceId, Plugin: plugin, Enabled: enabled),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -476,26 +544,17 @@ public static partial class HandfastBridge
                     w.WriteString("data_dir"u8, s.Dir);
                     w.WriteString("device_id"u8, s.DeviceId);
                     w.WriteString("plugin"u8, s.Plugin);
-                    if (s.Enabled.HasValue)
-                    {
-                        w.WriteBoolean("enabled"u8, s.Enabled.Value);
-                    }
-                    else
-                    {
-                        w.WriteNull("enabled"u8);
-                    }
+                    if (s.Enabled.HasValue) w.WriteBoolean("enabled"u8, s.Enabled.Value);
+                    else w.WriteNull("enabled"u8);
                     w.WriteEndObject();
                 });
         }, ct);
 
-    public static Task<bool> SaveConfigAsync(
-        SaveConfigRequest config,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<bool> SaveConfigAsync(SaveConfigRequest config, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             SaveConfigPayload payload = CallBridge(
-                (Dir: EffectiveDataDir(dataDir), Config: config),
+                (Dir: DataDir, Config: config),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -510,14 +569,11 @@ public static partial class HandfastBridge
             return payload.RestartRequired;
         }, ct);
 
-    public static Task<SftpCredentials?> GetSftpCredentialsAsync(
-        string deviceId,
-        string? dataDir = null,
-        CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<SftpCredentials?> GetSftpCredentialsAsync(string deviceId, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             SftpCredentialsPayload payload = CallBridge(
-                (Dir: EffectiveDataDir(dataDir), DeviceId: deviceId),
+                (Dir: DataDir, DeviceId: deviceId),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -530,11 +586,11 @@ public static partial class HandfastBridge
             return payload.Credentials;
         }, ct);
 
-    public static Task<GuiPrefs> LoadGuiPrefsAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<GuiPrefs> LoadGuiPrefsAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             LoadGuiPrefsPayload payload = CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -546,11 +602,11 @@ public static partial class HandfastBridge
             return payload.Prefs ?? new GuiPrefs();
         }, ct);
 
-    public static Task SaveGuiPrefsAsync(GuiPrefs prefs, string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task SaveGuiPrefsAsync(GuiPrefs prefs, CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             CallBridgeAck(
-                (Dir: EffectiveDataDir(dataDir), Prefs: prefs),
+                (Dir: DataDir, Prefs: prefs),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -562,14 +618,13 @@ public static partial class HandfastBridge
                 });
         }, ct);
 
-    public static Task<LogTailSnapshot> ReadLogTailAsync(
+    public Task<LogTailSnapshot> ReadLogTailAsync(
         ulong maxBytes = 65536,
         int maxLines = 400,
-        string? dataDir = null,
         CancellationToken ct = default) =>
-        RunAsync(() =>
+        Task.Run(() =>
             CallBridge(
-                (Dir: EffectiveDataDir(dataDir), MaxBytes: maxBytes, MaxLines: maxLines),
+                (Dir: DataDir, MaxBytes: maxBytes, MaxLines: maxLines),
                 static (w, s) =>
                 {
                     w.WriteStartObject();
@@ -582,10 +637,10 @@ public static partial class HandfastBridge
                 BridgeJsonContext.Default.LogTailEnvelope),
             ct);
 
-    public static Task<ServiceStatusInfo> QueryServiceAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<ServiceStatusInfo> QueryServiceAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
             CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -596,11 +651,11 @@ public static partial class HandfastBridge
                 BridgeJsonContext.Default.ServiceStatusEnvelope),
             ct);
 
-    public static Task<List<string>> InstallServiceAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<List<string>> InstallServiceAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
         {
             InstallServicePayload payload = CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -612,13 +667,13 @@ public static partial class HandfastBridge
             return payload.Notes ?? [];
         }, ct);
 
-    public static Task UninstallServiceAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() => CallSimpleOpAck("uninstall_service"u8, EffectiveDataDir(dataDir)), ct);
+    public Task UninstallServiceAsync(CancellationToken ct = default) =>
+        Task.Run(() => CallSimpleOpAck("uninstall_service"u8, DataDir), ct);
 
-    public static Task<UpdateCheckInfo> CheckUpdatesAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<UpdateCheckInfo> CheckUpdatesAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
             CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -629,10 +684,10 @@ public static partial class HandfastBridge
                 BridgeJsonContext.Default.UpdateCheckEnvelope),
             ct);
 
-    public static Task<UpdateApplyInfo> ApplyUpdateAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<UpdateApplyInfo> ApplyUpdateAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
             CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -643,10 +698,10 @@ public static partial class HandfastBridge
                 BridgeJsonContext.Default.UpdateApplyEnvelope),
             ct);
 
-    public static Task<DoctorReport> RunDoctorAsync(string? dataDir = null, CancellationToken ct = default) =>
-        RunAsync(() =>
+    public Task<DoctorReport> RunDoctorAsync(CancellationToken ct = default) =>
+        Task.Run(() =>
             CallBridge(
-                EffectiveDataDir(dataDir),
+                DataDir,
                 static (w, dir) =>
                 {
                     w.WriteStartObject();
@@ -658,7 +713,7 @@ public static partial class HandfastBridge
             ct);
 
     // -----------------------------------------------------------------------
-    // Zero-copy span helpers for benchmark & protocol envelope verification
+    // Zero-copy span parsers & request formatters
     // -----------------------------------------------------------------------
 
     public static byte[] SerializeGuiSnapshotEnvelopeUtf8(GuiSnapshotResult result) =>
@@ -666,9 +721,9 @@ public static partial class HandfastBridge
             new BridgeEnvelope<GuiSnapshotResult> { Ok = true, Data = result },
             BridgeJsonContext.Default.GuiSnapshotEnvelope);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static GuiSnapshotResult ParseGuiSnapshotEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
-        GuiSnapshotFastParser.ParseGuiSnapshotEnvelope(utf8Envelope);
+        UnwrapEnvelope(
+            JsonSerializer.Deserialize(utf8Envelope, BridgeJsonContext.Default.GuiSnapshotEnvelope));
 
     public static DoctorReport ParseDoctorReportEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
         UnwrapEnvelope(
@@ -676,12 +731,140 @@ public static partial class HandfastBridge
 
     /// <summary>
     /// Zero-heap-allocation <see cref="Utf8JsonReader"/> fast path for conditional snapshot polls:
-    /// allocates 0 bytes when <c>changed == false</c> (skipping <c>ReadStack</c> and <c>GuiSnapshot</c>
-    /// entirely), and seamlessly streams into <see cref="GuiSnapshotFastParser"/> when <c>changed == true</c>.
+    /// allocates 0 bytes when <c>changed == false</c> and <c>snapshot == null</c>, and delegates
+    /// non-null <c>snapshot</c> payloads directly to source-generated <see cref="BridgeJsonContext"/>.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public static GuiSnapshotIfChangedResult ParseGuiSnapshotIfChangedEnvelope(ReadOnlySpan<byte> utf8Envelope) =>
-        GuiSnapshotFastParser.ParseGuiSnapshotIfChangedEnvelope(utf8Envelope);
+    public static GuiSnapshotIfChangedResult ParseGuiSnapshotIfChangedEnvelope(ReadOnlySpan<byte> utf8Envelope)
+    {
+        var reader = new Utf8JsonReader(utf8Envelope);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException("Expected JSON object envelope.");
+        }
+
+        bool ok = false;
+        bool sawData = false;
+        string? envelopeError = null;
+
+        string daemonState = "stopped";
+        string? dataError = null;
+        ulong revision = 0;
+        ulong uptimeSecs = 0;
+        bool changed = false;
+        GuiSnapshot? snapshot = null;
+        bool legacyFallback = false;
+
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+            if (reader.ValueTextEquals("ok"u8))
+            {
+                reader.Read();
+                ok = reader.GetBoolean();
+            }
+            else if (reader.ValueTextEquals("error"u8))
+            {
+                reader.Read();
+                envelopeError = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
+            }
+            else if (reader.ValueTextEquals("data"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.StartObject)
+                {
+                    sawData = true;
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                    {
+                        if (reader.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+                        if (reader.ValueTextEquals("daemon_state"u8))
+                        {
+                            reader.Read();
+                            if (reader.ValueTextEquals("running"u8)) daemonState = "running";
+                            else if (reader.ValueTextEquals("stopped"u8)) daemonState = "stopped";
+                            else if (reader.ValueTextEquals("unreachable"u8)) daemonState = "unreachable";
+                            else daemonState = reader.GetString() ?? "stopped";
+                        }
+                        else if (reader.ValueTextEquals("error"u8))
+                        {
+                            reader.Read();
+                            dataError = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
+                        }
+                        else if (reader.ValueTextEquals("revision"u8))
+                        {
+                            reader.Read();
+                            revision = reader.GetUInt64();
+                        }
+                        else if (reader.ValueTextEquals("uptime_secs"u8))
+                        {
+                            reader.Read();
+                            uptimeSecs = reader.GetUInt64();
+                        }
+                        else if (reader.ValueTextEquals("changed"u8))
+                        {
+                            reader.Read();
+                            changed = reader.GetBoolean();
+                        }
+                        else if (reader.ValueTextEquals("legacy_fallback"u8))
+                        {
+                            reader.Read();
+                            legacyFallback = reader.GetBoolean();
+                        }
+                        else if (reader.ValueTextEquals("snapshot"u8))
+                        {
+                            reader.Read();
+                            if (reader.TokenType == JsonTokenType.Null)
+                            {
+                                snapshot = null;
+                            }
+                            else
+                            {
+                                snapshot = JsonSerializer.Deserialize(
+                                    ref reader,
+                                    BridgeJsonContext.Default.GuiSnapshot);
+                            }
+                        }
+                        else
+                        {
+                            reader.Read();
+                            reader.Skip();
+                        }
+                    }
+                }
+                else
+                {
+                    reader.Skip();
+                }
+            }
+            else
+            {
+                reader.Read();
+                reader.Skip();
+            }
+        }
+
+        if (!ok)
+        {
+            throw new HandfastBridgeException(envelopeError ?? "Bridge operation failed.");
+        }
+        if (!sawData)
+        {
+            throw new HandfastBridgeException("Native bridge returned null payload data.");
+        }
+        return new GuiSnapshotIfChangedResult(
+            daemonState,
+            dataError,
+            revision,
+            uptimeSecs,
+            changed,
+            snapshot,
+            legacyFallback);
+    }
 
     /// <summary>
     /// Zero-heap-allocation <see cref="Utf8JsonReader"/> fast path for <c>tray_wait_events</c>:
@@ -862,12 +1045,6 @@ public static partial class HandfastBridge
     // Low-level Zero-Copy C-ABI JSON call + DLL resolution
     // -----------------------------------------------------------------------
 
-    private static Task RunAsync(Action action, CancellationToken ct) =>
-        Task.Run(action, ct);
-
-    private static Task<T> RunAsync<T>(Func<T> func, CancellationToken ct) =>
-        Task.Run(func, ct);
-
     private static void CallSimpleOpAck(ReadOnlySpan<byte> opUtf8, string dir)
     {
         (ArrayBufferWriter<byte> buffer, Utf8JsonWriter writer) = RentThreadWriter();
@@ -900,8 +1077,6 @@ public static partial class HandfastBridge
             ReturnThreadWriter(buffer, scrub: false);
         }
     }
-
-    private delegate TResult SpanResponseParser<out TResult>(ReadOnlySpan<byte> utf8);
 
     private static void InvokeFfiAck(ReadOnlySpan<byte> reqSpan)
     {
@@ -1192,13 +1367,6 @@ public static partial class HandfastBridge
             dir = dir.Parent;
         }
     }
-
-    /// <summary>
-    /// Run the full Handfast CLI &amp; daemon entrypoint inside <c>handfast_daemon.dll</c>
-    /// before WinRT/WinUI initializes so one single <c>Handfast.exe</c> serves GUI,
-    /// daemon, and CLI modes under one Windows Firewall identity.
-    /// </summary>
-    public static int RunCliMain() => handfast_cli_main();
 
     [LibraryImport(NativeDllName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

@@ -470,6 +470,7 @@ fn bench_control_ipc(base_telemetry: DeviceTelemetry) -> Result<(), Box<dyn Erro
                 DaemonCommand::GuiSnapshotIfChanged {
                     since_revision,
                     reply,
+                    ..
                 } => {
                     if since_revision == 1 {
                         let _ = reply.send(ControlResponse::GuiSnapshotUnchanged {
@@ -479,6 +480,7 @@ fn bench_control_ipc(base_telemetry: DeviceTelemetry) -> Result<(), Box<dyn Erro
                     } else {
                         let _ = reply.send(ControlResponse::GuiSnapshotRevision {
                             revision: 1,
+                            roster_revision: 1,
                             snapshot: Box::new(snapshot_template.clone()),
                         });
                     }

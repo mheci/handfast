@@ -64,6 +64,11 @@ const DAEMON_SHUT_DOWN: &str = "daemon shut down";
 /// [`DaemonStatus::truncated`].
 pub const MAX_STATUS_DEVICES: usize = 128;
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// One request on the local control channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlRequest {
@@ -114,6 +119,11 @@ pub enum ControlRequest {
     GuiSnapshotIfChanged {
         /// Last revision observed by the caller (`0` forces a full snapshot).
         since_revision: u64,
+        /// Last static host `roster_plugins` revision already cached by the
+        /// caller. When it matches the daemon's current roster revision, the
+        /// daemon omits the static 31-plugin roster from the incremental reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_roster_revision: Option<u64>,
     },
     /// Set or clear a global default plugin enable/disable override (`None` clears).
     SetGlobalPluginEnabled {
@@ -188,6 +198,9 @@ pub enum ControlResponse {
     GuiSnapshotRevision {
         /// Current daemon state revision.
         revision: u64,
+        /// Monotonic generation of static host `roster_plugins` metadata (`0` for legacy daemons).
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        roster_revision: u64,
         /// Boxed so the enum stays compact.
         snapshot: Box<GuiSnapshot>,
     },
@@ -457,6 +470,8 @@ pub enum DaemonCommand {
     GuiSnapshotIfChanged {
         /// Last revision observed by the caller (`0` forces a full snapshot).
         since_revision: u64,
+        /// Optional cached static roster generation so unchanged host metadata can be omitted.
+        since_roster_revision: Option<u64>,
         /// Reply sender.
         reply: oneshot::Sender<ControlResponse>,
     },
@@ -635,6 +650,8 @@ impl ControlConnState {
     }
 }
 
+type CachedRoster = (u32, u64, Vec<PluginSlotStatus>);
+
 /// Synchronous local control-channel client backed by native OS keep-alive
 /// streams (overlapped Win32 named pipes on Windows, `std::os::unix::net::UnixStream`
 /// on Unix) and reusable frame buffers—zero Tokio runtime overhead.
@@ -643,6 +660,7 @@ pub struct ControlClient {
     endpoint: CachedEndpoint,
     #[cfg(any(unix, windows))]
     conn: Mutex<ControlConnState>,
+    cached_roster: Mutex<Option<CachedRoster>>,
     request_timeout: Duration,
 }
 
@@ -668,6 +686,7 @@ impl ControlClient {
             endpoint,
             #[cfg(any(unix, windows))]
             conn: Mutex::new(ControlConnState::new()),
+            cached_roster: Mutex::new(None),
             request_timeout: CONTROL_RPC_TIMEOUT,
         })
     }
@@ -861,8 +880,17 @@ impl ControlClient {
         &self,
         since_revision: Option<u64>,
     ) -> Result<GuiSnapshotPollResult, ControlError> {
+        let since_roster_revision = if since_revision.is_some_and(|r| r > 0) {
+            self.cached_roster
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|(_, rev, _)| *rev))
+        } else {
+            None
+        };
         let req = ControlRequest::GuiSnapshotIfChanged {
             since_revision: since_revision.unwrap_or(0),
+            since_roster_revision,
         };
         match self.request(&req) {
             Ok(ControlResponse::GuiSnapshotUnchanged {
@@ -875,7 +903,63 @@ impl ControlClient {
                 snapshot: None,
                 legacy_fallback: false,
             }),
-            Ok(ControlResponse::GuiSnapshotRevision { revision, snapshot }) => {
+            Ok(ControlResponse::GuiSnapshotRevision {
+                revision,
+                roster_revision,
+                mut snapshot,
+            }) => {
+                if roster_revision > 0 {
+                    if !snapshot.roster_plugins.is_empty() {
+                        if let Ok(mut guard) = self.cached_roster.lock() {
+                            *guard = Some((
+                                snapshot.status.pid,
+                                roster_revision,
+                                snapshot.roster_plugins.clone(),
+                            ));
+                        }
+                    } else {
+                        let restored = self.cached_roster.lock().ok().and_then(|guard| {
+                            guard.as_ref().and_then(|(pid, rev, roster)| {
+                                (*pid == snapshot.status.pid && *rev == roster_revision)
+                                    .then(|| roster.clone())
+                            })
+                        });
+                        if let Some(roster) = restored {
+                            snapshot.roster_plugins = roster;
+                        } else {
+                            // Daemon restarted with a different PID; refetch with roster included.
+                            if let Ok(mut guard) = self.cached_roster.lock() {
+                                *guard = None;
+                            }
+                            if let Ok(ControlResponse::GuiSnapshotRevision {
+                                revision: fresh_rev,
+                                roster_revision: fresh_roster_rev,
+                                snapshot: fresh_snap,
+                            }) = self.request(&ControlRequest::GuiSnapshotIfChanged {
+                                since_revision: 0,
+                                since_roster_revision: None,
+                            }) {
+                                if fresh_roster_rev > 0 && !fresh_snap.roster_plugins.is_empty() {
+                                    if let Ok(mut guard) = self.cached_roster.lock() {
+                                        *guard = Some((
+                                            fresh_snap.status.pid,
+                                            fresh_roster_rev,
+                                            fresh_snap.roster_plugins.clone(),
+                                        ));
+                                    }
+                                }
+                                let uptime_secs = fresh_snap.status.uptime_secs;
+                                return Ok(GuiSnapshotPollResult {
+                                    revision: fresh_rev,
+                                    uptime_secs,
+                                    changed: true,
+                                    snapshot: Some(*fresh_snap),
+                                    legacy_fallback: false,
+                                });
+                            }
+                        }
+                    }
+                }
                 let uptime_secs = snapshot.status.uptime_secs;
                 Ok(GuiSnapshotPollResult {
                     revision,
@@ -1735,12 +1819,14 @@ async fn dispatch(
             reply,
         },
         ControlRequest::GuiSnapshot => DaemonCommand::GuiSnapshot { reply },
-        ControlRequest::GuiSnapshotIfChanged { since_revision } => {
-            DaemonCommand::GuiSnapshotIfChanged {
-                since_revision,
-                reply,
-            }
-        }
+        ControlRequest::GuiSnapshotIfChanged {
+            since_revision,
+            since_roster_revision,
+        } => DaemonCommand::GuiSnapshotIfChanged {
+            since_revision,
+            since_roster_revision,
+            reply,
+        },
         ControlRequest::SetGlobalPluginEnabled { plugin, enabled } => {
             DaemonCommand::SetGlobalPluginEnabled {
                 plugin,

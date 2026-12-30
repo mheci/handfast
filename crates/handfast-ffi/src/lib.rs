@@ -25,7 +25,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use handfast_proto::DeviceId;
-use handfast_runtime::{PluginAction, SftpCredentials};
+use handfast_runtime::PluginAction;
 use serde::{Deserialize, Serialize};
 
 use handfast_daemon::control::{GuiSnapshot, SaveConfigRequest};
@@ -195,9 +195,11 @@ fn into_ffi_buffer(bytes: Vec<u8>, out_len: *mut usize) -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct DataDirHeader {
+struct BridgeRequest {
     #[serde(default)]
     data_dir: Option<PathBuf>,
+    #[serde(flatten)]
+    op: BridgeOp,
 }
 
 /// Tagged bridge operation dispatched from `Handfast.WinUI.exe` (or Rust tests).
@@ -381,74 +383,9 @@ struct GuiSnapshotIfChangedResp {
 }
 
 #[derive(Debug, Serialize)]
-struct StartedResp {
-    started: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct StoppedResp {
-    stopped: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct RestartedResp {
-    restarted: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct VerificationKeyResp {
-    verification_key: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DecidedResp {
-    decided: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct UnpairedResp {
-    unpaired: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct DispatchedResp {
-    dispatched: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct BytesU64Resp {
-    bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct UpdatedResp {
-    updated: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct RestartRequiredResp {
-    restart_required: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct CancelledResp {
-    cancelled: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct CredentialsResp {
-    credentials: Option<SftpCredentials>,
-}
-
-#[derive(Debug, Serialize)]
 struct LoadGuiPrefsResp {
     prefs: GuiPrefs,
     warning: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct SavedResp {
-    saved: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -476,16 +413,6 @@ struct QueryServiceResp {
 }
 
 #[derive(Debug, Serialize)]
-struct NotesResp {
-    notes: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct RemovedResp {
-    removed: bool,
-}
-
-#[derive(Debug, Serialize)]
 struct CheckUpdatesResp {
     current: String,
     latest: String,
@@ -503,21 +430,6 @@ struct ApplyUpdateResp {
 }
 
 #[derive(Debug, Serialize)]
-struct PrimaryResp {
-    is_primary: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct SupportedResp {
-    supported: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct TrayEventsResp {
-    events: Vec<TrayEvent>,
-}
-
-#[derive(Debug, Serialize)]
 struct TrayWaitResp {
     events: Vec<TrayEvent>,
     shutdown: bool,
@@ -532,6 +444,16 @@ struct FfiLogEntry {
     raw: String,
 }
 
+macro_rules! serialize_field {
+    ($key:ident : $val:expr) => {{
+        #[derive(Serialize)]
+        struct Field<T> {
+            $key: T,
+        }
+        serialize_ok(&Field { $key: $val })
+    }};
+}
+
 /// Safe Rust entrypoint underlying [`handfast_ffi_call`].
 ///
 /// Accepts raw UTF-8 JSON bytes and always returns a valid UTF-8 JSON object:
@@ -541,28 +463,19 @@ pub fn bridge_call_json(req_bytes: &[u8]) -> Vec<u8> {
     if req_bytes.len() > MAX_FFI_REQUEST_BYTES {
         return serialize_error("bridge request exceeds 4 MiB limit");
     }
-    let op: BridgeOp = match serde_json::from_slice(req_bytes) {
-        Ok(op) => op,
+    let req: BridgeRequest = match serde_json::from_slice(req_bytes) {
+        Ok(req) => req,
         Err(error) => return serialize_error(&format!("invalid bridge operation: {error}")),
     };
-    let data_dir = extract_data_dir(req_bytes)
+    let data_dir = req
+        .data_dir
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(default_data_dir);
 
-    match execute_op(&data_dir, op) {
+    match execute_op(&data_dir, req.op) {
         Ok(bytes) => bytes,
         Err(message) => serialize_error(&message),
     }
-}
-
-fn extract_data_dir(req_bytes: &[u8]) -> Option<PathBuf> {
-    const NEEDLE: &[u8] = b"\"data_dir\"";
-    if !req_bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
-        return None;
-    }
-    serde_json::from_slice::<DataDirHeader>(req_bytes)
-        .ok()
-        .and_then(|h| h.data_dir)
 }
 
 fn serialize_ok<T: Serialize>(data: &T) -> Result<Vec<u8>, String> {
@@ -839,27 +752,25 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         BridgeOp::StartDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
             studio.start_daemon(exe)?;
-            serialize_ok(&StartedResp { started: true })
+            serialize_field!(started: true)
         }
 
         BridgeOp::StopDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
             studio.stop_daemon(exe)?;
-            serialize_ok(&StoppedResp { stopped: true })
+            serialize_field!(stopped: true)
         }
 
         BridgeOp::RestartDaemon => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
             studio.restart_daemon(exe)?;
-            serialize_ok(&RestartedResp { restarted: true })
+            serialize_field!(restarted: true)
         }
 
         BridgeOp::PairRequest { device_id } => {
             let id = parse_device_id(&device_id)?;
             let key = studio.pair_request(&id)?;
-            serialize_ok(&VerificationKeyResp {
-                verification_key: key,
-            })
+            serialize_field!(verification_key: key)
         }
 
         BridgeOp::PairingDecision {
@@ -869,25 +780,25 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         } => {
             let id = parse_device_id(&device_id)?;
             studio.pairing_decision(&id, accept, &fingerprint)?;
-            serialize_ok(&DecidedResp { decided: true })
+            serialize_field!(decided: true)
         }
 
         BridgeOp::Unpair { device_id } => {
             let id = parse_device_id(&device_id)?;
             studio.unpair(&id)?;
-            serialize_ok(&UnpairedResp { unpaired: true })
+            serialize_field!(unpaired: true)
         }
 
         BridgeOp::PluginAction { device_id, action } => {
             let id = parse_device_id(&device_id)?;
             studio.plugin_action(&id, action)?;
-            serialize_ok(&DispatchedResp { dispatched: true })
+            serialize_field!(dispatched: true)
         }
 
         BridgeOp::ShareFile { device_id, path } => {
             let id = parse_device_id(&device_id)?;
             let bytes = studio.share_file(&id, path)?;
-            serialize_ok(&BytesU64Resp { bytes })
+            serialize_field!(bytes: bytes)
         }
 
         BridgeOp::CancelTransfer {
@@ -896,7 +807,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         } => {
             let id = parse_device_id(&device_id)?;
             let cancelled = studio.cancel_transfer(&id, transfer_id)?;
-            serialize_ok(&CancelledResp { cancelled })
+            serialize_field!(cancelled: cancelled)
         }
 
         BridgeOp::RunDoctor { compact_store } => {
@@ -906,7 +817,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
 
         BridgeOp::SetGlobalPluginEnabled { plugin, enabled } => {
             studio.set_global_plugin_enabled(&plugin, enabled)?;
-            serialize_ok(&UpdatedResp { updated: true })
+            serialize_field!(updated: true)
         }
 
         BridgeOp::SetDevicePluginEnabled {
@@ -916,18 +827,18 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         } => {
             let id = parse_device_id(&device_id)?;
             studio.set_device_plugin_enabled(&id, &plugin, enabled)?;
-            serialize_ok(&UpdatedResp { updated: true })
+            serialize_field!(updated: true)
         }
 
         BridgeOp::SaveConfig { config } => {
             let restart_required = studio.save_config(config)?;
-            serialize_ok(&RestartRequiredResp { restart_required })
+            serialize_field!(restart_required: restart_required)
         }
 
         BridgeOp::GetSftpCredentials { device_id } => {
             let id = parse_device_id(&device_id)?;
             let credentials = studio.get_sftp_credentials(&id)?;
-            serialize_ok(&CredentialsResp { credentials })
+            serialize_field!(credentials: credentials)
         }
 
         BridgeOp::LoadGuiPrefs => {
@@ -937,7 +848,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
 
         BridgeOp::SaveGuiPrefs { prefs } => {
             prefs.save(data_dir).map_err(|e| e.to_string())?;
-            serialize_ok(&SavedResp { saved: true })
+            serialize_field!(saved: true)
         }
 
         BridgeOp::ReadLogTail {
@@ -1011,7 +922,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             let pooled = checkout_control(data_dir)?;
             let control = pooled.client().map_err(|e| e.to_string())?;
             let notes = service.install(control).map_err(|e| e.to_string())?;
-            serialize_ok(&NotesResp { notes })
+            serialize_field!(notes: notes)
         }
 
         BridgeOp::UninstallService => {
@@ -1020,7 +931,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
                 .map_err(|e| e.to_string())?;
             service.uninstall().map_err(|e| e.to_string())?;
-            serialize_ok(&RemovedResp { removed: true })
+            serialize_field!(removed: true)
         }
 
         BridgeOp::CheckUpdates => {
@@ -1071,7 +982,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 .entry(key)
                 .or_insert_with(|| TrayBridgeState::new(data_dir.to_path_buf()));
             if entry.single_instance.is_some() {
-                return serialize_ok(&PrimaryResp { is_primary: true });
+                return serialize_field!(is_primary: true);
             }
             let queued = if !send_to_paths.is_empty() {
                 enqueue_send_to_paths(data_dir, &send_to_paths).map_err(|e| e.to_string())?;
@@ -1092,17 +1003,17 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                         Arc::new(move || wake_signal.notify()),
                     );
                     entry.single_instance = Some(guard);
-                    serialize_ok(&PrimaryResp { is_primary: true })
+                    serialize_field!(is_primary: true)
                 }
                 SingleInstanceStatus::SignaledExisting => {
-                    serialize_ok(&PrimaryResp { is_primary: false })
+                    serialize_field!(is_primary: false)
                 }
             }
         }
 
         BridgeOp::TrayStart { snapshot } => {
             if !TrayHandle::is_supported() {
-                return serialize_ok(&SupportedResp { supported: false });
+                return serialize_field!(supported: false);
             }
             let key = normalize_dir_key(data_dir);
             let mut reg = tray_registry()
@@ -1113,7 +1024,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 .or_insert_with(|| TrayBridgeState::new(data_dir.to_path_buf()));
             if let Some(existing) = &entry.tray {
                 existing.update(snapshot);
-                return serialize_ok(&SupportedResp { supported: true });
+                return serialize_field!(supported: true);
             }
             let wake_signal = Arc::clone(&entry.signal);
             let (handle, rx) = TrayHandle::spawn(snapshot, Arc::new(move || wake_signal.notify()))
@@ -1121,7 +1032,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             entry.tray = Some(handle);
             entry.tray_rx = Some(rx);
             entry.signal.notify();
-            serialize_ok(&SupportedResp { supported: true })
+            serialize_field!(supported: true)
         }
 
         BridgeOp::TrayUpdate { snapshot } => {
@@ -1139,7 +1050,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             } else {
                 false
             };
-            serialize_ok(&UpdatedResp { updated })
+            serialize_field!(updated: updated)
         }
 
         BridgeOp::TrayDrainEvents => {
@@ -1150,7 +1061,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             let events = reg
                 .get(&key)
                 .map_or_else(Vec::new, TrayBridgeState::drain_events);
-            serialize_ok(&TrayEventsResp { events })
+            serialize_field!(events: events)
         }
 
         BridgeOp::TrayWaitEvents { timeout_ms } => {
@@ -1239,7 +1150,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 drop(entry.single_instance.take());
             }
             let _ = handfast_daemon::embedded::stop(data_dir);
-            serialize_ok(&StoppedResp { stopped: true })
+            serialize_field!(stopped: true)
         }
     }
 }

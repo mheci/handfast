@@ -2295,6 +2295,7 @@ mod tests {
                     DaemonCommand::GuiSnapshotIfChanged { reply, .. } => {
                         let _ = reply.send(ControlResponse::GuiSnapshotRevision {
                             revision: 1,
+                            roster_revision: 1,
                             snapshot: Box::new(snapshot_from_status(sample_status(), &snap_dir)),
                         });
                     }

@@ -43,7 +43,7 @@ public partial class App : Application
         }
 #endif
 
-        Controller = new AppController(new HandfastBridgeBackend(LaunchOptions.Current.DataDir));
+        Controller = new AppController(new HandfastBridge(LaunchOptions.Current.DataDir));
 
         if (LaunchOptions.Current.StartMinimized && !LaunchOptions.Current.HasSendToPaths)
         {

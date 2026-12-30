@@ -1002,8 +1002,8 @@ impl Daemon {
                 });
             }
             DaemonCommand::GuiSnapshot { reply } => {
-                let response = match self.gui_snapshot().await {
-                    Ok((_revision, snapshot)) => ControlResponse::GuiSnapshot {
+                let response = match self.gui_snapshot(true).await {
+                    Ok((_revision, _roster_rev, snapshot)) => ControlResponse::GuiSnapshot {
                         snapshot: Box::new(snapshot),
                     },
                     Err(message) => ControlResponse::Err { message },
@@ -1012,9 +1012,12 @@ impl Daemon {
             }
             DaemonCommand::GuiSnapshotIfChanged {
                 since_revision,
+                since_roster_revision,
                 reply,
             } => {
-                let response = self.gui_snapshot_if_changed(since_revision).await;
+                let response = self
+                    .gui_snapshot_if_changed(since_revision, since_roster_revision)
+                    .await;
                 let _ = reply.send(response);
             }
             DaemonCommand::SetGlobalPluginEnabled {
@@ -1076,7 +1079,11 @@ impl Daemon {
         }
     }
 
-    async fn gui_snapshot_if_changed(&mut self, since_revision: u64) -> ControlResponse {
+    async fn gui_snapshot_if_changed(
+        &mut self,
+        since_revision: u64,
+        since_roster_revision: Option<u64>,
+    ) -> ControlResponse {
         let rev = self.state.effective_revision();
         if since_revision != 0 && since_revision == rev {
             return ControlResponse::GuiSnapshotUnchanged {
@@ -1084,17 +1091,20 @@ impl Daemon {
                 uptime_secs: self.started_at.elapsed().as_secs(),
             };
         }
-        match self.gui_snapshot().await {
-            Ok((revision, snapshot)) => ControlResponse::GuiSnapshotRevision {
+        let include_roster = since_roster_revision != Some(self.state.roster_revision());
+        match self.gui_snapshot(include_roster).await {
+            Ok((revision, roster_revision, snapshot)) => ControlResponse::GuiSnapshotRevision {
                 revision,
+                roster_revision,
                 snapshot: Box::new(snapshot),
             },
             Err(message) => ControlResponse::Err { message },
         }
     }
 
-    async fn gui_snapshot(&mut self) -> Result<(u64, GuiSnapshot), String> {
+    async fn gui_snapshot(&mut self, include_roster: bool) -> Result<(u64, u64, GuiSnapshot), String> {
         let revision = self.state.effective_revision();
+        let roster_revision = self.state.roster_revision();
 
         if self.state.cached_store_snapshot().is_none() {
             let fresh = Arc::clone(&self.store)
@@ -1132,12 +1142,15 @@ impl Daemon {
             .as_ref()
             .map(PathBuf::from);
 
-        let registry = &self.registry;
-        let desktop = &self.desktop;
-        let roster_plugins = self
-            .state
-            .roster_plugins_or_init(|| registry.plugin_slots(desktop))
-            .to_vec();
+        let roster_plugins = if include_roster {
+            let registry = &self.registry;
+            let desktop = &self.desktop;
+            self.state
+                .roster_plugins_or_init(|| registry.plugin_slots(desktop))
+                .to_vec()
+        } else {
+            Vec::new()
+        };
 
         let cached_cfg = self.state.plugin_config_fields_or_init(&self.plugin_config);
         let config = DaemonConfigSnapshot {
@@ -1163,6 +1176,7 @@ impl Daemon {
 
         Ok((
             revision,
+            roster_revision,
             GuiSnapshot {
                 status,
                 telemetry,
@@ -3085,17 +3099,21 @@ mod tests {
         daemon
             .handle_command(DaemonCommand::GuiSnapshotIfChanged {
                 since_revision: 0,
+                since_roster_revision: None,
                 reply,
             })
             .await;
         let ControlResponse::GuiSnapshotRevision {
             revision: rev1,
+            roster_revision: roster_rev1,
             snapshot: snap1,
         } = rx.await.expect("reply")
         else {
             panic!("expected GuiSnapshotRevision response");
         };
         assert!(rev1 >= 1);
+        assert!(roster_rev1 >= 1);
+        assert_eq!(snap1.roster_plugins.len(), 31);
         assert_eq!(
             snap1.global_plugin_overrides,
             snapshot.global_plugin_overrides
@@ -3105,6 +3123,7 @@ mod tests {
         daemon
             .handle_command(DaemonCommand::GuiSnapshotIfChanged {
                 since_revision: rev1,
+                since_roster_revision: Some(roster_rev1),
                 reply,
             })
             .await;
@@ -3116,7 +3135,8 @@ mod tests {
         };
         assert_eq!(rev_same, rev1);
 
-        // Clearing per-device override falls back to global override and bumps revision.
+        // Clearing per-device override falls back to global override, bumps revision,
+        // and omits static roster_plugins when since_roster_revision matches.
         let (reply, rx) = oneshot::channel();
         daemon
             .handle_command(DaemonCommand::SetDevicePluginEnabled {
@@ -3132,17 +3152,24 @@ mod tests {
         daemon
             .handle_command(DaemonCommand::GuiSnapshotIfChanged {
                 since_revision: rev1,
+                since_roster_revision: Some(roster_rev1),
                 reply,
             })
             .await;
         let ControlResponse::GuiSnapshotRevision {
             revision: rev2,
+            roster_revision: roster_rev2,
             snapshot: snap2,
         } = rx.await.expect("reply")
         else {
             panic!("expected GuiSnapshotRevision after mutation");
         };
         assert!(rev2 > rev1);
+        assert_eq!(roster_rev2, roster_rev1);
+        assert!(
+            snap2.roster_plugins.is_empty(),
+            "matching since_roster_revision omits static 31-plugin metadata"
+        );
         assert!(snap2.device_plugin_overrides.is_empty());
         assert_eq!(
             store

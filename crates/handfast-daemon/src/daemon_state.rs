@@ -59,6 +59,7 @@ pub(crate) struct DaemonState {
     connected: HashMap<DeviceId, DeviceSummary>,
     transfers: HashMap<(DeviceId, u64), TransferSummary>,
     state_revision: u64,
+    roster_revision: u64,
     last_session_rev_sum: u64,
     store_snapshot: Option<handfast_store::GuiStateSnapshot>,
     roster_plugins: Option<Vec<PluginSlotStatus>>,
@@ -72,6 +73,7 @@ impl Default for DaemonState {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             state_revision: 1,
+            roster_revision: 1,
             last_session_rev_sum: 0,
             store_snapshot: None,
             roster_plugins: None,
@@ -98,7 +100,13 @@ impl DaemonState {
         self.store_snapshot = None;
         self.roster_plugins = None;
         self.plugin_config_fields = None;
+        self.roster_revision = self.roster_revision.wrapping_add(1).max(1);
         self.bump();
+    }
+
+    /// Monotonic generation counter for static host `roster_plugins` metadata.
+    pub(crate) fn roster_revision(&self) -> u64 {
+        self.roster_revision
     }
 
     /// Compute the current monotonic GUI snapshot revision, folding in live

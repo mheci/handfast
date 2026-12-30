@@ -380,6 +380,7 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
                 DaemonCommand::GuiSnapshotIfChanged {
                     since_revision,
                     reply,
+                    ..
                 } => {
                     let resp = if since_revision == 7 {
                         ControlResponse::GuiSnapshotUnchanged {
@@ -389,6 +390,7 @@ async fn control_client_and_pool_round_trip_all_operations_against_server() {
                     } else {
                         ControlResponse::GuiSnapshotRevision {
                             revision: 7,
+                            roster_revision: 1,
                             snapshot: Box::new(snap_for_server.clone()),
                         }
                     };
