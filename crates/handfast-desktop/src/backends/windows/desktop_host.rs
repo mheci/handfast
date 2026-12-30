@@ -106,6 +106,10 @@ impl Win32DesktopHost {
 
     #[allow(unsafe_code)]
     fn submit(&self, req: ClipboardRequest) -> io::Result<()> {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let raw_hwnd = self.hwnd.load(Ordering::Acquire);
         if raw_hwnd == 0 {
             return Err(io::Error::new(
@@ -113,21 +117,12 @@ impl Win32DesktopHost {
                 "Win32 desktop host thread is not running",
             ));
         }
-        {
-            let mut guard = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push_back(req);
-        }
+        guard.push_back(req);
         // SAFETY: `raw_hwnd` is a live top-level window owned by the host
-        // thread; `PostMessageW` is thread-safe.
+        // thread; `PostMessageW` is thread-safe and holding `self.queue`
+        // prevents concurrent enqueues from corrupting `pop_back()` on failure.
         if unsafe { PostMessageW(raw_hwnd as HWND, WM_HOST_CLIPBOARD_OP, 0, 0) } == 0 {
             let err = io::Error::last_os_error();
-            let mut guard = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = guard.pop_back();
             return Err(err);
         }
@@ -356,6 +351,7 @@ fn run_host_thread(
         return;
     }
 
+    let cleanup_queue = Arc::clone(&queue);
     let title_w = to_wide_nul("Handfast Desktop Host");
     let mut initial_state = Some(Box::new(HostWindowState {
         watch: watch.clone(),
@@ -416,6 +412,12 @@ fn run_host_thread(
             DestroyWindow(hwnd);
         }
     }
+    // Drop any queued clipboard requests so waiting `oneshot::Receiver`s
+    // unblock immediately instead of hanging forever after host shutdown.
+    cleanup_queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     watch.set_active(false);
 }
 

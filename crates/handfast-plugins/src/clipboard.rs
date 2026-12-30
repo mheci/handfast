@@ -557,7 +557,9 @@ impl Plugin for ClipboardPlugin {
     }
 
     fn is_tick_urgent(&self) -> bool {
-        self.pending_inbound.is_some() || self.pending_read_retries > 0 || self.connect_probe_pending
+        self.pending_inbound.is_some()
+            || self.pending_read_retries > 0
+            || self.connect_probe_pending
     }
 
     fn has_telemetry(&self) -> bool {

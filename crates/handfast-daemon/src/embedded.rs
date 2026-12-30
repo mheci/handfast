@@ -30,9 +30,7 @@ struct EmbeddedHandle {
 
 impl EmbeddedHandle {
     fn is_finished(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_none_or(JoinHandle::is_finished)
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     fn stop_and_join(&mut self, data_dir: &Path) {
@@ -54,8 +52,29 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, EmbeddedHandle>> {
 }
 
 fn canonical_key(data_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(data_dir)
-        .unwrap_or_else(|_| std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()))
+    let abs = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if let Ok(canonical) = std::fs::canonicalize(&abs) {
+        return canonical;
+    }
+    // Canonicalize the deepest existing ancestor and re-append the non-existent
+    // suffix so the registry key is identical before and after `create_dir_all`
+    // (avoiding `C:\...` vs `\\?\C:\...` mismatches on Windows and symlink
+    // mismatches on Unix).
+    let mut missing = Vec::new();
+    let mut cursor = abs.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cursor = parent;
+    }
+    abs
 }
 
 /// Whether this process currently owns a live embedded daemon for `data_dir`.
@@ -147,6 +166,13 @@ fn spawn_into_registry(
     let thread = thread::Builder::new()
         .name("handfast-daemon".to_string())
         .spawn(move || {
+            #[cfg(not(test))]
+            if let Err(err) = crate::cli::try_init_tracing(Some(&log_file)) {
+                eprintln!(
+                    "handfast: warning: could not initialize log file {}: {err}",
+                    log_file.display()
+                );
+            }
             let args = DaemonArgs {
                 data_dir: Some(data_dir),
                 log_file: Some(log_file),
@@ -231,17 +257,61 @@ pub fn shutdown_all() {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) static XDG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, unix))]
+pub(crate) struct XdgRuntimeGuard {
+    prev: Option<std::ffi::OsString>,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(all(test, unix))]
+impl XdgRuntimeGuard {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp xdg runtime dir");
+        let prev = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        Self { prev, _dir: dir }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for XdgRuntimeGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(prev) => std::env::set_var("XDG_RUNTIME_DIR", prev),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn embedded_daemon_starts_answers_status_and_stops_cleanly_in_process() {
+    fn canonical_key_matches_before_and_after_data_dir_creation() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let data_dir = temp.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let nested = temp.path().join("fresh").join("state");
+        let before = canonical_key(&nested);
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        let after = canonical_key(&nested);
+        assert_eq!(before, after);
+    }
 
+    #[test]
+    fn embedded_daemon_starts_answers_status_and_stops_cleanly_in_process() {
+        #[cfg(unix)]
+        let _env_guard = XDG_TEST_LOCK.blocking_lock();
+        #[cfg(unix)]
+        let _xdg_restore = XdgRuntimeGuard::new();
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let data_dir = temp.path().join("data");
+        // Intentionally do NOT pre-create `data_dir` so `canonical_key` is
+        // exercised across pre-creation `ensure_running` and post-creation `stop`.
         assert!(!is_running_embedded(&data_dir));
         let started = ensure_running(&data_dir).expect("start embedded daemon");
         assert!(started, "first call starts the embedded daemon");

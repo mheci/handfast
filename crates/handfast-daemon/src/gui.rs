@@ -381,6 +381,7 @@ pub fn run_with_options(data_dir: PathBuf, hide_console: bool, cli_minimized: bo
     }
 
     app.run();
+    crate::embedded::shutdown_all();
     ExitCode::SUCCESS
 }
 
@@ -1985,9 +1986,6 @@ mod tests {
         DeviceId::new("0123456789abcdef0123456789abcdef").expect("a valid device id")
     }
 
-    #[cfg(unix)]
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     fn make_test_app(
         data_dir: PathBuf,
         commands: Sender<WorkerCommand>,
@@ -2271,9 +2269,8 @@ mod tests {
 
         #[cfg(unix)]
         let (_env, _runtime) = {
-            let env = ENV_LOCK.lock().await;
-            let runtime = tempfile::tempdir().expect("a temp runtime dir");
-            std::env::set_var("XDG_RUNTIME_DIR", runtime.path());
+            let env = crate::embedded::XDG_TEST_LOCK.lock().await;
+            let runtime = crate::embedded::XdgRuntimeGuard::new();
             (env, runtime)
         };
         let data_dir = tempfile::tempdir().expect("a temp data dir");

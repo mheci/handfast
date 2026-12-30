@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use handfast_net::{LinkHandle, PairingSession, PendingLink};
@@ -66,6 +67,11 @@ pub(crate) struct DaemonState {
     plugin_config_fields: Option<CachedPluginConfigFields>,
 }
 
+fn next_initial_roster_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
 impl Default for DaemonState {
     fn default() -> Self {
         Self {
@@ -73,7 +79,7 @@ impl Default for DaemonState {
             connected: HashMap::new(),
             transfers: HashMap::new(),
             state_revision: 1,
-            roster_revision: 1,
+            roster_revision: next_initial_roster_revision(),
             last_session_rev_sum: 0,
             store_snapshot: None,
             roster_plugins: None,

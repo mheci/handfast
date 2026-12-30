@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-pub use crate::install_layout::WINUI_EXE_NAME;
 use crate::install_layout::InstallLayout;
+pub use crate::install_layout::WINUI_EXE_NAME;
 
 /// Launch the Windows WinUI 3 desktop client.
 pub fn launch(data_dir: PathBuf, hide_console: bool, minimized: bool) -> ExitCode {

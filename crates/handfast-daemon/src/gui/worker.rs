@@ -735,10 +735,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             fingerprint,
         } => {
             rt.idle_streak = 0;
-            match rt
-                .studio
-                .pairing_decision(&device_id, accept, &fingerprint)
-            {
+            match rt.studio.pairing_decision(&device_id, accept, &fingerprint) {
                 Ok(()) => {
                     let _ = send_update(
                         rt.updates,

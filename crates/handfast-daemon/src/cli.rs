@@ -843,6 +843,14 @@ fn run_doctor_cli(args: DoctorArgs, data_dir: PathBuf) -> i32 {
 }
 
 fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    try_init_tracing(log_file)
+}
+
+/// Install the global `tracing` subscriber (with optional rotating file sink)
+/// if no subscriber has been installed yet in this process.
+pub(crate) fn try_init_tracing(
+    log_file: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let filter = std::env::var("RUST_LOG")
         .ok()
         .and_then(|spec| spec.parse::<Targets>().ok())
@@ -852,10 +860,10 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
         .with_ansi(false)
         .with_target(false);
     let Some(path) = log_file else {
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(filter)
             .with(stderr_layer)
-            .init();
+            .try_init();
         return Ok(());
     };
 
@@ -864,11 +872,11 @@ fn init_tracing(log_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error
         .with_writer(writer)
         .with_target(false)
         .with_ansi(false);
-    tracing_subscriber::registry()
+    let _ = tracing_subscriber::registry()
         .with(filter)
         .with(stderr_layer)
         .with(file_layer)
-        .init();
+        .try_init();
     Ok(())
 }
 

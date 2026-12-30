@@ -147,11 +147,7 @@ pub fn is_split_winui_gui_exe(path: &Path) -> bool {
     dir.join(WINUI_RUNTIME_MARKER).is_file()
 }
 
-fn resolve_daemon_exe_from(
-    current: &Path,
-    bin_name: &str,
-    current_is_split_gui: bool,
-) -> PathBuf {
+fn resolve_daemon_exe_from(current: &Path, bin_name: &str, current_is_split_gui: bool) -> PathBuf {
     if !current_is_split_gui
         && current
             .file_name()

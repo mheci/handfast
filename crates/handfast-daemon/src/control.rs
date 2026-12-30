@@ -818,6 +818,9 @@ impl ControlClient {
     ///
     /// Fails when no daemon answers or the response is unexpected.
     pub fn shutdown(&self) -> Result<(), ControlError> {
+        if let Ok(mut guard) = self.cached_roster.lock() {
+            *guard = None;
+        }
         match self.request(&ControlRequest::Shutdown)? {
             ControlResponse::ShuttingDown => Ok(()),
             ControlResponse::Err { message } => Err(ControlError::Remote(message)),
@@ -927,35 +930,60 @@ impl ControlClient {
                         if let Some(roster) = restored {
                             snapshot.roster_plugins = roster;
                         } else {
-                            // Daemon restarted with a different PID; refetch with roster included.
+                            // Daemon restarted with a different PID or roster generation;
+                            // refetch with roster included and fail cleanly if refetch fails.
                             if let Ok(mut guard) = self.cached_roster.lock() {
                                 *guard = None;
                             }
-                            if let Ok(ControlResponse::GuiSnapshotRevision {
-                                revision: fresh_rev,
-                                roster_revision: fresh_roster_rev,
-                                snapshot: fresh_snap,
-                            }) = self.request(&ControlRequest::GuiSnapshotIfChanged {
+                            match self.request(&ControlRequest::GuiSnapshotIfChanged {
                                 since_revision: 0,
                                 since_roster_revision: None,
-                            }) {
-                                if fresh_roster_rev > 0 && !fresh_snap.roster_plugins.is_empty() {
-                                    if let Ok(mut guard) = self.cached_roster.lock() {
-                                        *guard = Some((
-                                            fresh_snap.status.pid,
-                                            fresh_roster_rev,
-                                            fresh_snap.roster_plugins.clone(),
-                                        ));
-                                    }
-                                }
-                                let uptime_secs = fresh_snap.status.uptime_secs;
-                                return Ok(GuiSnapshotPollResult {
+                            })? {
+                                ControlResponse::GuiSnapshotRevision {
                                     revision: fresh_rev,
-                                    uptime_secs,
-                                    changed: true,
-                                    snapshot: Some(*fresh_snap),
-                                    legacy_fallback: false,
-                                });
+                                    roster_revision: fresh_roster_rev,
+                                    snapshot: fresh_snap,
+                                } => {
+                                    if fresh_roster_rev > 0 && !fresh_snap.roster_plugins.is_empty()
+                                    {
+                                        if let Ok(mut guard) = self.cached_roster.lock() {
+                                            *guard = Some((
+                                                fresh_snap.status.pid,
+                                                fresh_roster_rev,
+                                                fresh_snap.roster_plugins.clone(),
+                                            ));
+                                        }
+                                    }
+                                    let uptime_secs = fresh_snap.status.uptime_secs;
+                                    return Ok(GuiSnapshotPollResult {
+                                        revision: fresh_rev,
+                                        uptime_secs,
+                                        changed: true,
+                                        snapshot: Some(*fresh_snap),
+                                        legacy_fallback: false,
+                                    });
+                                }
+                                ControlResponse::GuiSnapshot {
+                                    snapshot: fresh_snap,
+                                } => {
+                                    let uptime_secs = fresh_snap.status.uptime_secs;
+                                    return Ok(GuiSnapshotPollResult {
+                                        revision: 0,
+                                        uptime_secs,
+                                        changed: true,
+                                        snapshot: Some(*fresh_snap),
+                                        legacy_fallback: false,
+                                    });
+                                }
+                                ControlResponse::Err { message } => {
+                                    return Err(ControlError::Remote(message));
+                                }
+                                _ => {
+                                    return Err(ControlError::Remote(
+                                        "unexpected control response during roster refresh"
+                                            .to_string(),
+                                    ));
+                                }
                             }
                         }
                     }

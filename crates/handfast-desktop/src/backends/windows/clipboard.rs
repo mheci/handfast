@@ -1,7 +1,7 @@
 //! Text clipboard access on Windows through the Win32 clipboard API.
 //!
 //! Dispatches reads and writes onto the unified hidden Win32 desktop host
-//! thread ([`super::desktop_host`]) so every `OpenClipboard` -> `EmptyClipboard`
+//! thread (`desktop_host`) so every `OpenClipboard` -> `EmptyClipboard`
 //! -> `SetClipboardData` call passes a valid non-null `HWND` owned by the
 //! calling thread, serializes in-process clipboard access with
 //! `WM_CLIPBOARDUPDATE`, and retries transient `OpenClipboard` contention with

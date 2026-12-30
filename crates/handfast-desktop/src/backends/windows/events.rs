@@ -1,7 +1,7 @@
 //! Event-driven Windows desktop change listener (`WM_CLIPBOARDUPDATE` and
 //! `WM_POWERBROADCAST`).
 //!
-//! Backed by the unified hidden Win32 desktop host thread in [`super::desktop_host`]
+//! Backed by the unified hidden Win32 desktop host thread in `desktop_host`
 //! so clipboard ownership and desktop change notifications share one OS thread
 //! and one `HWND`.
 

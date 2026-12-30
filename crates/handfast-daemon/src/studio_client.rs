@@ -403,16 +403,10 @@ pub trait ControlPort {
         enabled: Option<bool>,
     ) -> Result<(), ControlError>;
     fn save_config(&self, request: SaveConfigRequest) -> Result<bool, ControlError>;
-    fn plugin_action(
-        &self,
-        device_id: &DeviceId,
-        action: PluginAction,
-    ) -> Result<(), ControlError>;
-    fn cancel_transfer(
-        &self,
-        device_id: &DeviceId,
-        transfer_id: u64,
-    ) -> Result<bool, ControlError>;
+    fn plugin_action(&self, device_id: &DeviceId, action: PluginAction)
+        -> Result<(), ControlError>;
+    fn cancel_transfer(&self, device_id: &DeviceId, transfer_id: u64)
+        -> Result<bool, ControlError>;
     fn share_file(&self, device_id: &DeviceId, path: PathBuf) -> Result<u64, ControlError>;
     fn get_sftp_credentials(
         &self,
@@ -880,9 +874,7 @@ mod tests {
     use handfast_runtime::{BatteryTelemetry, DeviceTelemetry};
 
     use super::*;
-    use crate::control::{
-        DaemonConfigSnapshot, IdentitySummary, PairedDevice, PairingSummary,
-    };
+    use crate::control::{DaemonConfigSnapshot, IdentitySummary, PairedDevice, PairingSummary};
 
     struct InMemoryControlPort {
         snapshot: Mutex<Option<GuiSnapshot>>,

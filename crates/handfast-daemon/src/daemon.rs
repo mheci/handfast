@@ -30,12 +30,12 @@ use handfast_store::{Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-#[cfg(test)]
-use crate::control::{RunCommandEntry, MAX_STATUS_DEVICES};
 use crate::control::{
     ControlResponse, ControlServer, DaemonCommand, DaemonConfigSnapshot, DaemonStatus,
     DeviceSummary, GuiSnapshot, IdentitySummary, PairingSummary, SaveConfigRequest,
 };
+#[cfg(test)]
+use crate::control::{RunCommandEntry, MAX_STATUS_DEVICES};
 use crate::daemon_state::{compact_telemetry, DaemonState};
 use crate::default_data_dir;
 use crate::identity;
@@ -846,8 +846,13 @@ impl Daemon {
                 direction,
                 total,
             } => {
-                self.state
-                    .record_transfer_started(device_id, transfer_id, filename, direction, total);
+                self.state.record_transfer_started(
+                    device_id,
+                    transfer_id,
+                    filename,
+                    direction,
+                    total,
+                );
             }
             DaemonEvent::TransferFinished {
                 device_id,
@@ -1102,7 +1107,10 @@ impl Daemon {
         }
     }
 
-    async fn gui_snapshot(&mut self, include_roster: bool) -> Result<(u64, u64, GuiSnapshot), String> {
+    async fn gui_snapshot(
+        &mut self,
+        include_roster: bool,
+    ) -> Result<(u64, u64, GuiSnapshot), String> {
         let revision = self.state.effective_revision();
         let roster_revision = self.state.roster_revision();
 
