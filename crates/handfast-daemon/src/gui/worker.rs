@@ -8,9 +8,8 @@
 //! and spawns isolated background threads for long-running operations.
 
 use std::collections::BTreeSet;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -20,14 +19,13 @@ use handfast_proto::DeviceId;
 use handfast_runtime::{PluginAction, SftpCredentials};
 
 use crate::control::{
-    synthesize_legacy_snapshot, ControlClient, ControlError, DaemonStatus, GuiSnapshot,
-    SaveConfigRequest,
+    synthesize_legacy_snapshot, ControlError, DaemonStatus, GuiSnapshot, SaveConfigRequest,
 };
-use crate::doctor::{self, DoctorReport};
-use crate::icon::TrayIconState;
-use crate::service::{self, ServiceStatus, SystemCommands};
-use crate::tray::{TrayDevice, TrayPendingPairing, TraySnapshot};
-use crate::update::{self, Applied, Check};
+use crate::doctor::DoctorReport;
+use crate::service::{self, ServiceStatus};
+use crate::studio_client::{IncrementalSnapshotOutcome, SnapshotOutcome, StudioClient};
+use crate::tray::TraySnapshot;
+use crate::update::{Applied, Check};
 
 use super::widgets::ToastKind;
 
@@ -321,79 +319,14 @@ pub fn reduce_status(result: Result<DaemonStatus, ControlError>, data_dir: &Path
 /// and pending pairing actions) from [`DaemonState`] and window visibility.
 #[must_use]
 pub fn build_tray_snapshot(state: &DaemonState, window_visible: bool) -> TraySnapshot {
-    match state {
-        DaemonState::Unknown | DaemonState::Stopped | DaemonState::Unreachable(_) => TraySnapshot {
-            icon_state: TrayIconState::Stopped,
-            daemon_running: false,
-            window_visible,
-            connected_count: 0,
-            devices: Vec::new(),
-            pending_pairings: Vec::new(),
-            incoming_dir: None,
-        },
-        DaemonState::Running(snapshot) => {
-            let status = &snapshot.status;
-            let connected_paired = status.paired.iter().filter(|d| d.connected).count();
-            let icon_state = if !status.pending_pairings.is_empty() {
-                TrayIconState::Attention
-            } else if connected_paired > 0 {
-                TrayIconState::Connected
-            } else {
-                TrayIconState::Idle
-            };
-
-            let devices = status
-                .paired
-                .iter()
-                .map(|dev| {
-                    let battery = snapshot
-                        .telemetry
-                        .iter()
-                        .find(|(id, _)| id == &dev.device_id)
-                        .and_then(|(_, tel)| tel.battery.as_ref());
-                    let battery_charge = battery
-                        .and_then(|b| b.charge)
-                        .and_then(|pct| u8::try_from(pct.clamp(0, 100)).ok());
-                    let battery_charging = battery.is_some_and(|b| b.charging);
-                    TrayDevice {
-                        device_id: dev.device_id.to_string(),
-                        name: dev.device_name.clone(),
-                        paired: true,
-                        connected: dev.connected,
-                        battery_charge,
-                        battery_charging,
-                    }
-                })
-                .collect();
-
-            let pending_pairings = status
-                .pending_pairings
-                .iter()
-                .map(|p| TrayPendingPairing {
-                    device_id: p.device_id.to_string(),
-                    name: p.device_name.clone(),
-                    fingerprint: p.fingerprint.clone(),
-                    verification_key: p
-                        .verification_key
-                        .clone()
-                        .unwrap_or_else(|| "--------".to_string()),
-                })
-                .collect();
-
-            TraySnapshot {
-                icon_state,
-                daemon_running: true,
-                window_visible,
-                connected_count: connected_paired,
-                devices,
-                pending_pairings,
-                incoming_dir: Some(status.incoming_dir.clone()),
-            }
-        }
-    }
+    let snapshot = match state {
+        DaemonState::Running(snapshot) => Some(snapshot.as_ref()),
+        DaemonState::Unknown | DaemonState::Stopped | DaemonState::Unreachable(_) => None,
+    };
+    crate::studio_client::build_tray_snapshot(snapshot, window_visible)
 }
 
-/// Build the `handfast daemon` child process command.
+/// Build the `handfast daemon` child process command (used by CLI/service helpers and tests).
 #[must_use]
 pub fn daemon_command(exe: &Path, data_dir: &Path) -> Command {
     let mut command = Command::new(exe);
@@ -413,10 +346,6 @@ pub fn daemon_command(exe: &Path, data_dir: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
-}
-
-fn spawn_daemon(exe: &Path, data_dir: &Path) -> io::Result<Child> {
-    daemon_command(exe, data_dir).spawn()
 }
 
 /// Spawn the background control worker thread.
@@ -463,8 +392,8 @@ fn send_update(
 struct WorkerRuntime<'a> {
     exe: &'a Path,
     data_dir: &'a Path,
-    control: &'a ControlClient,
-    child: Option<Child>,
+    studio: &'a StudioClient,
+    start_daemon_fn: fn(&StudioClient, PathBuf) -> Result<(), String>,
     poll_interval: Duration,
     window_hidden: bool,
     desktop_alerts: bool,
@@ -487,21 +416,19 @@ impl WorkerRuntime<'_> {
     }
 
     fn poll_once(&mut self, alerted_pairings: &mut BTreeSet<(String, String)>) -> bool {
-        if let Some(spawned) = self.child.as_mut() {
-            if !matches!(spawned.try_wait(), Ok(None)) {
-                self.child = None;
-            }
-        }
-
-        match self.control.gui_snapshot_if_changed(self.last_revision) {
-            Ok(res) if !res.changed && self.cached_snapshot.is_some() => {
+        match self.studio.gui_snapshot_if_changed(self.last_revision) {
+            Ok(IncrementalSnapshotOutcome::Running {
+                changed: false,
+                uptime_secs,
+                ..
+            }) if self.cached_snapshot.is_some() => {
                 self.consecutive_auto_start_failures = 0;
                 self.next_auto_start_at = None;
                 self.idle_streak = self.idle_streak.saturating_add(1);
                 if let Some(cached) = self.cached_snapshot.as_mut() {
                     let prev_minute = cached.status.uptime_secs / 60;
-                    let next_minute = res.uptime_secs / 60;
-                    cached.status.uptime_secs = res.uptime_secs;
+                    let next_minute = uptime_secs / 60;
+                    cached.status.uptime_secs = uptime_secs;
                     if prev_minute != next_minute {
                         let state = DaemonState::Running(cached.clone());
                         return send_update(self.updates, self.on_wake, WorkerUpdate::State(state));
@@ -509,20 +436,26 @@ impl WorkerRuntime<'_> {
                 }
                 true
             }
-            Ok(res) => {
-                let snapshot = match res.snapshot {
+            Ok(IncrementalSnapshotOutcome::Running {
+                revision, snapshot, ..
+            }) => {
+                let boxed = match snapshot {
                     Some(snap) => snap,
-                    None => match self.control.gui_snapshot_with_fallback() {
-                        Ok(fb) => fb.snapshot,
-                        Err(err) => return self.emit_non_running(err, alerted_pairings),
+                    None => match self.studio.gui_snapshot() {
+                        Ok(SnapshotOutcome::Running { snapshot, .. }) => snapshot,
+                        Ok(SnapshotOutcome::Stopped) => {
+                            return self.emit_stopped(alerted_pairings);
+                        }
+                        Ok(SnapshotOutcome::Unreachable(err)) | Err(err) => {
+                            return self.emit_unreachable(err, alerted_pairings);
+                        }
                     },
                 };
                 self.consecutive_auto_start_failures = 0;
                 self.next_auto_start_at = None;
                 self.idle_streak = 0;
                 self.last_non_running = None;
-                self.last_revision = (res.revision > 0).then_some(res.revision);
-                let boxed = Box::new(snapshot);
+                self.last_revision = (revision > 0).then_some(revision);
                 self.cached_snapshot = Some(boxed.clone());
                 let state = DaemonState::Running(boxed);
                 maybe_alert_new_pairings(
@@ -534,23 +467,26 @@ impl WorkerRuntime<'_> {
                 );
                 send_update(self.updates, self.on_wake, WorkerUpdate::State(state))
             }
-            Err(err) => self.emit_non_running(err, alerted_pairings),
+            Ok(IncrementalSnapshotOutcome::Stopped) => self.emit_stopped(alerted_pairings),
+            Ok(IncrementalSnapshotOutcome::Unreachable(err)) | Err(err) => {
+                self.emit_unreachable(err, alerted_pairings)
+            }
         }
     }
 
     fn ensure_daemon_running(&mut self, now: Instant) {
+        let embedded_live = crate::embedded::is_running_embedded(self.data_dir);
         if !should_auto_start_daemon(
             self.user_stopped_daemon,
-            self.child.is_some(),
+            embedded_live,
             self.next_auto_start_at,
             now,
         ) {
             return;
         }
         self.next_auto_start_at = Some(now + auto_start_retry_delay(0));
-        match spawn_daemon(self.exe, self.data_dir) {
-            Ok(spawned) => {
-                self.child = Some(spawned);
+        match (self.start_daemon_fn)(self.studio, self.exe.to_path_buf()) {
+            Ok(()) => {
                 self.consecutive_auto_start_failures = 0;
                 self.idle_streak = 0;
             }
@@ -566,7 +502,7 @@ impl WorkerRuntime<'_> {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Couldn't Start".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -574,27 +510,37 @@ impl WorkerRuntime<'_> {
         }
     }
 
-    fn emit_non_running(
+    fn emit_stopped(&mut self, alerted_pairings: &mut BTreeSet<(String, String)>) -> bool {
+        let ok = self.emit_non_running_state(DaemonState::Stopped, alerted_pairings);
+        if ok {
+            self.ensure_daemon_running(Instant::now());
+        }
+        ok
+    }
+
+    fn emit_unreachable(
         &mut self,
-        err: ControlError,
+        error: String,
         alerted_pairings: &mut BTreeSet<(String, String)>,
     ) -> bool {
-        let not_running = matches!(err, ControlError::NotRunning);
+        self.emit_non_running_state(DaemonState::Unreachable(error), alerted_pairings)
+    }
+
+    fn emit_non_running_state(
+        &mut self,
+        next: DaemonState,
+        alerted_pairings: &mut BTreeSet<(String, String)>,
+    ) -> bool {
         self.idle_streak = self.idle_streak.saturating_add(1);
         self.last_revision = None;
         self.cached_snapshot = None;
         alerted_pairings.clear();
-        let next = reduce_snapshot(Err(err));
-        let ok = if self.last_non_running.as_ref() == Some(&next) {
+        if self.last_non_running.as_ref() == Some(&next) {
             true
         } else {
             self.last_non_running = Some(next.clone());
             send_update(self.updates, self.on_wake, WorkerUpdate::State(next))
-        };
-        if ok && not_running {
-            self.ensure_daemon_running(Instant::now());
         }
-        ok
     }
 
     fn current_poll_delay(&self) -> Duration {
@@ -620,19 +566,7 @@ fn worker_loop(
     updates: &Sender<WorkerUpdate>,
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let control = match ControlClient::new(data_dir.to_path_buf()) {
-        Ok(control) => control,
-        Err(error) => {
-            let _ = send_update(
-                updates,
-                &on_wake,
-                WorkerUpdate::State(DaemonState::Unreachable(format!(
-                    "cannot build the control client: {error}"
-                ))),
-            );
-            return;
-        }
-    };
+    let studio = StudioClient::new(data_dir);
 
     spawn_service_query(
         exe.to_path_buf(),
@@ -644,8 +578,8 @@ fn worker_loop(
     let mut rt = WorkerRuntime {
         exe,
         data_dir,
-        control: &control,
-        child: None,
+        studio: &studio,
+        start_daemon_fn: StudioClient::start_daemon,
         poll_interval: initial_poll.max(Duration::from_millis(250)),
         window_hidden: false,
         desktop_alerts,
@@ -679,6 +613,8 @@ fn worker_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    let _ = crate::embedded::stop(data_dir);
 }
 
 fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
@@ -688,16 +624,10 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             rt.consecutive_auto_start_failures = 0;
             rt.next_auto_start_at = None;
             rt.reset_revision();
-            if let Some(spawned) = rt.child.as_mut() {
-                if !matches!(spawned.try_wait(), Ok(None)) {
-                    rt.child = None;
-                }
-            }
-            if rt.child.is_none() && rt.control.status().is_err() {
+            if rt.studio.status().is_err() {
                 rt.next_auto_start_at = Some(Instant::now() + auto_start_retry_delay(0));
-                match spawn_daemon(rt.exe, rt.data_dir) {
-                    Ok(spawned) => {
-                        rt.child = Some(spawned);
+                match (rt.start_daemon_fn)(rt.studio, rt.exe.to_path_buf()) {
+                    Ok(()) => {
                         let _ = send_update(
                             rt.updates,
                             rt.on_wake,
@@ -715,7 +645,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
                                 title: "Couldn't Start".to_string(),
-                                message: error.to_string(),
+                                message: error,
                             },
                         );
                     }
@@ -727,7 +657,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             rt.consecutive_auto_start_failures = 0;
             rt.next_auto_start_at = None;
             rt.reset_revision();
-            match rt.control.shutdown() {
+            match rt.studio.stop_daemon(rt.exe.to_path_buf()) {
                 Ok(()) => {
                     let _ = send_update(
                         rt.updates,
@@ -746,7 +676,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Couldn't Stop".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -757,20 +687,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             rt.consecutive_auto_start_failures = 0;
             rt.next_auto_start_at = None;
             rt.reset_revision();
-            let _ = rt.control.shutdown();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                if matches!(rt.control.status(), Err(ControlError::NotRunning)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if let Some(mut old) = rt.child.take() {
-                let _ = old.try_wait();
-            }
-            match spawn_daemon(rt.exe, rt.data_dir) {
-                Ok(spawned) => {
-                    rt.child = Some(spawned);
+            match rt.studio.restart_daemon(rt.exe.to_path_buf()) {
+                Ok(()) => {
                     let _ = send_update(
                         rt.updates,
                         rt.on_wake,
@@ -788,7 +706,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Couldn't Restart".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -818,7 +736,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         } => {
             rt.idle_streak = 0;
             match rt
-                .control
+                .studio
                 .pairing_decision(&device_id, accept, &fingerprint)
             {
                 Ok(()) => {
@@ -851,7 +769,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Pairing Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -859,7 +777,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         }
         WorkerCommand::PairRequest { device_id } => {
             rt.idle_streak = 0;
-            match rt.control.pair_request(&device_id) {
+            match rt.studio.pair_request(&device_id) {
                 Ok(key) => {
                     let _ = send_update(
                         rt.updates,
@@ -886,7 +804,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Pairing Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -894,7 +812,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         }
         WorkerCommand::Unpair { device_id } => {
             rt.idle_streak = 0;
-            match rt.control.unpair(&device_id) {
+            match rt.studio.unpair(&device_id) {
                 Ok(()) => {
                     let _ = send_update(
                         rt.updates,
@@ -913,7 +831,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Unpair Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -927,7 +845,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             if !quiet {
                 rt.idle_streak = 0;
             }
-            match rt.control.plugin_action(&device_id, action) {
+            match rt.studio.plugin_action(&device_id, action) {
                 Ok(()) => {
                     if !quiet {
                         let _ = send_update(
@@ -948,7 +866,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Action Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -973,7 +891,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             transfer_id,
         } => {
             rt.idle_streak = 0;
-            match rt.control.cancel_transfer(&device_id, transfer_id) {
+            match rt.studio.cancel_transfer(&device_id, transfer_id) {
                 Ok(true) => {
                     let _ = send_update(
                         rt.updates,
@@ -1003,7 +921,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Couldn't Cancel".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -1015,7 +933,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         }
         WorkerCommand::SetGlobalPluginEnabled { plugin, enabled } => {
             rt.idle_streak = 0;
-            match rt.control.set_global_plugin_enabled(&plugin, enabled) {
+            match rt.studio.set_global_plugin_enabled(&plugin, enabled) {
                 Ok(()) => {
                     let state_str = match enabled {
                         Some(true) => "turned on",
@@ -1039,7 +957,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Update Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -1052,7 +970,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         } => {
             rt.idle_streak = 0;
             match rt
-                .control
+                .studio
                 .set_device_plugin_enabled(&device_id, &plugin, enabled)
             {
                 Ok(()) => {
@@ -1078,7 +996,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Update Failed".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -1086,7 +1004,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
         }
         WorkerCommand::SaveConfig { config } => {
             rt.idle_streak = 0;
-            match rt.control.save_config(config) {
+            match rt.studio.save_config(config) {
                 Ok(restart_required) => {
                     let _ = send_update(
                         rt.updates,
@@ -1119,14 +1037,14 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "Couldn't Save".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
             }
         }
         WorkerCommand::GetSftpCredentials { device_id } => {
-            match rt.control.get_sftp_credentials(&device_id) {
+            match rt.studio.get_sftp_credentials(&device_id) {
                 Ok(credentials) => {
                     let has_creds = credentials.is_some();
                     let _ = send_update(
@@ -1156,7 +1074,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                         WorkerUpdate::Toast {
                             kind: ToastKind::Error,
                             title: "File Access Error".to_string(),
-                            message: error.to_string(),
+                            message: error,
                         },
                     );
                 }
@@ -1167,7 +1085,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             let tx = rt.updates.clone();
             let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
-                let report = doctor::run_doctor(&dir_buf, compact_store);
+                let report = StudioClient::new(&dir_buf).run_doctor(compact_store);
                 let _ = send_update(&tx, &wake, WorkerUpdate::DoctorFinished(report));
             });
         }
@@ -1185,7 +1103,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             let tx = rt.updates.clone();
             let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
-                match service::install_autostart(&dir_buf) {
+                let studio = StudioClient::new(&dir_buf);
+                match studio.install_service(&exe_buf) {
                     Ok(_) => {
                         let _ = send_update(
                             &tx,
@@ -1205,7 +1124,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
                                 title: "Autostart Failed".to_string(),
-                                message: error.to_string(),
+                                message: error,
                             },
                         );
                     }
@@ -1220,7 +1139,8 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             let tx = rt.updates.clone();
             let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
-                match service::uninstall_autostart(&dir_buf) {
+                let studio = StudioClient::new(&dir_buf);
+                match studio.uninstall_service(&exe_buf) {
                     Ok(()) => {
                         let _ = send_update(
                             &tx,
@@ -1239,7 +1159,7 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
                             WorkerUpdate::Toast {
                                 kind: ToastKind::Error,
                                 title: "Autostart Failed".to_string(),
-                                message: error.to_string(),
+                                message: error,
                             },
                         );
                     }
@@ -1249,20 +1169,22 @@ fn handle_command(rt: &mut WorkerRuntime<'_>, cmd: WorkerCommand) {
             });
         }
         WorkerCommand::CheckUpdates => {
+            let exe_buf = rt.exe.to_path_buf();
             let dir_buf = rt.data_dir.to_path_buf();
             let tx = rt.updates.clone();
             let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
-                let res = update::check_latest_release(&dir_buf).map_err(|e| e.to_string());
+                let res = StudioClient::new(&dir_buf).check_updates(&exe_buf);
                 let _ = send_update(&tx, &wake, WorkerUpdate::UpdateChecked(res));
             });
         }
         WorkerCommand::ApplyUpdate => {
+            let exe_buf = rt.exe.to_path_buf();
             let dir_buf = rt.data_dir.to_path_buf();
             let tx = rt.updates.clone();
             let wake = rt.on_wake.clone();
             std::thread::spawn(move || {
-                let res = update::apply_latest_release(&dir_buf).map_err(|e| e.to_string());
+                let res = StudioClient::new(&dir_buf).apply_update(&exe_buf);
                 match &res {
                     Ok(applied) => {
                         let _ = send_update(
@@ -1362,21 +1284,7 @@ fn spawn_file_shares(
             return;
         }
 
-        let client = match ControlClient::new(data_dir) {
-            Ok(client) => client,
-            Err(error) => {
-                let _ = send_update(
-                    &updates,
-                    &on_wake,
-                    WorkerUpdate::Toast {
-                        kind: ToastKind::Error,
-                        title: "Share Client Failed".to_string(),
-                        message: error.to_string(),
-                    },
-                );
-                return;
-            }
-        };
+        let studio = StudioClient::new(&data_dir);
 
         let total = expanded.files.len();
         if total > 1 {
@@ -1410,9 +1318,7 @@ fn spawn_file_shares(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let outcome = client
-                .share_file(&device_id, path)
-                .map_err(|err| err.to_string());
+            let outcome = studio.share_file(&device_id, path);
             match &outcome {
                 Ok(_) => {
                     let _ = send_update(
@@ -1483,20 +1389,18 @@ fn spawn_service_query(
 }
 
 fn collect_service_info(exe: &Path, data_dir: &Path) -> ServiceInfo {
-    let firewall_commands = service::firewall_instructions(exe);
-    let firewall_present = service::firewall_rules_present(&SystemCommands);
-    match service::query_service_status(data_dir) {
-        Ok(status) => ServiceInfo {
-            status: Some(status),
-            firewall_present,
-            firewall_commands,
+    match StudioClient::new(data_dir).query_service(exe) {
+        Ok(res) => ServiceInfo {
+            status: Some(res.status),
+            firewall_present: res.firewall_present,
+            firewall_commands: res.firewall_commands,
             error: None,
         },
         Err(error) => ServiceInfo {
             status: None,
-            firewall_present,
-            firewall_commands,
-            error: Some(error.to_string()),
+            firewall_present: None,
+            firewall_commands: service::firewall_instructions(exe),
+            error: Some(error),
         },
     }
 }
@@ -1649,16 +1553,20 @@ mod tests {
 
     #[test]
     fn stop_command_latches_explicit_stop_until_start_or_restart() {
+        fn failing_start(_studio: &StudioClient, _exe: PathBuf) -> Result<(), String> {
+            Err("simulated start failure".to_string())
+        }
+
         let dir = tempfile::tempdir().expect("tempdir");
-        let control = ControlClient::new(dir.path().to_path_buf()).expect("control client");
+        let studio = StudioClient::new(dir.path());
         let (updates, _update_rx) = mpsc::channel();
         let on_wake = None;
         let fake_exe = dir.path().join("nonexistent-handfast-bin");
         let mut rt = WorkerRuntime {
             exe: &fake_exe,
             data_dir: dir.path(),
-            control: &control,
-            child: None,
+            studio: &studio,
+            start_daemon_fn: failing_start,
             poll_interval: Duration::from_secs(1),
             window_hidden: false,
             desktop_alerts: false,

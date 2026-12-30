@@ -30,18 +30,14 @@ use serde::{Deserialize, Serialize};
 
 use handfast_daemon::control::{GuiSnapshot, SaveConfigRequest};
 use handfast_daemon::default_data_dir;
-use handfast_daemon::doctor::{run_doctor, DoctorReport};
-use handfast_daemon::log_tail::{read_log_tail, LogEntryLevel, MAX_TAIL_BYTES, MAX_TAIL_LINES};
+use handfast_daemon::doctor::DoctorReport;
+use handfast_daemon::log_tail::LogEntryLevel;
 use handfast_daemon::prefs::GuiPrefs;
-use handfast_daemon::service::{
-    default_log_path, firewall_instructions, firewall_rules_present, Service, SystemCommands,
-};
 use handfast_daemon::studio_client::{IncrementalSnapshotOutcome, SnapshotOutcome, StudioClient};
 use handfast_daemon::tray::{
     drain_send_to_paths, enqueue_send_to_paths, GuiSingleInstance, SingleInstanceStatus, TrayEvent,
     TrayHandle, TraySnapshot,
 };
-use handfast_daemon::update::{Authenticode, GitHub, Updater};
 
 /// Maximum accepted C-ABI bridge JSON request size (`4 MiB`).
 const MAX_FFI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -672,10 +668,6 @@ fn parse_device_id(raw: &str) -> Result<DeviceId, String> {
     DeviceId::new(raw.trim()).map_err(|e| format!("invalid device ID '{raw}': {e}"))
 }
 
-fn checkout_control(data_dir: &Path) -> Result<handfast_daemon::control::PooledControl, String> {
-    StudioClient::new(data_dir).checkout()
-}
-
 // ---------------------------------------------------------------------------
 // Operation Dispatcher
 // ---------------------------------------------------------------------------
@@ -811,7 +803,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         }
 
         BridgeOp::RunDoctor { compact_store } => {
-            let report: DoctorReport = run_doctor(data_dir, compact_store);
+            let report: DoctorReport = studio.run_doctor(compact_store);
             serialize_ok(&report)
         }
 
@@ -842,12 +834,12 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
         }
 
         BridgeOp::LoadGuiPrefs => {
-            let (prefs, warning) = GuiPrefs::load_or_default(data_dir);
+            let (prefs, warning) = studio.load_gui_prefs();
             serialize_ok(&LoadGuiPrefsResp { prefs, warning })
         }
 
         BridgeOp::SaveGuiPrefs { prefs } => {
-            prefs.save(data_dir).map_err(|e| e.to_string())?;
+            studio.save_gui_prefs(&prefs)?;
             serialize_field!(saved: true)
         }
 
@@ -855,12 +847,8 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
             max_bytes,
             max_lines,
         } => {
-            let log_path = default_log_path(data_dir);
-            let bytes_cap = max_bytes
-                .unwrap_or(MAX_TAIL_BYTES)
-                .clamp(1024, 4 * 1024 * 1024);
-            let lines_cap = max_lines.unwrap_or(MAX_TAIL_LINES).clamp(1, 5000);
-            let snap = read_log_tail(&log_path, bytes_cap, lines_cap).map_err(|e| e.to_string())?;
+            let tail = studio.read_log_tail(max_bytes, max_lines)?;
+            let snap = tail.snapshot;
             let entries: Vec<FfiLogEntry> = snap
                 .entries
                 .into_iter()
@@ -883,7 +871,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 exists: snap.exists,
                 file_size: snap.file_len,
                 file_len: snap.file_len,
-                path: log_path.display().to_string(),
+                path: tail.path.display().to_string(),
                 truncated: snap.truncated_bytes || snap.truncated_lines,
                 truncated_bytes: snap.truncated_bytes,
                 truncated_lines: snap.truncated_lines,
@@ -894,57 +882,34 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
 
         BridgeOp::QueryService => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe.clone(), data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let status = service.status(control);
-            let firewall_ok = firewall_rules_present(&SystemCommands);
-            let firewall_cmds = firewall_instructions(&exe);
-            let summary = status.to_string();
+            let queried = studio.query_service(&exe)?;
+            let summary = queried.status.to_string();
             serialize_ok(&QueryServiceResp {
-                installed: status.installed,
-                running: status.running,
-                pid: status.pid,
-                uptime_secs: status.uptime_secs,
+                installed: queried.status.installed,
+                running: queried.status.running,
+                pid: queried.status.pid,
+                uptime_secs: queried.status.uptime_secs,
                 summary,
-                firewall_ok,
-                firewall_commands: firewall_cmds,
+                firewall_ok: queried.firewall_present,
+                firewall_commands: queried.firewall_commands,
             })
         }
 
         BridgeOp::InstallService => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let notes = service.install(control).map_err(|e| e.to_string())?;
+            let notes = studio.install_service(&exe)?;
             serialize_field!(notes: notes)
         }
 
         BridgeOp::UninstallService => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            service.uninstall().map_err(|e| e.to_string())?;
+            studio.uninstall_service(&exe)?;
             serialize_field!(removed: true)
         }
 
         BridgeOp::CheckUpdates => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe, data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let source = GitHub::new();
-            let verifier = Authenticode;
-            let updater = Updater::new(&source, &verifier, control, &service);
-            let check = updater.check().map_err(|e| e.to_string())?;
+            let check = studio.check_updates(&exe)?;
             serialize_ok(&CheckUpdatesResp {
                 current: check.current.to_string(),
                 latest: check.latest.to_string(),
@@ -956,15 +921,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
 
         BridgeOp::ApplyUpdate => {
             let exe = resolve_daemon_exe().map_err(|e| e.to_string())?;
-            let log = default_log_path(data_dir);
-            let service = Service::new(exe.clone(), data_dir.to_path_buf(), log, &SystemCommands)
-                .map_err(|e| e.to_string())?;
-            let pooled = checkout_control(data_dir)?;
-            let control = pooled.client().map_err(|e| e.to_string())?;
-            let source = GitHub::new();
-            let verifier = Authenticode;
-            let updater = Updater::new(&source, &verifier, control, &service);
-            let applied = updater.apply(&exe).map_err(|e| e.to_string())?;
+            let applied = studio.apply_update(&exe)?;
             serialize_ok(&ApplyUpdateResp {
                 version: applied.version.to_string(),
                 asset: applied.asset.clone(),

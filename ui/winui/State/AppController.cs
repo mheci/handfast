@@ -1802,7 +1802,7 @@ public sealed class AppController
 
     private static List<string> ExpandSendToPaths(IReadOnlyList<string> rawPaths)
     {
-        const int MaxSendToFiles = 500;
+        const int MaxSendToFiles = 100;
         var results = new List<string>(rawPaths.Count);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1817,15 +1817,24 @@ public sealed class AppController
             {
                 try
                 {
-                    foreach (string nested in Directory.EnumerateFiles(trimmed, "*", SearchOption.AllDirectories))
+                    if ((File.GetAttributes(trimmed) & FileAttributes.ReparsePoint) != 0)
                     {
-                        if (results.Count >= MaxSendToFiles)
+                        continue;
+                    }
+                    var dirFiles = new List<string>();
+                    foreach (string entry in Directory.EnumerateFiles(trimmed, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) == 0)
                         {
-                            break;
+                            dirFiles.Add(entry);
                         }
-                        if (seen.Add(nested))
+                    }
+                    dirFiles.Sort(StringComparer.OrdinalIgnoreCase);
+                    for (int j = 0; j < dirFiles.Count && results.Count < MaxSendToFiles; j++)
+                    {
+                        if (seen.Add(dirFiles[j]))
                         {
-                            results.Add(nested);
+                            results.Add(dirFiles[j]);
                         }
                     }
                 }
@@ -1834,9 +1843,24 @@ public sealed class AppController
                     // Skip unreadable directory entries cleanly.
                 }
             }
-            else if (seen.Add(trimmed))
+            else
             {
-                results.Add(trimmed);
+                try
+                {
+                    if (File.Exists(trimmed)
+                        && (File.GetAttributes(trimmed) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+                }
+                catch
+                {
+                    // Keep virtual/mock test paths that do not exist on disk.
+                }
+                if (seen.Add(trimmed))
+                {
+                    results.Add(trimmed);
+                }
             }
         }
 

@@ -429,10 +429,10 @@ impl<'a> Service<'a> {
         let _ = control;
         let mut notes = Vec::new();
         if let Some(winui_exe) = resolve_sibling_winui_exe(&self.exe) {
-            // Desktop installs autostart the pure-GUI WinUI 3 tray app at logon,
-            // which launches `handfast.exe daemon` silently via `CREATE_NO_WINDOW`.
-            // Remove any legacy console-spawning Task Scheduler entry so Windows 11
-            // never opens a terminal window on sign-in.
+            // Desktop installs autostart the unified WinUI 3 tray app at logon,
+            // which hosts the daemon in-process under one executable identity.
+            // Remove any legacy Task Scheduler entry so Windows 11 never spawns
+            // a duplicate background process or terminal window on sign-in.
             self.run_checked(&windows_add_tray_autostart(&winui_exe, &self.data_dir))?;
             if self.task_installed_windows() {
                 self.run_ignored(&windows_end_task());

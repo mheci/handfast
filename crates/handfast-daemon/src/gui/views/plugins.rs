@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use handfast_proto::DeviceId;
+#[cfg(test)]
 use handfast_runtime::PluginSlotStatus;
 use rune::{col, row, text, El, TextEdit, Tx};
 use rune_kit::{
@@ -21,7 +22,7 @@ use crate::gui::widgets;
 use crate::gui::worker::WorkerCommand;
 use crate::gui::HandfastApp;
 
-use super::{device_telemetry, running_snapshot};
+use super::running_snapshot;
 
 /// Sentinel `SelectOption` value representing [`PluginScope::GlobalDefaults`].
 const GLOBAL_SCOPE_TOKEN: &str = "__global__";
@@ -255,39 +256,7 @@ pub fn friendly_plugin_title<'a>(name: &'a str, fallback_summary: &'a str) -> &'
     }
 }
 
-/// Effective inclusion & override metadata for one of the 31 roster plugins.
-#[derive(Debug, Clone, Copy)]
-pub struct ResolvedPluginRow<'a> {
-    /// Underlying plugin descriptor.
-    pub slot: &'a PluginSlotStatus,
-    /// Effective enabled flag in the active scope.
-    pub effective_enabled: bool,
-    /// Explicit override in the active scope (`global` when `GlobalDefaults`, `device` when `Device`).
-    pub explicit_override: Option<bool>,
-    /// Host-wide global override in `state.db`, if set.
-    pub global_override: Option<bool>,
-}
-
-/// Look up per-device overrides stored in `snapshot` for `device_id`.
-#[must_use]
-pub fn device_override_map<'a>(
-    snapshot: &'a GuiSnapshot,
-    device_id: &DeviceId,
-) -> &'a [(String, bool)] {
-    snapshot
-        .device_plugin_overrides
-        .iter()
-        .find(|(id, _)| id == device_id)
-        .map_or(&[], |(_, list)| list.as_slice())
-}
-
-/// Look up one plugin override inside an override slice.
-#[must_use]
-pub fn lookup_override(list: &[(String, bool)], plugin: &str) -> Option<bool> {
-    list.iter()
-        .find(|(name, _)| name == plugin)
-        .map(|(_, val)| *val)
-}
+pub use crate::studio_client::{device_override_map, lookup_override, ResolvedPluginRow};
 
 /// Resolve all 31 roster plugin rows and effective override states for `scope`.
 #[must_use]
@@ -295,49 +264,11 @@ pub fn resolve_scope_slots<'a>(
     snapshot: &'a GuiSnapshot,
     scope: &PluginScope,
 ) -> Vec<ResolvedPluginRow<'a>> {
-    match scope {
-        PluginScope::GlobalDefaults => snapshot
-            .roster_plugins
-            .iter()
-            .map(|slot| {
-                let global_ov = lookup_override(&snapshot.global_plugin_overrides, &slot.name);
-                let effective = global_ov.unwrap_or(slot.enabled) && slot.desktop_supported;
-                ResolvedPluginRow {
-                    slot,
-                    effective_enabled: effective,
-                    explicit_override: global_ov,
-                    global_override: global_ov,
-                }
-            })
-            .collect(),
-        PluginScope::Device(dev_id) => {
-            let dev_overrides = device_override_map(snapshot, dev_id);
-            let live_tel = device_telemetry(snapshot, dev_id);
-            let base_slots = live_tel
-                .map(|t| t.plugins.as_ref())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&snapshot.roster_plugins);
-
-            base_slots
-                .iter()
-                .map(|slot| {
-                    let dev_ov = lookup_override(dev_overrides, &slot.name);
-                    let global_ov = lookup_override(&snapshot.global_plugin_overrides, &slot.name);
-                    let effective = if live_tel.is_some() {
-                        slot.enabled && slot.desktop_supported
-                    } else {
-                        dev_ov.or(global_ov).unwrap_or(slot.enabled) && slot.desktop_supported
-                    };
-                    ResolvedPluginRow {
-                        slot,
-                        effective_enabled: effective,
-                        explicit_override: dev_ov,
-                        global_override: global_ov,
-                    }
-                })
-                .collect()
-        }
-    }
+    let device_id = match scope {
+        PluginScope::GlobalDefaults => None,
+        PluginScope::Device(dev_id) => Some(dev_id),
+    };
+    crate::studio_client::resolve_plugin_rows(snapshot, device_id)
 }
 
 /// Check whether `row` matches the active category, status filter, and substring search query.
