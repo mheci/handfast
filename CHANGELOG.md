@@ -7,6 +7,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+### Fixed
+- **Windows in-app update checker and MSI updater**: Desktop Windows installations (both unified `Handfast.exe` and legacy split layouts) now select `handfast-<version>-x64.msi` instead of the unpublished bare CLI `.exe`, verify both asset and `SHA256SUMS` availability before enabling install, and launch `<System32>\msiexec.exe /i <path> /passive` detached after verifying SHA-256 and Authenticode (allowing unsigned releases only when the installed executable is also unsigned, while blocking signed-to-unsigned downgrades and invalid signatures via `GetLastError()` verification).
+- **Clean Windows MSI upgrade handoff and Settings UI**: Added `asset_available` and `installer_launched` across CLI JSON, `handfast-ffi`, and WinUI 3 models. During MSI handoff, WinUI latches `InstallerHandoffPending`, stops polling, suppresses daemon auto-restart supervision, allows `WM_CLOSE` to exit cleanly instead of hiding to tray, disables duplicate update actions, and quits gracefully so Windows Installer upgrades without file locks and restarts Handfast automatically. Replaced the hardcoded `"0.4.1"` fallback version in Settings with live/assembly version resolution.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
