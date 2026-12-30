@@ -268,11 +268,11 @@ pub(crate) struct XdgRuntimeGuard {
 
 #[cfg(all(test, unix))]
 impl XdgRuntimeGuard {
-    pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temp xdg runtime dir");
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let dir = tempfile::tempdir()?;
         let prev = std::env::var_os("XDG_RUNTIME_DIR");
         std::env::set_var("XDG_RUNTIME_DIR", dir.path());
-        Self { prev, _dir: dir }
+        Ok(Self { prev, _dir: dir })
     }
 }
 
@@ -306,7 +306,7 @@ mod tests {
         #[cfg(unix)]
         let _env_guard = XDG_TEST_LOCK.blocking_lock();
         #[cfg(unix)]
-        let _xdg_restore = XdgRuntimeGuard::new();
+        let _xdg_restore = XdgRuntimeGuard::new().expect("temp xdg runtime dir");
         let temp = tempfile::tempdir().expect("tempdir");
 
         let data_dir = temp.path().join("data");

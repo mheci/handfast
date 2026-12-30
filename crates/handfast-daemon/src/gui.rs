@@ -2270,7 +2270,7 @@ mod tests {
         #[cfg(unix)]
         let (_env, _runtime) = {
             let env = crate::embedded::XDG_TEST_LOCK.lock().await;
-            let runtime = crate::embedded::XdgRuntimeGuard::new();
+            let runtime = crate::embedded::XdgRuntimeGuard::new().expect("temp xdg runtime dir");
             (env, runtime)
         };
         let data_dir = tempfile::tempdir().expect("a temp data dir");
