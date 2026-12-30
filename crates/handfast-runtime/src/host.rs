@@ -914,6 +914,23 @@ impl DeviceHost {
         earliest
     }
 
+    /// Whether any active plugin currently has an urgent tick deadline (such
+    /// as retry backoff or active child-process output polling) that must not
+    /// be stretched by an event-driven desktop change watch.
+    #[must_use]
+    pub fn has_urgent_tick_work(&self) -> bool {
+        let mut active =
+            self.implemented_mask & self.enabled_mask & !self.failed_mask & self.tick_mask;
+        while active != 0 {
+            let idx = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if idx < self.plugins.len() && self.plugins[idx].is_tick_urgent() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Deadline-aware adaptive tick runner: invokes only active plugins whose
     /// per-plugin deadline has elapsed at `now` (or that request immediate
     /// `Duration::ZERO` flushing), advances their `next_due` deadlines from

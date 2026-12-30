@@ -40,25 +40,25 @@ const SESSION_QUEUE: usize = 64;
 /// push change notifications (e.g., Win32 `WM_CLIPBOARDUPDATE` + `WM_POWERBROADCAST`).
 const EVENT_DRIVEN_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Sub-second plugin deadline threshold: urgent drains (`Duration::ZERO`) and
-/// active child-process polls (`200ms` for `runcommand`) are always honoured
-/// immediately even when an OS desktop change watch is active.
-const URGENT_TICK_THRESHOLD: Duration = Duration::from_secs(1);
-
 /// Translate `DeviceHost`'s next per-plugin deadline into the actual session
 /// timer delay.
 ///
 /// - Returns `None` when no active plugin needs periodic ticks (timer disarmed,
 ///   zero idle wakeups).
-/// - On event-driven desktops (`DesktopChangeWatch`), stretches slow periodic
-///   polls (`>= 1s`, e.g., clipboard/battery) out to the 60s safety fallback
-///   while preserving sub-second urgent deadlines verbatim.
+/// - On event-driven desktops (`DesktopChangeWatch`), stretches non-urgent
+///   periodic polls out to the 60 s safety fallback while preserving urgent
+///   deadlines (declared explicitly via [`Plugin::is_tick_urgent`] or
+///   `Duration::ZERO`) verbatim.
 /// - On polled-only desktops, honours `DeviceHost`'s exact adaptive per-plugin
 ///   deadline.
 #[must_use]
-fn effective_tick_delay(event_driven: bool, host_delay: Option<Duration>) -> Option<Duration> {
+fn effective_tick_delay(
+    event_driven: bool,
+    host_delay: Option<Duration>,
+    urgent: bool,
+) -> Option<Duration> {
     let delay = host_delay?;
-    if event_driven && delay >= URGENT_TICK_THRESHOLD {
+    if event_driven && !urgent && !delay.is_zero() {
         Some(delay.max(EVENT_DRIVEN_FALLBACK_INTERVAL))
     } else {
         Some(delay)
@@ -882,6 +882,7 @@ async fn run(
     let initial_delay = effective_tick_delay(
         host.desktop().has_active_change_watch(),
         host.next_tick_delay_at(Instant::now()),
+        host.has_urgent_tick_work(),
     );
     let mut tick_deadline = initial_delay.map(|delay| tokio::time::Instant::now() + delay);
     let tick_sleep = tokio::time::sleep(initial_delay.unwrap_or(EVENT_DRIVEN_FALLBACK_INTERVAL));
@@ -956,6 +957,7 @@ async fn run(
                     match effective_tick_delay(
                         host.desktop().has_active_change_watch(),
                         host.next_tick_delay_at(Instant::now()),
+                        host.has_urgent_tick_work(),
                     ) {
                         Some(delay) => {
                             let candidate = tokio::time::Instant::now() + delay;
@@ -1004,6 +1006,7 @@ async fn run(
                     match effective_tick_delay(
                         host.desktop().has_active_change_watch(),
                         host.next_tick_delay_at(Instant::now()),
+                        host.has_urgent_tick_work(),
                     ) {
                         Some(delay) => {
                             let candidate = tokio::time::Instant::now() + delay;
@@ -1032,6 +1035,7 @@ async fn run(
                 match effective_tick_delay(
                     host.desktop().has_active_change_watch(),
                     host.next_tick_delay_at(Instant::now()),
+                    host.has_urgent_tick_work(),
                 ) {
                     Some(delay) => {
                         let candidate = tokio::time::Instant::now() + delay;
@@ -1054,7 +1058,11 @@ async fn run(
                 if let Some(runner) = runner.as_mut() {
                     runner.enqueue_all(transfers).await;
                 }
-                match effective_tick_delay(host.desktop().has_active_change_watch(), host_delay) {
+                match effective_tick_delay(
+                    host.desktop().has_active_change_watch(),
+                    host_delay,
+                    host.has_urgent_tick_work(),
+                ) {
                     Some(delay) => {
                         let candidate = tokio::time::Instant::now() + delay;
                         tick_deadline = Some(candidate);
@@ -2716,27 +2724,31 @@ mod tests {
     #[test]
     fn effective_tick_delay_disarms_when_idle_and_preserves_urgent_deadlines() {
         // When DeviceHost reports no plugin needs periodic ticks, timer disarms completely.
-        assert_eq!(effective_tick_delay(true, None), None);
-        assert_eq!(effective_tick_delay(false, None), None);
+        assert_eq!(effective_tick_delay(true, None, false), None);
+        assert_eq!(effective_tick_delay(false, None, false), None);
 
-        // Urgent sub-second deadlines (queued drain / running command) are preserved on both.
+        // Urgent deadlines (queued drain / retry backoff / running command) are preserved on both.
         assert_eq!(
-            effective_tick_delay(true, Some(Duration::ZERO)),
+            effective_tick_delay(true, Some(Duration::ZERO), false),
             Some(Duration::ZERO)
         );
         assert_eq!(
-            effective_tick_delay(true, Some(Duration::from_millis(200))),
+            effective_tick_delay(true, Some(Duration::from_millis(200)), true),
             Some(Duration::from_millis(200))
         );
+        assert_eq!(
+            effective_tick_delay(true, Some(Duration::from_secs(2)), true),
+            Some(Duration::from_secs(2))
+        );
 
-        // Slow periodic polls stretch to 60s safety fallback when OS push events are active,
+        // Non-urgent periodic polls stretch to 60s safety fallback when OS push events are active,
         // while polled-only desktops honour DeviceHost's exact adaptive delay.
         assert_eq!(
-            effective_tick_delay(true, Some(Duration::from_secs(5))),
+            effective_tick_delay(true, Some(Duration::from_secs(5)), false),
             Some(Duration::from_secs(60))
         );
         assert_eq!(
-            effective_tick_delay(false, Some(Duration::from_secs(5))),
+            effective_tick_delay(false, Some(Duration::from_secs(5)), false),
             Some(Duration::from_secs(5))
         );
     }

@@ -509,6 +509,14 @@ pub trait Plugin: Send + Sync {
         }
     }
 
+    /// Whether this plugin's next tick deadline is urgent (for example an
+    /// active retry backoff or running child-process drain) and must NOT be
+    /// stretched to the event-driven 60 s fallback interval.
+    fn is_tick_urgent(&self) -> bool {
+        self.next_tick_interval()
+            .is_some_and(|delay| delay.is_zero())
+    }
+
     /// Handle an outbound user/CLI/GUI action targeting this plugin.
     ///
     /// Plugins that support outbound actions override this hook and return any

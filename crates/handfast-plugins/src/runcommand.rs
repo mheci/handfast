@@ -386,6 +386,10 @@ impl Plugin for RunCommandPlugin {
         }
     }
 
+    fn is_tick_urgent(&self) -> bool {
+        !self.queued.is_empty() || !self.output.is_empty() || !self.running.is_empty()
+    }
+
     fn has_telemetry(&self) -> bool {
         false
     }

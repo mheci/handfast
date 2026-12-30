@@ -22,7 +22,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use handfast_desktop::{ClipboardOrigin, ClipboardSnapshot};
+use handfast_desktop::{clipboard_crlf_eq as crlf_eq, ClipboardOrigin, ClipboardSnapshot};
 use handfast_proto::{types, Packet, ProtoError};
 use handfast_runtime::{
     LogLevel, Plugin, PluginContext, PluginError, PluginEvent, PluginFactory, PluginMeta,
@@ -41,8 +41,8 @@ const MAX_CLIPBOARD_WIRE_BYTES: usize = 900 * 1024;
 const PACKET_ENVELOPE_OVERHEAD_BYTES: usize = 256;
 
 /// Sub-second retry schedule for transient local clipboard read failures.
-/// Every delay stays strictly below `session::URGENT_TICK_THRESHOLD` (1 s) so
-/// event-driven sessions retry promptly instead of waiting 60 s.
+/// Marked urgent via [`Plugin::is_tick_urgent`] so event-driven sessions retry
+/// promptly instead of waiting 60 s.
 const READ_RETRY_DELAYS_MS: &[u64] = &[150, 250, 400, 600, 800, 900, 900, 900];
 
 /// Sub-second retry schedule for transient inbound clipboard write failures.
@@ -75,34 +75,6 @@ fn is_out_of_order(
         return true;
     };
     timestamp > now.saturating_add(MAX_CLOCK_SKEW_MS)
-}
-
-/// Compare two strings treating Windows `\r\n` and Unix `\n` as equivalent,
-/// preventing echo loops when a peer normalizes line endings.
-fn crlf_eq(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    fn next_norm(bytes: &[u8], idx: &mut usize) -> Option<u8> {
-        while *idx < bytes.len() {
-            let byte = bytes[*idx];
-            *idx += 1;
-            if byte == b'\r' && bytes.get(*idx) == Some(&b'\n') {
-                continue;
-            }
-            return Some(byte);
-        }
-        None
-    }
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let (mut ai, mut bi) = (0usize, 0usize);
-    loop {
-        match (next_norm(ab, &mut ai), next_norm(bb, &mut bi)) {
-            (Some(x), Some(y)) if x == y => {}
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
 }
 
 /// Whether `text` fits safely within both `MAX_CLIPBOARD_BYTES` and the TLS
@@ -246,13 +218,9 @@ impl ClipboardPlugin {
         self.exhausted_read_seq = None;
         self.exhausted_without_seq = false;
 
-        let os_ts = snapshot
-            .sequence
-            .and_then(|seq| ctx.desktop.clipboard_change_timestamp(seq));
-        let state =
-            ctx.desktop
-                .clipboard_coordinator
-                .observe_read(&snapshot, os_ts, now_ms(), true);
+        let state = ctx
+            .desktop
+            .reconcile_clipboard_read(&snapshot, self.last_seq, now_ms(), true);
         if snapshot.sequence.is_some() {
             self.last_seq = snapshot.sequence;
         }
@@ -303,28 +271,9 @@ impl ClipboardPlugin {
         self.exhausted_without_seq = false;
 
         let prev_seq = self.last_seq;
-        let os_ts = snapshot
-            .sequence
-            .and_then(|seq| ctx.desktop.clipboard_change_timestamp(seq));
-        // Self-heal: if an OS push listener is supposedly active, the clipboard
-        // sequence advanced to a brand-new value, and the push listener never
-        // stamped that sequence, ask it to re-register its OS clipboard hook.
-        if let Some(seq) = snapshot.sequence {
-            if prev_seq.is_some()
-                && prev_seq != Some(seq)
-                && os_ts.is_none()
-                && ctx.desktop.has_active_change_watch()
-            {
-                let tracked = ctx.desktop.clipboard_coordinator.snapshot();
-                if tracked.sequence != Some(seq) {
-                    ctx.desktop.request_change_watch_reregister();
-                }
-            }
-        }
-        let state =
-            ctx.desktop
-                .clipboard_coordinator
-                .observe_read(&snapshot, os_ts, now_ms(), false);
+        let state = ctx
+            .desktop
+            .reconcile_clipboard_read(&snapshot, prev_seq, now_ms(), false);
         if snapshot.sequence.is_some() {
             self.last_seq = snapshot.sequence;
         }
@@ -400,7 +349,7 @@ impl ClipboardPlugin {
             self.last_seq = written_seq;
         }
         let effective_ts = timestamp.filter(|&ts| ts > 0).or_else(now_ms).unwrap_or(0);
-        ctx.desktop.clipboard_coordinator.record_remote_write(
+        ctx.desktop.record_remote_clipboard(
             ctx.device.id.as_str(),
             owned.clone(),
             written_seq,
@@ -605,6 +554,10 @@ impl Plugin for ClipboardPlugin {
             _ => 5,
         };
         Some(Duration::from_secs(secs))
+    }
+
+    fn is_tick_urgent(&self) -> bool {
+        self.pending_inbound.is_some() || self.pending_read_retries > 0 || self.connect_probe_pending
     }
 
     fn has_telemetry(&self) -> bool {

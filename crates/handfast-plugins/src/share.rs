@@ -456,7 +456,7 @@ impl Plugin for SharePlugin {
                                     .ok()
                                     .and_then(|d| i64::try_from(d.as_millis()).ok())
                                     .unwrap_or(0);
-                                ctx.desktop.clipboard_coordinator.record_share_write(
+                                ctx.desktop.record_share_clipboard(
                                     ctx.device.id.as_str(),
                                     text.clone(),
                                     written_seq,

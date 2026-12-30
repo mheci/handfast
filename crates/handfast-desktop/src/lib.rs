@@ -282,6 +282,35 @@ struct CoordinatorInner {
     last_programmatic_write_at: Option<Instant>,
 }
 
+/// Compare two clipboard strings treating Windows `\r\n` and Unix `\n` as
+/// equivalent so newline normalization across peers never causes echo loops.
+#[must_use]
+pub fn clipboard_crlf_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    fn next_norm(bytes: &[u8], idx: &mut usize) -> Option<u8> {
+        while *idx < bytes.len() {
+            let byte = bytes[*idx];
+            *idx += 1;
+            if byte == b'\r' && bytes.get(*idx) == Some(&b'\n') {
+                continue;
+            }
+            return Some(byte);
+        }
+        None
+    }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ai, mut bi) = (0usize, 0usize);
+    loop {
+        match (next_norm(ab, &mut ai), next_norm(bb, &mut bi)) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// Host-wide clipboard state coordinator shared across all device sessions and
 /// plugins on one [`Desktop`].
 ///
@@ -409,7 +438,11 @@ impl ClipboardCoordinator {
             return inner.state.clone();
         };
 
-        let same_text = inner.state.text.as_deref() == Some(text);
+        let same_text = inner
+            .state
+            .text
+            .as_deref()
+            .is_some_and(|existing| clipboard_crlf_eq(existing, text));
         let sequence_advanced = match (inner.state.sequence, snapshot.sequence) {
             (Some(prev), Some(curr)) => curr != prev,
             _ => false,
@@ -682,6 +715,64 @@ impl Desktop {
         if let Some(watch) = &self.change_watch {
             watch.request_reregister();
         }
+    }
+
+    /// Reconcile a freshly read OS [`ClipboardSnapshot`] behind one unified
+    /// clipboard seam: correlates OS change-watch timestamps, self-heals a
+    /// missed push listener hook when a new sequence was not stamped, and
+    /// updates host-wide [`ClipboardCoordinator`] provenance.
+    #[must_use]
+    pub fn reconcile_clipboard_read(
+        &self,
+        snapshot: &ClipboardSnapshot,
+        prev_seq: Option<u64>,
+        now_ms: Option<i64>,
+        initial_probe: bool,
+    ) -> ClipboardState {
+        let os_ts = snapshot
+            .sequence
+            .and_then(|seq| self.clipboard_change_timestamp(seq));
+        if !initial_probe {
+            if let Some(seq) = snapshot.sequence {
+                if prev_seq.is_some()
+                    && prev_seq != Some(seq)
+                    && os_ts.is_none()
+                    && self.has_active_change_watch()
+                {
+                    let tracked = self.clipboard_coordinator.snapshot();
+                    if tracked.sequence != Some(seq) {
+                        self.request_change_watch_reregister();
+                    }
+                }
+            }
+        }
+        self.clipboard_coordinator
+            .observe_read(snapshot, os_ts, now_ms, initial_probe)
+    }
+
+    /// Record an inbound peer clipboard write into host-wide provenance state.
+    pub fn record_remote_clipboard(
+        &self,
+        device_id: &str,
+        text: String,
+        sequence: Option<u64>,
+        timestamp_ms: i64,
+    ) {
+        self.clipboard_coordinator
+            .record_remote_write(device_id, text, sequence, timestamp_ms);
+    }
+
+    /// Record a `SharePlugin` text write into host-wide provenance state so
+    /// `ClipboardPlugin` does not echo shared text back to the sender.
+    pub fn record_share_clipboard(
+        &self,
+        device_id: &str,
+        text: String,
+        sequence: Option<u64>,
+        timestamp_ms: i64,
+    ) {
+        self.clipboard_coordinator
+            .record_share_write(device_id, text, sequence, timestamp_ms);
     }
 
     /// Report which adapters are present.

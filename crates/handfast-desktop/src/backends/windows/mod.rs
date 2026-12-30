@@ -5,6 +5,7 @@
 
 pub mod battery;
 pub mod clipboard;
+pub(crate) mod desktop_host;
 pub mod events;
 pub mod input;
 pub mod lock;
