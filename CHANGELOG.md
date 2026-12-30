@@ -7,6 +7,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Single-process embedded daemon for Windows and Linux desktop studios**: Added `handfast_daemon::embedded` so launching the Windows WinUI 3 app (`Handfast.exe`) or Linux Rune app (`handfast gui`) hosts the daemon in-process on a dedicated Tokio thread with rotating `handfast.log` output and clean shutdown on exit, attaching cleanly if an external daemon is already running. Desktop sessions now run as one process with one Windows Defender Firewall identity.
+- **Unified install layout and MSI legacy cleanup**: Added `InstallLayout` as the single executable/layout resolver across `winui.rs`, `service.rs`, and `handfast-ffi`, and added `LegacyWinUiCleanup` to `packaging/windows/handfast.wxs` to remove leftover `0.3.0` `%LOCALAPPDATA%\Handfast\winui\` files on upgrade.
+
+### Changed
+- **Deepened `StudioClient` behind `ControlPort`**: Consolidated pooled Control Channel RPCs, in-process daemon lifecycle, autostart and firewall queries, updater orchestration, doctor, prefs, log tailing, `TraySnapshot` derivation, 31-plugin override resolution, and symlink-safe folder share expansion in `studio_client.rs` behind an injectable `ControlPort` trait. Wired both Linux `gui/worker.rs` + `gui/views/plugins.rs` and `handfast-ffi` to delegate to `StudioClient`, and aligned Windows Explorer "Send to" folder expansion in `AppController.cs` to top-level, reparse-point-skipping, 100-file-capped rules.
+- **Removed 3,682-line hand-rolled WinUI snapshot parser and simplified IPC/FFI**: Deleted `ui/winui/Interop/GuiSnapshotFastParser.cs` and merged `HandfastBridgeBackend` into `HandfastBridge` using source-generated `BridgeJsonContext` while keeping 0 B steady-state allocations on unchanged snapshot polls and empty tray waits. Switched `handfast-ffi` to single-pass `BridgeRequest` JSON parsing, collapsed 18 single-field response structs, and added `roster_revision` caching on `ControlClient` so incremental `GuiSnapshotIfChanged` replies omit unchanged 31-plugin metadata over IPC.
+- **Unified Win32 desktop host thread and explicit urgent-tick signaling**: Merged Win32 clipboard I/O and `WM_CLIPBOARDUPDATE`/`WM_POWERBROADCAST`/`WM_DISPLAYCHANGE` monitoring onto one hidden top-level `Win32DesktopHost` thread (`desktop_host.rs`), deepened `Desktop` clipboard reconciliation, and replaced the hardcoded 1 s urgent-tick threshold with `Plugin::is_tick_urgent()` on `DeviceHost`.
+- **Auto-revision `DaemonState`, unified `SessionOptions`, and `PeerScheduler`**: Merged `DaemonGuiCache`, `PeerRegistry`, connected device summaries, and active transfers into `DaemonState` so every state mutation bumps `state_revision` automatically. Collapsed `DeviceSession`'s 5 constructors into `SessionOptions`, deduplicated `SessionHandle`'s 6 timeout-oneshot RPC methods, injected clocks into `handfast-net::policy::reserve_incoming_at`, and extracted deterministic `PeerScheduler`.
+
 ## [0.4.1] - 2026-12-30
 
 ### Fixed

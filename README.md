@@ -10,9 +10,9 @@
 
 ---
 
-Handfast speaks the KDE Connect v7/v8 wire protocol directly, so it pairs out of the box with the official KDE Connect Android, iOS, and `kdeconnect-kde` desktop apps. On Windows 11 it ships as one unified `.NET 10` NativeAOT WinUI 3 + Rust binary (`Handfast.exe`); on Linux it ships as one Rust binary (`handfast`) with a native Rune desktop studio.
+Handfast speaks the KDE Connect v7/v8 wire protocol directly, so it pairs out of the box with the official KDE Connect Android, iOS, and `kdeconnect-kde` desktop apps. On Windows 11 it runs the WinUI 3 desktop studio, tray icon, embedded daemon, and CLI in one single-process `.NET 10` NativeAOT + Rust executable (`Handfast.exe`). On Linux it runs the Rune desktop studio, embedded daemon, and CLI in one Rust binary (`handfast`).
 
-The background daemon settles at 2 OS threads and ~2.2 MB private RAM on Windows, wakes from OS events instead of busy polling, and starts in the tray without loading XAML until you open the window.
+The background daemon runs in-process on a single-threaded Tokio runtime, wakes from OS events instead of busy polling, and starts in the tray without loading XAML until you open the window.
 
 ## Features
 
@@ -32,12 +32,12 @@ Download packages from [GitHub Releases](https://github.com/mheci/handfast/relea
 
 ### Windows 11 (x64)
 
-Run `handfast-0.4.1-x64.msi`. It installs per-user to `%LOCALAPPDATA%\Handfast\Handfast.exe` with the Start Menu shortcut, Explorer "Send to -> Handfast" shortcut, logon autostart in tray, and background daemon startup.
+Run `handfast-0.5.0-x64.msi`. It installs per-user to `%LOCALAPPDATA%\Handfast\Handfast.exe` with the Start Menu shortcut, Explorer "Send to -> Handfast" shortcut, logon autostart in tray, and an embedded single-process daemon (removing legacy `0.3.0` `winui\` leftovers on upgrade).
 
 To install silently without logon autostart:
 
 ```powershell
-msiexec /i handfast-0.4.1-x64.msi /qn ENABLE_AUTOSTART=0
+msiexec /i handfast-0.5.0-x64.msi /qn ENABLE_AUTOSTART=0
 ```
 
 Because a per-user installer cannot elevate, run `Handfast.exe service install` once if Windows Firewall blocks LAN discovery. It prints the two private-network `netsh` rules (`UDP 1716` and `TCP 1716-1764`).
@@ -46,21 +46,21 @@ Because a per-user installer cannot elevate, run `Handfast.exe service install` 
 
 ```sh
 # Debian 13 (Trixie, Stable) / Debian 12 (Bookworm) / Ubuntu 26.04 LTS / Ubuntu 24.04 LTS
-sudo apt install ./handfast_0.4.1_<distro>_amd64.deb
+sudo apt install ./handfast_0.5.0_<distro>_amd64.deb
 systemctl --user enable --now handfast
 ```
 
 ### Fedora (x86_64)
 
 ```sh
-sudo dnf install ./handfast-0.4.1-1.fedora.x86_64.rpm
+sudo dnf install ./handfast-0.5.0-1.fedora.x86_64.rpm
 systemctl --user enable --now handfast
 ```
 
 ### Arch Linux (x86_64)
 
 ```sh
-sudo pacman -U handfast-bin-0.4.1-1-x86_64.pkg.tar.zst
+sudo pacman -U handfast-bin-0.5.0-1-x86_64.pkg.tar.zst
 systemctl --user enable --now handfast
 ```
 
