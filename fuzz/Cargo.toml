@@ -13,7 +13,7 @@ handfast-daemon = { path = "../crates/handfast-daemon" }
 handfast-net = { path = "../crates/handfast-net" }
 handfast-plugins = { path = "../crates/handfast-plugins" }
 handfast-proto = { path = "../crates/handfast-proto" }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tokio = { version = "1.55.1", features = ["io-util"] }
 
 [[bin]]
