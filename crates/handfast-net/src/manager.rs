@@ -9,7 +9,7 @@
 //! on a dedicated reliable channel; a full or closed share channel closes the
 //! link instead of dropping the request.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::identity::{
 use crate::link::{
     accept_handshake, connect, Link, LinkLimits, LinkListener, LinkReader, LinkWriter,
 };
-use crate::policy::{AdmissionPermit, LinkPolicy};
+use crate::policy::{ActiveLinkProbe, AdmissionPermit, DialDecision, LinkPolicy, PeerScheduler};
 
 /// How often the manager supervises idle links and peer expiry.
 const TICK: Duration = Duration::from_secs(10);
@@ -305,6 +305,7 @@ impl LinkManager {
         let pending_slots = Arc::new(Semaphore::new(limits.max_pending));
         let active_links = Arc::new(AtomicUsize::new(0));
         let tls = Arc::clone(listener.tls());
+        let scheduler = PeerScheduler::new(limits.max_known_peers, limits.peer_ttl);
         let state = ManagerState {
             tls,
             local,
@@ -314,7 +315,7 @@ impl LinkManager {
             events,
             share_events,
             messages,
-            peers: HashMap::new(),
+            scheduler,
             active: HashMap::new(),
             active_links: Arc::clone(&active_links),
             pending_outbound: HashMap::new(),
@@ -379,19 +380,6 @@ enum LinkControl {
     Close(String),
 }
 
-/// Minimum idle time without inbound traffic before a fresh UDP discovery
-/// announcement from an already-connected paired peer triggers a non-destructive
-/// replacement dial to recover from half-open/crashed mobile sockets without
-/// disrupting active file transfers or normal periodic broadcasts.
-const STALE_LINK_REDIAL_IDLE: Duration = Duration::from_secs(25);
-
-/// Cooldown between rediscovery replacement probes for the same active peer.
-const STALE_LINK_REDIAL_COOLDOWN: Duration = Duration::from_secs(15);
-
-/// Maximum outbound dial backoff for paired (pinned) peers so force-stopping
-/// and relaunching a mobile app reconnects promptly.
-const PAIRED_MAX_BACKOFF: Duration = Duration::from_secs(5);
-
 struct ActiveLink {
     generation: u64,
     peer: Identity,
@@ -411,6 +399,15 @@ struct ActiveLink {
 }
 
 impl ActiveLink {
+    fn probe_state(&self) -> ActiveLinkProbe {
+        ActiveLinkProbe {
+            paired: self.paired,
+            remote_addr: self.remote_addr,
+            announced_tcp_port: self.announced_tcp_port,
+            last_inbound: self.last_inbound,
+            last_redial_probe: self.last_redial_probe,
+        }
+    }
     fn close(&self, reason: &str) {
         let _ = self.control.send(LinkControl::Close(reason.to_string()));
     }
@@ -420,13 +417,6 @@ impl ActiveLink {
             drop(permit);
         }
     }
-}
-
-struct PeerState {
-    addr: SocketAddr,
-    last_seen: Instant,
-    failures: u32,
-    next_attempt: Instant,
 }
 
 struct PendingDial {
@@ -443,7 +433,7 @@ struct ManagerState {
     events: mpsc::Sender<LinkEvent>,
     share_events: mpsc::Sender<ShareEvent>,
     messages: mpsc::Sender<ManagerMessage>,
-    peers: HashMap<DeviceId, PeerState>,
+    scheduler: PeerScheduler,
     active: HashMap<DeviceId, ActiveLink>,
     active_links: Arc<AtomicUsize>,
     pending_outbound: HashMap<DeviceId, PendingDial>,
@@ -562,57 +552,43 @@ impl ManagerState {
         });
     }
 
+    fn active_id_set(&self) -> HashSet<DeviceId> {
+        self.active.keys().cloned().collect()
+    }
+
     fn consider_peer(&mut self, id: DeviceId, addr: SocketAddr, handshakes: &mut JoinSet<()>) {
         if &id == self.local.device_id() {
             return;
         }
         let now = Instant::now();
-        let is_active = self.active.contains_key(&id);
-        if !is_active && !self.remember_peer(id.clone(), addr, now) {
-            return;
-        }
-        if self.pending_outbound.contains_key(&id) {
-            return;
-        }
-        if let Some(state) = self.peers.get(&id) {
-            if state.next_attempt > now {
-                return;
-            }
-        }
-        let dial_addr = if let Some(active) = self.active.get_mut(&id) {
-            // Unpaired active links are never probed on discovery broadcasts.
-            if !active.paired {
-                return;
-            }
-            // Do not mutate `self.peers[id].addr` or `announced_tcp_port` from
-            // an unauthenticated UDP packet; only update after a replacement
-            // TLS handshake authenticates the pinned certificate in `install()`.
-            let endpoint_changed = active.remote_addr.ip() != addr.ip()
-                || active
-                    .announced_tcp_port
-                    .is_some_and(|port| port != addr.port());
-            let link_idle = now.duration_since(active.last_inbound) >= STALE_LINK_REDIAL_IDLE;
-            let cooldown_elapsed = active
-                .last_redial_probe
-                .is_none_or(|last| now.duration_since(last) >= STALE_LINK_REDIAL_COOLDOWN);
-            if (!endpoint_changed && !link_idle) || !cooldown_elapsed {
-                return;
-            }
-            // Non-destructive probe: keep the existing link open until the
-            // replacement handshake succeeds and `install()` swaps it in.
-            active.last_redial_probe = Some(now);
-            debug!(
-                %id,
-                %addr,
+        let active_probe = self.active.get(&id).map(ActiveLink::probe_state);
+        let active_ids = self.active_id_set();
+        let decision = self.scheduler.consider_peer(
+            &id,
+            addr,
+            active_probe,
+            &active_ids,
+            self.pending_outbound.contains_key(&id),
+            now,
+        );
+        let dial_addr = match decision {
+            DialDecision::Skip => return,
+            DialDecision::Dial(target_addr) => target_addr,
+            DialDecision::ProbeActive {
+                addr: target_addr,
                 endpoint_changed,
-                "paired peer rediscovered while link active; probing replacement connection"
-            );
-            addr
-        } else {
-            let Some(state) = self.peers.get(&id) else {
-                return;
-            };
-            state.addr
+            } => {
+                if let Some(active) = self.active.get_mut(&id) {
+                    active.last_redial_probe = Some(now);
+                }
+                debug!(
+                    %id,
+                    addr = %target_addr,
+                    endpoint_changed,
+                    "paired peer rediscovered while link active; probing replacement connection"
+                );
+                target_addr
+            }
         };
         let trust = self.trust.trust(&id);
         let permit = match self.policy.reserve_outgoing(&id, trust) {
@@ -642,41 +618,6 @@ impl ManagerState {
             .insert(id, PendingDial { token, abort });
     }
 
-    fn remember_peer(&mut self, id: DeviceId, addr: SocketAddr, now: Instant) -> bool {
-        if let Some(state) = self.peers.get_mut(&id) {
-            state.addr = addr;
-            state.last_seen = now;
-            return true;
-        }
-        if self.peers.len() >= self.limits.max_known_peers {
-            let victim = self
-                .peers
-                .iter()
-                .filter(|(peer, _)| !self.active.contains_key(*peer))
-                .min_by_key(|(_, state)| state.last_seen)
-                .map(|(peer, _)| peer.clone());
-            match victim {
-                Some(victim) => {
-                    self.peers.remove(&victim);
-                }
-                None => {
-                    warn!(%id, "peer table is full of active links; ignoring the sighting");
-                    return false;
-                }
-            }
-        }
-        self.peers.insert(
-            id,
-            PeerState {
-                addr,
-                last_seen: now,
-                failures: 0,
-                next_attempt: now,
-            },
-        );
-        true
-    }
-
     async fn handshake_finished(
         &mut self,
         expected: Option<DeviceId>,
@@ -703,27 +644,15 @@ impl ManagerState {
         match result {
             Ok(link) => {
                 if let Some(id) = &expected {
-                    if let Some(state) = self.peers.get_mut(id) {
-                        state.failures = 0;
-                        state.next_attempt = Instant::now();
-                        state.last_seen = Instant::now();
-                    }
+                    self.scheduler.record_dial_success(id, Instant::now());
                 }
                 self.install(link, link_tasks).await;
             }
             Err(error) => {
                 if let Some(id) = expected {
                     let pinned = matches!(self.trust.trust(&id), PeerTrust::Pinned(_));
-                    if let Some(state) = self.peers.get_mut(&id) {
-                        state.failures = state.failures.saturating_add(1);
-                        let exponent = state.failures.saturating_sub(1).min(4);
-                        let backoff = if pinned {
-                            Duration::from_secs(2u64.pow(exponent.min(2))).min(PAIRED_MAX_BACKOFF)
-                        } else {
-                            Duration::from_secs(5 * 2u64.pow(exponent)).min(Duration::from_secs(60))
-                        };
-                        state.next_attempt = Instant::now() + backoff;
-                    }
+                    self.scheduler
+                        .record_dial_failure(&id, pinned, Instant::now());
                     debug!(%error, %id, "outgoing handshake failed");
                 } else {
                     debug!(%error, "incoming handshake failed");
@@ -812,7 +741,7 @@ impl ManagerState {
         let now = Instant::now();
         let announced_tcp_port = identity
             .tcp_port
-            .or_else(|| self.peers.get(device_id.as_ref()).map(|p| p.addr.port()));
+            .or_else(|| self.scheduler.known_port(device_id.as_ref()));
         self.active.insert(
             (*device_id).clone(),
             ActiveLink {
@@ -1021,11 +950,8 @@ impl ManagerState {
             }
         }
 
-        let active = &self.active;
-        let ttl = self.limits.peer_ttl;
-        self.peers.retain(|id, state| {
-            active.contains_key(id) || now.duration_since(state.last_seen) <= ttl
-        });
+        let active_ids = self.active_id_set();
+        self.scheduler.expire_idle(&active_ids, now);
     }
 
     async fn emit(&self, event: LinkEvent) {
@@ -1213,11 +1139,11 @@ mod tests {
             local,
             trust: TrustTable::default(),
             limits: limits.clone(),
-            policy: LinkPolicy::new(limits),
+            policy: LinkPolicy::new(limits.clone()),
             events,
             share_events,
             messages,
-            peers: HashMap::new(),
+            scheduler: PeerScheduler::new(limits.max_known_peers, limits.peer_ttl),
             active: HashMap::new(),
             active_links: Arc::new(AtomicUsize::new(0)),
             pending_outbound: HashMap::new(),
@@ -1263,67 +1189,6 @@ mod tests {
         assert!(
             matches!(events_rx.try_recv(), Ok(LinkEvent::Packet { .. })),
             "the queued packet is still the first one"
-        );
-    }
-
-    #[test]
-    fn peer_ttl_expires_an_idle_entry() {
-        let device_id = DeviceId::new("00112233445566778899aabbccddeeff").unwrap();
-        let tls = Arc::new(TlsIdentity::generate(device_id.clone()).unwrap());
-        let local = Arc::new(
-            LocalEndpoint::new(
-                Arc::clone(&tls),
-                Identity::new(
-                    device_id.clone(),
-                    DeviceName::new("manager test"),
-                    DeviceType::Desktop,
-                    Capabilities::default(),
-                    Some(1716),
-                ),
-            )
-            .unwrap(),
-        );
-        let limits = LinkLimits {
-            peer_ttl: Duration::from_secs(10),
-            ..LinkLimits::default()
-        };
-
-        let (events, _events_rx) = mpsc::channel(1);
-        let (share_events, _share_events_rx) = mpsc::channel(1);
-        let (messages, _messages_rx) = mpsc::channel(1);
-        let mut state = ManagerState {
-            tls,
-            local,
-            trust: TrustTable::default(),
-            limits: limits.clone(),
-            policy: LinkPolicy::new(limits),
-            events,
-            share_events,
-            messages,
-            peers: HashMap::new(),
-            active: HashMap::new(),
-            active_links: Arc::new(AtomicUsize::new(0)),
-            pending_outbound: HashMap::new(),
-            generation: 0,
-            dial_generation: 0,
-            pending_slots: Arc::new(Semaphore::new(1)),
-            dropped_packets: 0,
-        };
-        state.peers.insert(
-            device_id,
-            PeerState {
-                addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
-                last_seen: Instant::now() - Duration::from_secs(11),
-                failures: 0,
-                next_attempt: Instant::now(),
-            },
-        );
-
-        state.tick();
-
-        assert!(
-            state.peers.is_empty(),
-            "a peer past its TTL is evicted on the tick"
         );
     }
 }

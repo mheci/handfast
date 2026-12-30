@@ -5,16 +5,29 @@
 //! policy and clones it into handshake tasks. A short mutex keeps the caps
 //! exact across concurrent accepts; it does not guard sockets or link state.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use handfast_proto::DeviceId;
 
 use crate::error::{NetError, Result};
 use crate::identity::PeerTrust;
 use crate::link::LinkLimits;
+
+/// Minimum idle time without inbound traffic before a fresh UDP discovery
+/// announcement from an already-connected paired peer triggers a non-destructive
+/// replacement dial to recover from half-open/crashed mobile sockets without
+/// disrupting active file transfers or normal periodic broadcasts.
+pub(crate) const STALE_LINK_REDIAL_IDLE: Duration = Duration::from_secs(25);
+
+/// Cooldown between rediscovery replacement probes for the same active peer.
+pub(crate) const STALE_LINK_REDIAL_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Maximum outbound dial backoff for paired (pinned) peers so force-stopping
+/// and relaunching a mobile app reconnects promptly.
+pub(crate) const PAIRED_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct PolicyState {
@@ -92,7 +105,24 @@ impl LinkPolicy {
         peer: &DeviceId,
         trust: PeerTrust,
     ) -> Result<AdmissionPermit> {
-        let now = Instant::now();
+        self.reserve_incoming_at(address, peer, trust, Instant::now())
+    }
+
+    /// Reserve a slot for an incoming connection at an explicit monotonic
+    /// timestamp `now`, allowing deterministic policy verification without
+    /// wall-clock sleeps.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the IP exceeds its per-window allowance or every unpaired
+    /// slot is reserved or active.
+    pub fn reserve_incoming_at(
+        &self,
+        address: IpAddr,
+        peer: &DeviceId,
+        trust: PeerTrust,
+        now: Instant,
+    ) -> Result<AdmissionPermit> {
         let mut state = self.lock();
         let max_in_window: u8 = match trust {
             PeerTrust::Pinned(_) => 2,
@@ -100,7 +130,7 @@ impl LinkPolicy {
         };
 
         if let Some((window_start, count)) = state.inbound.get_mut(&address) {
-            if now.duration_since(*window_start) < self.limits.per_ip_interval {
+            if now.saturating_duration_since(*window_start) < self.limits.per_ip_interval {
                 if *count >= max_in_window {
                     return Err(NetError::Admission(format!(
                         "inbound connection from {address} inside the rate window"
@@ -214,6 +244,185 @@ impl Drop for PendingPermit {
     }
 }
 
+/// Snapshot of an active link's observable state needed by [`PeerScheduler`]
+/// to decide whether a fresh discovery announcement should trigger a
+/// non-destructive replacement probe.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveLinkProbe {
+    pub paired: bool,
+    pub remote_addr: SocketAddr,
+    pub announced_tcp_port: Option<u16>,
+    pub last_inbound: Instant,
+    pub last_redial_probe: Option<Instant>,
+}
+
+/// Decision returned by [`PeerScheduler::consider_peer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialDecision {
+    /// Do not initiate an outbound dial.
+    Skip,
+    /// Dial `addr` for an inactive peer.
+    Dial(SocketAddr),
+    /// Non-destructively probe `addr` for an active paired peer whose endpoint
+    /// changed or whose link has gone silent.
+    ProbeActive {
+        addr: SocketAddr,
+        endpoint_changed: bool,
+    },
+}
+
+#[derive(Debug)]
+struct PeerState {
+    addr: SocketAddr,
+    last_seen: Instant,
+    failures: u32,
+    next_attempt: Instant,
+}
+
+/// Clock-injected in-process peer discovery, backoff, TTL, and stale-link
+/// redial state machine decoupled from TCP/TLS I/O.
+#[derive(Debug)]
+pub(crate) struct PeerScheduler {
+    peers: HashMap<DeviceId, PeerState>,
+    max_known_peers: usize,
+    peer_ttl: Duration,
+}
+
+impl PeerScheduler {
+    #[must_use]
+    pub(crate) fn new(max_known_peers: usize, peer_ttl: Duration) -> Self {
+        Self {
+            peers: HashMap::new(),
+            max_known_peers,
+            peer_ttl,
+        }
+    }
+
+    /// Last discovered TCP listen port recorded for `id`, if known.
+    #[must_use]
+    pub(crate) fn known_port(&self, id: &DeviceId) -> Option<u16> {
+        self.peers.get(id).map(|state| state.addr.port())
+    }
+
+    /// Evaluate a UDP discovery sighting at explicit monotonic time `now`.
+    pub(crate) fn consider_peer(
+        &mut self,
+        id: &DeviceId,
+        addr: SocketAddr,
+        active: Option<ActiveLinkProbe>,
+        active_ids: &HashSet<DeviceId>,
+        has_pending_outbound: bool,
+        now: Instant,
+    ) -> DialDecision {
+        let is_active = active.is_some();
+        if !is_active && !self.remember_peer(id.clone(), addr, active_ids, now) {
+            return DialDecision::Skip;
+        }
+        if has_pending_outbound {
+            return DialDecision::Skip;
+        }
+        if let Some(state) = self.peers.get(id) {
+            if state.next_attempt > now {
+                return DialDecision::Skip;
+            }
+        }
+        if let Some(active) = active {
+            if !active.paired {
+                return DialDecision::Skip;
+            }
+            let endpoint_changed = active.remote_addr.ip() != addr.ip()
+                || active
+                    .announced_tcp_port
+                    .is_some_and(|port| port != addr.port());
+            let link_idle =
+                now.saturating_duration_since(active.last_inbound) >= STALE_LINK_REDIAL_IDLE;
+            let cooldown_elapsed = active.last_redial_probe.is_none_or(|last| {
+                now.saturating_duration_since(last) >= STALE_LINK_REDIAL_COOLDOWN
+            });
+            if (!endpoint_changed && !link_idle) || !cooldown_elapsed {
+                return DialDecision::Skip;
+            }
+            return DialDecision::ProbeActive {
+                addr,
+                endpoint_changed,
+            };
+        }
+        match self.peers.get(id) {
+            Some(state) => DialDecision::Dial(state.addr),
+            None => DialDecision::Skip,
+        }
+    }
+
+    /// Reset failure backoff after a successful outbound handshake.
+    pub(crate) fn record_dial_success(&mut self, id: &DeviceId, now: Instant) {
+        if let Some(state) = self.peers.get_mut(id) {
+            state.failures = 0;
+            state.next_attempt = now;
+            state.last_seen = now;
+        }
+    }
+
+    /// Advance exponential backoff after a failed outbound handshake.
+    pub(crate) fn record_dial_failure(&mut self, id: &DeviceId, pinned: bool, now: Instant) {
+        if let Some(state) = self.peers.get_mut(id) {
+            state.failures = state.failures.saturating_add(1);
+            let exponent = state.failures.saturating_sub(1).min(4);
+            let backoff = if pinned {
+                Duration::from_secs(2u64.pow(exponent.min(2))).min(PAIRED_MAX_BACKOFF)
+            } else {
+                Duration::from_secs(5 * 2u64.pow(exponent)).min(Duration::from_secs(60))
+            };
+            state.next_attempt = now + backoff;
+        }
+    }
+
+    /// Evict inactive peer sightings older than `peer_ttl`.
+    pub(crate) fn expire_idle(&mut self, active_ids: &HashSet<DeviceId>, now: Instant) {
+        let ttl = self.peer_ttl;
+        self.peers.retain(|id, state| {
+            active_ids.contains(id) || now.saturating_duration_since(state.last_seen) <= ttl
+        });
+    }
+
+    fn remember_peer(
+        &mut self,
+        id: DeviceId,
+        addr: SocketAddr,
+        active_ids: &HashSet<DeviceId>,
+        now: Instant,
+    ) -> bool {
+        if let Some(state) = self.peers.get_mut(&id) {
+            state.addr = addr;
+            state.last_seen = now;
+            return true;
+        }
+        if self.peers.len() >= self.max_known_peers {
+            let victim = self
+                .peers
+                .iter()
+                .filter(|(peer, _)| !active_ids.contains(*peer))
+                .min_by_key(|(_, state)| state.last_seen)
+                .map(|(peer, _)| peer.clone());
+            match victim {
+                Some(victim) => {
+                    self.peers.remove(&victim);
+                }
+                None => return false,
+            }
+        }
+        self.peers.insert(
+            id,
+            PeerState {
+                addr,
+                last_seen: now,
+                failures: 0,
+                next_attempt: now,
+            },
+        );
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -318,16 +527,26 @@ mod tests {
             per_ip_interval: Duration::from_millis(80),
             ..limits()
         });
+        let t0 = Instant::now();
         assert!(policy
-            .reserve_incoming(address(1), &peer(), PeerTrust::Unpaired)
+            .reserve_incoming_at(address(1), &peer(), PeerTrust::Unpaired, t0)
             .is_ok());
         assert!(matches!(
-            policy.reserve_incoming(address(1), &peer(), PeerTrust::Unpaired),
+            policy.reserve_incoming_at(
+                address(1),
+                &peer(),
+                PeerTrust::Unpaired,
+                t0 + Duration::from_millis(40)
+            ),
             Err(NetError::Admission(_))
         ));
-        std::thread::sleep(Duration::from_millis(100));
         assert!(policy
-            .reserve_incoming(address(1), &peer(), PeerTrust::Unpaired)
+            .reserve_incoming_at(
+                address(1),
+                &peer(),
+                PeerTrust::Unpaired,
+                t0 + Duration::from_millis(80)
+            )
             .is_ok());
     }
 
@@ -396,5 +615,120 @@ mod tests {
                 .is_ok(),
             "the evicted address is no longer rate limited"
         );
+    }
+
+    #[test]
+    fn peer_scheduler_enforces_ttl_backoff_and_stale_active_redial_deterministically() {
+        let id = peer();
+        let addr1 = SocketAddr::new(address(10), 1716);
+        let addr2 = SocketAddr::new(address(10), 1717);
+        let empty = HashSet::new();
+        let t0 = Instant::now();
+        let mut sched = PeerScheduler::new(4, Duration::from_secs(10));
+
+        assert_eq!(
+            sched.consider_peer(&id, addr1, None, &empty, false, t0),
+            DialDecision::Dial(addr1)
+        );
+
+        sched.record_dial_failure(&id, true, t0);
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr1,
+                None,
+                &empty,
+                false,
+                t0 + Duration::from_millis(900)
+            ),
+            DialDecision::Skip
+        );
+        assert_eq!(
+            sched.consider_peer(&id, addr1, None, &empty, false, t0 + Duration::from_secs(1)),
+            DialDecision::Dial(addr1)
+        );
+        sched.record_dial_success(&id, t0 + Duration::from_secs(1));
+
+        let mut active_set = HashSet::new();
+        active_set.insert(id.clone());
+        let fresh_active = ActiveLinkProbe {
+            paired: true,
+            remote_addr: addr1,
+            announced_tcp_port: Some(1716),
+            last_inbound: t0 + Duration::from_secs(10),
+            last_redial_probe: None,
+        };
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr1,
+                Some(fresh_active),
+                &active_set,
+                false,
+                t0 + Duration::from_secs(20),
+            ),
+            DialDecision::Skip
+        );
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr2,
+                Some(fresh_active),
+                &active_set,
+                false,
+                t0 + Duration::from_secs(20),
+            ),
+            DialDecision::ProbeActive {
+                addr: addr2,
+                endpoint_changed: true,
+            }
+        );
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr1,
+                Some(fresh_active),
+                &active_set,
+                false,
+                t0 + Duration::from_secs(35),
+            ),
+            DialDecision::ProbeActive {
+                addr: addr1,
+                endpoint_changed: false,
+            }
+        );
+        let cooling = ActiveLinkProbe {
+            last_redial_probe: Some(t0 + Duration::from_secs(35)),
+            ..fresh_active
+        };
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr1,
+                Some(cooling),
+                &active_set,
+                false,
+                t0 + Duration::from_secs(45),
+            ),
+            DialDecision::Skip
+        );
+        let unpaired_active = ActiveLinkProbe {
+            paired: false,
+            ..fresh_active
+        };
+        assert_eq!(
+            sched.consider_peer(
+                &id,
+                addr2,
+                Some(unpaired_active),
+                &active_set,
+                false,
+                t0 + Duration::from_secs(50),
+            ),
+            DialDecision::Skip
+        );
+
+        sched.expire_idle(&empty, t0 + Duration::from_secs(12));
+        assert_eq!(sched.known_port(&id), None);
     }
 }
