@@ -7,6 +7,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+### Fixed
+- **Bi-directional clipboard reliability on Windows 11 and Linux**: Replaced `OpenClipboard(NULL)` with a dedicated Win32 `HWND_MESSAGE` clipboard worker (`HandfastClipboardOwnerClass`), progressive 11-attempt lock-contention backoff (605 ms lock window), atomic in-lock sequence capture, delayed-render error checks, and a custom-class `HandfastDesktopEventsClass` listener that retries `AddClipboardFormatListener`, timestamps `WM_CLIPBOARDUPDATE` sequences, re-registers on sleep/resume/display changes and missed-event recovery, and falls back to polling if the hook drops.
+- **Clipboard state machine, retries, and echo suppression**: Replaced premature `last_seq` mutation with confirmed `ClipboardSnapshot` reads/writes, added bounded sub-second retries for both local reads and latest-wins inbound writes (cancelling stale inbound retries if a newer local copy advances the sequence), preserved `kdeconnect.clipboard.connect` semantics across connect read retries, added host-wide `ClipboardCoordinator` provenance and timestamp tracking (with a 2 s post-write synthesis grace window eliminating Windows 11 `CloseClipboard`/`ClipboardSvc` echoes), suppressed `SharePlugin` text and CRLF/LF echoes, accepted `timestamp: 0` on live `kdeconnect.clipboard` packets, and enforced a 900 KiB JSON-escaped wire ceiling.
+- **Mobile force-stop and relaunch recovery**: Lowered paired-peer dial backoff to 1..5 s, allowed a bounded burst of 2 inbound attempts per rate window for pinned peers, aborted racing outbound probes when an inbound pinned link installs, and enabled non-destructive replacement probing on endpoint change or 25 s idle links while preserving `announced_tcp_port` when Android omits `tcpPort` in its encrypted `Identity` packet.
+- **Session and scheduler starvation fixes**: Fixed `DeviceHost` deadline reconciliation and interval-shrinking ticks, prevented high-rate inbound traffic from starving clipboard retries in `DeviceSession`, and added an order-preserving latest-wins clipboard overflow slot so 64-slot queue bursts cannot drop or reorder clipboard packets.
+- **Linux clipboard backend and CI**: Added explicit UTF-8 MIME negotiation with fallback for `wl-paste`/`wl-copy` and `xclip`, added `xsel` X11 fallback detection, capped clipboard CLI timeouts at 1.8 s, and fixed a Linux `--features gui` test compilation error in `crates/handfast-daemon/src/gui.rs`.
+
+### Changed
+- **Packaging and installer**: Added `xsel` fallback recommendations across Arch (`PKGBUILD`), Debian/Ubuntu (`make-deb.sh`), Fedora (`handfast.spec`), and NixOS/Home Manager (`nix/nixos-module.nix`, `nix/hm-module.nix`, `flake.nix`), updated `xtask bump-version` to keep `ui/winui/app.manifest` in sync, and updated WinUI version metadata for `0.4.1`.
+- **Documentation cleanup**: Removed stale prototype interop scripts (`scripts/`) and condensed `docs/ARCHITECTURE.md`, `docs/INTEROP.md`, `docs/RELEASING.md`, and `README.md` to match the single-binary Windows and Rune Linux architecture.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

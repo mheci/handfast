@@ -373,7 +373,7 @@
                             <TextBlock Text="Software Updates" Style="{StaticResource CardTitleTextStyle}" />
                             <TextBlock Text="Checks GitHub Releases and verifies cryptographic signatures before installing" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
-                        <controls:StatusPill x:Name="InstalledVersionPill" Grid.Column="1" Text="Installed v0.3.0" Tone="Neutral" ShowDot="False" />
+                        <controls:StatusPill x:Name="InstalledVersionPill" Grid.Column="1" Text="Installed v0.4.1" Tone="Neutral" ShowDot="False" />
                     </Grid>
 
                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">

@@ -37,7 +37,7 @@
                         <StackPanel Spacing="4">
                             <TextBlock Text="Background Service" Style="{StaticResource CaptionSecondaryTextStyle}" />
                             <TextBlock x:Name="KpiDaemonValue" Text="Running" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock x:Name="KpiDaemonSub" Text="Version 0.3.0" Style="{StaticResource CaptionSecondaryTextStyle}" />
+                            <TextBlock x:Name="KpiDaemonSub" Text="Version 0.4.1" Style="{StaticResource CaptionSecondaryTextStyle}" />
                         </StackPanel>
                     </Border>
 

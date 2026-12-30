@@ -500,7 +500,7 @@ public sealed partial class SettingsPage : Page
 
     private void RenderUpdaterCard(GuiSnapshot? snap)
     {
-        string ver = !string.IsNullOrWhiteSpace(snap?.Status.Version) ? snap.Status.Version : "0.3.0";
+        string ver = !string.IsNullOrWhiteSpace(snap?.Status.Version) ? snap.Status.Version : "0.4.1";
         InstalledVersionPill.Text = $"Installed v{ver}";
 
         CheckUpdatesBtn.IsEnabled = !_controller.CheckingUpdates;
