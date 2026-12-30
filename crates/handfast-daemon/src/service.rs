@@ -209,6 +209,18 @@ impl<'a> Service<'a> {
         })
     }
 
+    /// Executable path managed by this service.
+    #[must_use]
+    pub(crate) fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    /// Data directory managed by this service.
+    #[must_use]
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Write the unit or task, enable it and start it.
     ///
     /// Returns the lines to print. A second run leaves the same state.

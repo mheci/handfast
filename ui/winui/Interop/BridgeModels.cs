@@ -1091,6 +1091,7 @@ public sealed record UpdateCheckInfo
     [JsonPropertyName("current")] public string Current { get; set; } = "";
     [JsonPropertyName("latest")] public string Latest { get; set; } = "";
     [JsonPropertyName("asset")] public string Asset { get; set; } = "";
+    [JsonPropertyName("asset_available")] public bool AssetAvailable { get; set; } = true;
     [JsonPropertyName("update_available")] public bool UpdateAvailable { get; set; }
     [JsonPropertyName("summary")] public string Summary { get; set; } = "";
 }
@@ -1100,6 +1101,7 @@ public sealed record UpdateApplyInfo
     [JsonPropertyName("version")] public string Version { get; set; } = "";
     [JsonPropertyName("asset")] public string Asset { get; set; } = "";
     [JsonPropertyName("restarted")] public bool Restarted { get; set; }
+    [JsonPropertyName("installer_launched")] public bool InstallerLaunched { get; set; }
     [JsonPropertyName("summary")] public string Summary { get; set; } = "";
 }
 

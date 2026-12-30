@@ -789,6 +789,7 @@ fn run_update(args: UpdateArgs, data_dir: PathBuf) -> i32 {
                     "current": check.current.to_string(),
                     "latest": check.latest.to_string(),
                     "asset": check.asset,
+                    "asset_available": check.asset_available,
                     "update_available": check.update_available(),
                     "summary": check.to_string(),
                 });
@@ -803,6 +804,7 @@ fn run_update(args: UpdateArgs, data_dir: PathBuf) -> i32 {
                     "version": applied.version.to_string(),
                     "asset": applied.asset,
                     "restarted": applied.restarted,
+                    "installer_launched": applied.installer_launched,
                     "summary": applied.to_string(),
                 });
                 println!("{payload}");

@@ -1136,7 +1136,12 @@ public sealed class AppController
         {
             RaiseStateChanged();
         }
-        if (_daemonSupervisionActive && !DaemonExplicitlyStopped && !IsQuitting && !_hasShutDown)
+        if (_daemonSupervisionActive
+            && !DaemonExplicitlyStopped
+            && !ApplyingUpdate
+            && !InstallerHandoffPending
+            && !IsQuitting
+            && !_hasShutDown)
         {
             _ = EnsureDaemonRunningAsync();
         }
@@ -1317,7 +1322,7 @@ public sealed class AppController
 
     private async Task EnsureDaemonRunningAsync()
     {
-        if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+        if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped || ApplyingUpdate || InstallerHandoffPending)
         {
             return;
         }
@@ -1336,7 +1341,7 @@ public sealed class AppController
 
         try
         {
-            if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped)
+            if (IsQuitting || _hasShutDown || DaemonExplicitlyStopped || ApplyingUpdate || InstallerHandoffPending)
             {
                 return;
             }
@@ -2134,14 +2139,19 @@ public sealed class AppController
         }
     }
 
+    public bool InstallerHandoffPending { get; private set; }
+    public TimeSpan InstallerExitDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+
     public async Task CheckForUpdatesAsync()
     {
-        if (CheckingUpdates)
+        if (CheckingUpdates || ApplyingUpdate || InstallerHandoffPending)
         {
             return;
         }
         CheckingUpdates = true;
         UpdateCheckError = null;
+        UpdateApplyError = null;
+        LastUpdateApplied = null;
         RaiseStateChanged();
 
         try
@@ -2149,9 +2159,10 @@ public sealed class AppController
             LastUpdateCheck = await _backend.CheckUpdatesAsync();
             if (LastUpdateCheck.UpdateAvailable)
             {
-                PushWarningToast(
-                    "Update Available",
-                    $"Handfast v{LastUpdateCheck.Latest} is ready to install.");
+                string msg = LastUpdateCheck.AssetAvailable
+                    ? $"Handfast v{LastUpdateCheck.Latest} is ready to install."
+                    : $"Handfast v{LastUpdateCheck.Latest} is out, but no automatic installer was found for this platform.";
+                PushWarningToast("Update Available", msg);
             }
             else
             {
@@ -2173,21 +2184,43 @@ public sealed class AppController
 
     public async Task ApplyUpdateAsync()
     {
-        if (ApplyingUpdate)
+        if (ApplyingUpdate || CheckingUpdates || InstallerHandoffPending)
         {
+            return;
+        }
+        if (LastUpdateCheck is { UpdateAvailable: true, AssetAvailable: false } missing)
+        {
+            UpdateApplyError = $"Release v{missing.Latest} does not include {missing.Asset} for automatic install.";
+            PushErrorToast("Update Unavailable", UpdateApplyError);
+            RaiseStateChanged();
             return;
         }
         ApplyingUpdate = true;
         UpdateApplyError = null;
+        LastUpdateApplied = null;
         RaiseStateChanged();
 
+        bool shouldQuitForInstaller = false;
         try
         {
             LastUpdateApplied = await _backend.ApplyUpdateAsync();
-            string ver = !string.IsNullOrWhiteSpace(LastUpdateApplied.Version)
-                ? $"Updated to Handfast v{LastUpdateApplied.Version}."
-                : "Update installed.";
-            PushSuccessToast("Update Installed", ver);
+            if (LastUpdateApplied.InstallerLaunched)
+            {
+                InstallerHandoffPending = true;
+                _pollTimer.Stop();
+                string ver = !string.IsNullOrWhiteSpace(LastUpdateApplied.Version)
+                    ? $"Launching Handfast v{LastUpdateApplied.Version} installer. Handfast will restart automatically."
+                    : "Launching installer. Handfast will restart automatically.";
+                PushSuccessToast("Installer Launching", ver);
+                shouldQuitForInstaller = true;
+            }
+            else
+            {
+                string ver = !string.IsNullOrWhiteSpace(LastUpdateApplied.Version)
+                    ? $"Updated to Handfast v{LastUpdateApplied.Version}."
+                    : "Update installed.";
+                PushSuccessToast("Update Installed", ver);
+            }
         }
         catch (Exception ex)
         {
@@ -2200,6 +2233,34 @@ public sealed class AppController
             ApplyingUpdate = false;
             RaiseStateChanged();
         }
+
+        if (shouldQuitForInstaller)
+        {
+            ScheduleInstallerQuit();
+        }
+    }
+
+    private void ScheduleInstallerQuit()
+    {
+        TimeSpan delay = InstallerExitDelay;
+        if (delay <= TimeSpan.Zero)
+        {
+            _dispatcher.Enqueue(RequestQuit);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, _shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            _dispatcher.Enqueue(RequestQuit);
+        });
     }
 
     public async Task RefreshLogsAsync()

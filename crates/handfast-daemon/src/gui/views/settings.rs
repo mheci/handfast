@@ -1098,8 +1098,10 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
         Tone::Neutral,
     );
 
-    let can_apply = matches!(&sv.last_update_check, Some(Ok(chk)) if chk.update_available())
-        && !sv.applying_update;
+    let can_apply = matches!(
+        &sv.last_update_check,
+        Some(Ok(chk)) if chk.update_available() && chk.asset_available
+    ) && !sv.applying_update;
 
     let check_btn = Button::new(if sv.checking_updates {
         "Checking ReleasesÃ¢â‚¬Â¦"
@@ -1111,6 +1113,7 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
     .disabled(sv.checking_updates || sv.applying_update)
     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
         s.settings_view.checking_updates = true;
+        s.settings_view.last_update_applied = None;
         s.send(WorkerCommand::CheckUpdates);
     })
     .build(k)
@@ -1126,6 +1129,7 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
     .disabled(!can_apply)
     .on_press(|s: &mut HandfastApp, _tx: &mut Tx| {
         s.settings_view.applying_update = true;
+        s.settings_view.last_update_applied = None;
         s.send(WorkerCommand::ApplyUpdate);
     })
     .build(k)
@@ -1142,12 +1146,21 @@ fn render_updater_card(app: &HandfastApp, k: &Kit) -> El {
     );
 
     match &sv.last_update_check {
-        Some(Ok(chk)) if chk.update_available() => {
+        Some(Ok(chk)) if chk.update_available() && chk.asset_available => {
             body = body.child(widgets::tinted_callout(
                 k,
                 Tone::Info,
                 &format!("Update Available: v{} -> v{}", chk.current, chk.latest),
                 &format!("Release asset {} will be verified against SHA256SUMS over pinned GitHub HTTPS before replacement.", chk.asset),
+                None,
+            ));
+        }
+        Some(Ok(chk)) if chk.update_available() => {
+            body = body.child(widgets::tinted_callout(
+                k,
+                Tone::Warning,
+                &format!("Update Available: v{} -> v{}", chk.current, chk.latest),
+                &format!("Release v{} does not include {} and SHA256SUMS for automatic in-app replacement. Update via your package manager or GitHub Releases.", chk.latest, chk.asset),
                 None,
             ));
         }

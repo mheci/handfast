@@ -413,6 +413,7 @@ struct CheckUpdatesResp {
     current: String,
     latest: String,
     asset: String,
+    asset_available: bool,
     update_available: bool,
     summary: String,
 }
@@ -422,6 +423,7 @@ struct ApplyUpdateResp {
     version: String,
     asset: String,
     restarted: bool,
+    installer_launched: bool,
     summary: String,
 }
 
@@ -914,6 +916,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 current: check.current.to_string(),
                 latest: check.latest.to_string(),
                 asset: check.asset.clone(),
+                asset_available: check.asset_available,
                 update_available: check.update_available(),
                 summary: check.to_string(),
             })
@@ -926,6 +929,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 version: applied.version.to_string(),
                 asset: applied.asset.clone(),
                 restarted: applied.restarted,
+                installer_launched: applied.installer_launched,
                 summary: applied.to_string(),
             })
         }

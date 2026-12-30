@@ -171,7 +171,7 @@ public sealed partial class MainWindow : Window
         if (FormattingHelpers.ShouldInterceptCloseToTray(
             _controller.Prefs.CloseToTray,
             _controller.TraySupported,
-            _controller.IsQuitting))
+            _controller.IsQuitting || _controller.InstallerHandoffPending))
         {
             args.Cancel = true;
             _controller.SetWindowVisible(false);

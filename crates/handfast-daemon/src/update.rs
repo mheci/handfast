@@ -1,16 +1,20 @@
 //! Verified self-update.
 //!
 //! [`Updater::check`] reads the latest GitHub release and compares its `vX.Y.Z`
-//! tag with this build's version. [`Updater::apply`] downloads the bare binary
-//! for this target, checks it against `SHA256SUMS` and, on Windows, its
-//! Authenticode signature, then replaces the running executable with a rename
-//! pair. A leftover `.old` is removed on the next start. On Unix the
-//! same-release SHA-256 is the whole check.
+//! tag with this build's version. [`Updater::apply`] downloads the matching
+//! release asset (the Windows `.msi` installer for Windows desktop installs or
+//! the portable binary for bare CLI/Linux installs), verifies it against
+//! `SHA256SUMS` and, on Windows, Authenticode, then either launches the
+//! detached MSI upgrade or replaces the running executable with a rename pair.
+//! A leftover `.old` is removed on the next start. On Unix the same-release
+//! SHA-256 over host-allowlisted HTTPS is the whole check.
 //!
-//! The network and the signature check sit behind [`ReleaseSource`] and
-//! [`SignatureVerifier`], so the tests never touch a real release.
+//! The network, signature check, and MSI launch sit behind [`ReleaseSource`],
+//! [`SignatureVerifier`], and [`MsiLauncher`], so the tests never touch a real
+//! release or spawn `msiexec.exe`.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,10 +38,10 @@ pub const REPO: &str = "mheci/handfast";
 pub const SUMS_ASSET: &str = "SHA256SUMS";
 
 /// Largest accepted asset download.
-pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Deadline for one release request or asset download.
-pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Hosts an update may be fetched from. Every initial URL and every redirect
 /// hop is checked against this exact list before the request is sent.
@@ -113,6 +117,70 @@ pub fn current_version() -> Version {
 #[must_use]
 pub fn asset_name(target: &str) -> String {
     format!("handfast-{target}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The Windows MSI installer asset name for `version`.
+#[must_use]
+pub fn msi_asset_name(version: Version) -> String {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    format!("handfast-{version}-{arch}.msi")
+}
+
+/// Return `true` when `asset_name` is a Windows Installer `.msi` package.
+#[must_use]
+pub fn is_msi_asset(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+}
+
+/// Select the release asset for the running executable and report whether both
+/// the asset and [`SUMS_ASSET`] exist in `release`.
+///
+/// On Windows, unified or split WinUI desktop installations always target the
+/// per-user `.msi` package so `Handfast.exe`, `handfast_daemon.dll`, and the
+/// Windows App SDK stay in sync. Headless CLI installs prefer the target
+/// `.exe` asset when published and fall back to the `.msi` installer when only
+/// the MSI is attached to the release.
+///
+/// # Errors
+///
+/// Fails when `release.tag` is not a valid `vX.Y.Z` version.
+pub fn select_asset_for_release(
+    release: &Release,
+    exe: &Path,
+) -> Result<(String, bool), UpdateError> {
+    let version = release.version()?;
+    let target_asset = asset_name(env!("HANDFAST_TARGET"));
+    let has_sums = release.asset(SUMS_ASSET).is_some();
+
+    #[cfg(windows)]
+    let chosen = {
+        let layout = crate::install_layout::InstallLayout::resolve_from(exe);
+        let msi = msi_asset_name(version);
+        if layout.kind != crate::install_layout::InstallKind::Headless {
+            msi
+        } else if release.asset(&target_asset).is_some() {
+            target_asset
+        } else if release.asset(&msi).is_some() {
+            msi
+        } else {
+            target_asset
+        }
+    };
+
+    #[cfg(not(windows))]
+    let chosen = {
+        let _ = (version, exe);
+        target_asset
+    };
+
+    let available = release.asset(&chosen).is_some() && has_sums;
+    Ok((chosen, available))
 }
 
 /// One downloadable file in a release.
@@ -335,6 +403,35 @@ impl SignatureVerifier for Authenticode {
     }
 }
 
+/// Launches a verified Windows Installer (`.msi`) package.
+pub trait MsiLauncher {
+    /// Launch `msi_path` detached so Windows Installer can upgrade the
+    /// per-user Handfast installation after this process exits.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `msi_path` is invalid or the installer process cannot start.
+    fn launch(&self, msi_path: &Path) -> Result<(), UpdateError>;
+}
+
+/// The real platform MSI launcher (`msiexec.exe /i <path> /passive` on Windows).
+pub struct SystemMsiLauncher;
+
+static SYSTEM_MSI_LAUNCHER: SystemMsiLauncher = SystemMsiLauncher;
+
+impl MsiLauncher for SystemMsiLauncher {
+    fn launch(&self, msi_path: &Path) -> Result<(), UpdateError> {
+        #[cfg(windows)]
+        {
+            windows::launch_msi_installer(msi_path)
+        }
+        #[cfg(not(windows))]
+        {
+            unix::launch_msi_installer(msi_path)
+        }
+    }
+}
+
 /// The parsed `SHA256SUMS` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checksums(HashMap<String, [u8; 32]>);
@@ -468,6 +565,8 @@ pub struct Check {
     pub current: Version,
     pub latest: Version,
     pub asset: String,
+    /// Whether the release publishes both `asset` and `SHA256SUMS` for in-app install.
+    pub asset_available: bool,
 }
 
 impl Check {
@@ -496,17 +595,27 @@ impl std::fmt::Display for Check {
 pub struct Applied {
     pub version: Version,
     pub asset: String,
-    /// Whether the daemon was running and was started again.
+    /// Whether the daemon was running and was started again (or handed off to the installer).
     pub restarted: bool,
+    /// Whether an external platform installer (such as a Windows `.msi`) was launched.
+    pub installer_launched: bool,
 }
 
 impl std::fmt::Display for Applied {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "updated to {} ({})", self.version, self.asset)?;
-        if self.restarted {
-            write!(formatter, ", daemon restarted")?;
+        if self.installer_launched {
+            write!(
+                formatter,
+                "launched installer for {} ({})",
+                self.version, self.asset
+            )
+        } else {
+            write!(formatter, "updated to {} ({})", self.version, self.asset)?;
+            if self.restarted {
+                write!(formatter, ", daemon restarted")?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -515,6 +624,7 @@ pub struct Updater<'a> {
     verifier: &'a dyn SignatureVerifier,
     control: &'a dyn DaemonControl,
     service: &'a Service<'a>,
+    msi_launcher: &'a dyn MsiLauncher,
 }
 
 impl<'a> Updater<'a> {
@@ -530,7 +640,15 @@ impl<'a> Updater<'a> {
             verifier,
             control,
             service,
+            msi_launcher: &SYSTEM_MSI_LAUNCHER,
         }
+    }
+
+    /// Override the MSI launcher (for deterministic tests).
+    #[must_use]
+    pub fn with_msi_launcher(mut self, msi_launcher: &'a dyn MsiLauncher) -> Self {
+        self.msi_launcher = msi_launcher;
+        self
     }
 
     /// Read the latest release and compare it with this build.
@@ -540,20 +658,22 @@ impl<'a> Updater<'a> {
     /// Fails on a transport error or a tag that is not `vX.Y.Z`.
     pub fn check(&self) -> Result<Check, UpdateError> {
         let release = self.source.latest_release()?;
-        check_release(&release)
+        check_release(&release, self.service.exe())
     }
 
-    /// Download, verify and install the latest release over `exe`.
+    /// Download, verify and install the latest release over `exe` (or launch
+    /// the verified Windows `.msi` upgrade when targeting an MSI asset).
     ///
     /// # Errors
     ///
     /// Fails and keeps the current executable when the release is not newer,
     /// the target asset or its checksum line is missing, the checksum or the
-    /// signature does not match, the exe directory is not writable, the daemon
-    /// does not stop, or the rename fails.
+    /// signature does not match, the target directory is not writable, the
+    /// daemon does not stop, the rename fails, or the MSI installer fails to
+    /// launch.
     pub fn apply(&self, exe: &Path) -> Result<Applied, UpdateError> {
         let release = self.source.latest_release()?;
-        let check = check_release(&release)?;
+        let check = check_release(&release, exe)?;
         if !check.update_available() {
             return Err(UpdateError::NotNewer {
                 current: check.current,
@@ -567,6 +687,10 @@ impl<'a> Updater<'a> {
             .asset(SUMS_ASSET)
             .ok_or_else(|| UpdateError::MissingAsset(SUMS_ASSET.to_string()))?;
 
+        if is_msi_asset(&asset.name) {
+            return self.apply_msi(check.latest, asset, sums);
+        }
+
         let temp = temp_path(exe);
         self.prepare(asset, sums, &temp)?;
         match self.install(exe, &temp) {
@@ -574,6 +698,7 @@ impl<'a> Updater<'a> {
                 version: check.latest,
                 asset: asset.name.clone(),
                 restarted,
+                installer_launched: false,
             }),
             Err(error) => {
                 let _ = std::fs::remove_file(&temp);
@@ -582,8 +707,64 @@ impl<'a> Updater<'a> {
         }
     }
 
+    fn apply_msi(
+        &self,
+        version: Version,
+        asset: &Asset,
+        sums: &Asset,
+    ) -> Result<Applied, UpdateError> {
+        if Path::new(&asset.name).file_name() != Some(OsStr::new(&asset.name)) {
+            return Err(UpdateError::Installer(format!(
+                "refusing invalid installer filename {}",
+                asset.name
+            )));
+        }
+
+        let data_dir = self.service.data_dir();
+        let updates_dir = data_dir.join("updates");
+        crate::identity::ensure_owned_state_path(data_dir)?;
+        crate::identity::ensure_owned_state_path(&updates_dir)?;
+        std::fs::create_dir_all(&updates_dir)?;
+        crate::identity::secure_state_dir(&updates_dir)?;
+        crate::identity::ensure_owned_state_path(&updates_dir)?;
+        prune_staged_installers(&updates_dir);
+
+        let msi_path = updates_dir.join(&asset.name);
+        self.prepare(asset, sums, &msi_path)?;
+
+        let was_embedded = crate::embedded::stop(data_dir).unwrap_or(false);
+        let was_external = match self.stop_daemon() {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                let _ = std::fs::remove_file(&msi_path);
+                if was_embedded {
+                    let _ = crate::embedded::ensure_running(data_dir);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.msi_launcher.launch(&msi_path) {
+            let _ = std::fs::remove_file(&msi_path);
+            if was_embedded {
+                let _ = crate::embedded::ensure_running(data_dir);
+            } else if was_external {
+                let _ = self.service.start_or_spawn_detached(self.control);
+            }
+            return Err(error);
+        }
+
+        Ok(Applied {
+            version,
+            asset: asset.name.clone(),
+            restarted: true,
+            installer_launched: true,
+        })
+    }
+
     fn install(&self, exe: &Path, temp: &Path) -> Result<bool, UpdateError> {
-        let was_running = self.stop_daemon()?;
+        let was_embedded = crate::embedded::stop(self.service.data_dir()).unwrap_or(false);
+        let was_external = self.stop_daemon()?;
+        let was_running = was_embedded || was_external;
         replace(exe, temp)?;
         if !was_running {
             return Ok(false);
@@ -694,12 +875,47 @@ pub fn apply_latest_release(data_dir: &Path) -> Result<Applied, UpdateError> {
     updater.apply(&exe)
 }
 
-fn check_release(release: &Release) -> Result<Check, UpdateError> {
+fn check_release(release: &Release, exe: &Path) -> Result<Check, UpdateError> {
+    let latest = release.version()?;
+    let (asset, asset_available) = select_asset_for_release(release, exe)?;
     Ok(Check {
         current: current_version(),
-        latest: release.version()?,
-        asset: asset_name(env!("HANDFAST_TARGET")),
+        latest,
+        asset,
+        asset_available,
     })
+}
+
+fn prune_staged_installers(updates_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+        {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            let is_reparse = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !meta.file_type().is_symlink() && !is_reparse && meta.is_file() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn create_temp(temp: &Path) -> Result<std::fs::File, UpdateError> {
@@ -875,6 +1091,9 @@ pub enum UpdateError {
 
     #[error("the update installed but the daemon did not restart: {0}")]
     Restart(String),
+
+    #[error("failed to launch installer: {0}")]
+    Installer(String),
 
     /// The control channel failed for a reason other than a stopped daemon.
     #[error("control: {0}")]
@@ -1318,5 +1537,237 @@ mod tests {
         assert!(check_url("https://github.com\\@evil.example/asset").is_err());
         assert!(check_url("https://github.com/mheci\r\nHost: evil").is_err());
         assert!(check_url("https://github.com/mheci/handfast ").is_err());
+    }
+
+    struct RecordingMsiLauncher {
+        launched: std::sync::Mutex<Vec<PathBuf>>,
+        fail: Option<&'static str>,
+    }
+
+    impl RecordingMsiLauncher {
+        fn ok() -> Self {
+            Self {
+                launched: std::sync::Mutex::new(Vec::new()),
+                fail: None,
+            }
+        }
+
+        fn failing(message: &'static str) -> Self {
+            Self {
+                launched: std::sync::Mutex::new(Vec::new()),
+                fail: Some(message),
+            }
+        }
+    }
+
+    impl MsiLauncher for RecordingMsiLauncher {
+        fn launch(&self, msi_path: &Path) -> Result<(), UpdateError> {
+            self.launched
+                .lock()
+                .expect("lock launched")
+                .push(msi_path.to_path_buf());
+            if let Some(message) = self.fail {
+                return Err(UpdateError::Installer(message.to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn check_sets_asset_available_only_when_asset_and_sums_exist() {
+        let name = asset_name(env!("HANDFAST_TARGET"));
+        let (_directory, exe) = test_exe();
+
+        let missing_sums = fake("v99.0.0", &name, b"new", None);
+        let chk_missing = with_updater(&missing_sums, &Verifier(Ok(())), &exe, |updater| {
+            updater.check().expect("check without sums")
+        });
+        assert!(chk_missing.update_available());
+        assert!(!chk_missing.asset_available);
+
+        let complete = fake("v99.0.0", &name, b"new", Some(sums_for(&name, b"new")));
+        let chk_complete = with_updater(&complete, &Verifier(Ok(())), &exe, |updater| {
+            updater.check().expect("check with sums")
+        });
+        assert!(chk_complete.update_available());
+        assert!(chk_complete.asset_available);
+    }
+
+    #[test]
+    fn apply_msi_verifies_prunes_stale_installers_and_launches_detached() {
+        let version = Version {
+            major: 99,
+            minor: 0,
+            patch: 0,
+        };
+        let msi_name = msi_asset_name(version);
+        let payload = b"fake-msi-payload";
+        let source = fake(
+            "v99.0.0",
+            &msi_name,
+            payload,
+            Some(sums_for(&msi_name, payload)),
+        );
+        let (_directory, exe) = test_exe();
+        let data_dir = exe.parent().expect("parent");
+        let updates_dir = data_dir.join("updates");
+        std::fs::create_dir_all(&updates_dir).expect("create updates dir");
+        let stale = updates_dir.join("handfast-0.1.0-x64.msi");
+        std::fs::write(&stale, b"stale").expect("write stale msi");
+
+        let launcher = RecordingMsiLauncher::ok();
+        let commands = NoCommands;
+        let service = Service::new(
+            exe.clone(),
+            data_dir.to_path_buf(),
+            data_dir.join("handfast.log"),
+            &commands,
+        )
+        .expect("service");
+        let control = Stopped;
+        let verifier = Verifier(Ok(()));
+        let updater =
+            Updater::new(&source, &verifier, &control, &service).with_msi_launcher(&launcher);
+
+        let asset = source.release.asset(&msi_name).expect("msi asset");
+        let sums = source.release.asset(SUMS_ASSET).expect("sums asset");
+        let applied = updater
+            .apply_msi(version, asset, sums)
+            .expect("apply msi succeeds");
+
+        assert_eq!(applied.version, version);
+        assert_eq!(applied.asset, msi_name);
+        assert!(applied.installer_launched);
+        assert!(applied.restarted);
+        assert_eq!(
+            applied.to_string(),
+            format!("launched installer for 99.0.0 ({msi_name})")
+        );
+        assert!(!stale.exists(), "stale MSI should be pruned");
+
+        let launched = launcher.launched.lock().expect("lock");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0], updates_dir.join(&msi_name));
+        assert_eq!(
+            std::fs::read(&launched[0]).expect("read staged msi"),
+            payload
+        );
+    }
+
+    #[test]
+    fn apply_msi_deletes_staged_file_when_launcher_fails() {
+        let version = Version {
+            major: 99,
+            minor: 0,
+            patch: 0,
+        };
+        let msi_name = msi_asset_name(version);
+        let payload = b"fake-msi-payload";
+        let source = fake(
+            "v99.0.0",
+            &msi_name,
+            payload,
+            Some(sums_for(&msi_name, payload)),
+        );
+        let (_directory, exe) = test_exe();
+        let data_dir = exe.parent().expect("parent");
+        let launcher = RecordingMsiLauncher::failing("msiexec boom");
+        let commands = NoCommands;
+        let service = Service::new(
+            exe.clone(),
+            data_dir.to_path_buf(),
+            data_dir.join("handfast.log"),
+            &commands,
+        )
+        .expect("service");
+        let control = Stopped;
+        let verifier = Verifier(Ok(()));
+        let updater =
+            Updater::new(&source, &verifier, &control, &service).with_msi_launcher(&launcher);
+
+        let asset = source.release.asset(&msi_name).expect("msi asset");
+        let sums = source.release.asset(SUMS_ASSET).expect("sums asset");
+        let err = updater
+            .apply_msi(version, asset, sums)
+            .expect_err("launcher failure must propagate");
+        assert!(matches!(err, UpdateError::Installer(_)), "{err}");
+        assert!(
+            !data_dir.join("updates").join(&msi_name).exists(),
+            "failed launch must remove staged MSI"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unified_desktop_install_always_selects_msi_asset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("Handfast.exe");
+        std::fs::write(&exe, b"exe").expect("exe");
+        std::fs::write(dir.path().join("handfast_daemon.dll"), b"dll").expect("dll");
+        std::fs::write(dir.path().join("Microsoft.ui.xaml.dll"), b"xaml").expect("xaml");
+
+        let msi_name = msi_asset_name(Version {
+            major: 99,
+            minor: 0,
+            patch: 0,
+        });
+        let target_name = asset_name(env!("HANDFAST_TARGET"));
+        let mut source = fake(
+            "v99.0.0",
+            &msi_name,
+            b"msi",
+            Some(sums_for(&msi_name, b"msi")),
+        );
+        // Even if the release also publishes a bare CLI .exe, desktop installs MUST choose the .msi.
+        source.release.assets.push(Asset {
+            name: target_name.clone(),
+            url: url_for(&target_name),
+        });
+        source.files.insert(url_for(&target_name), b"cli".to_vec());
+
+        let launcher = RecordingMsiLauncher::ok();
+        let commands = NoCommands;
+        let service = Service::new(
+            exe.clone(),
+            dir.path().to_path_buf(),
+            dir.path().join("handfast.log"),
+            &commands,
+        )
+        .expect("service");
+        let control = Stopped;
+        let verifier = Verifier(Ok(()));
+        let updater =
+            Updater::new(&source, &verifier, &control, &service).with_msi_launcher(&launcher);
+
+        let check = updater.check().expect("check");
+        assert_eq!(check.asset, msi_name);
+        assert!(check.asset_available);
+
+        let applied = updater.apply(&exe).expect("apply");
+        assert!(applied.installer_launched);
+        assert_eq!(applied.asset, msi_name);
+        assert_eq!(launcher.launched.lock().expect("lock").len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_headless_falls_back_to_msi_when_only_msi_is_published() {
+        let (_dir, exe) = test_exe();
+        let msi_name = msi_asset_name(Version {
+            major: 99,
+            minor: 0,
+            patch: 0,
+        });
+        let source = fake(
+            "v99.0.0",
+            &msi_name,
+            b"msi",
+            Some(sums_for(&msi_name, b"msi")),
+        );
+        let check = with_updater(&source, &Verifier(Ok(())), &exe, |updater| {
+            updater.check().expect("check headless fallback")
+        });
+        assert_eq!(check.asset, msi_name);
+        assert!(check.asset_available);
     }
 }

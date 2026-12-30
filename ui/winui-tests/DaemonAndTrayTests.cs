@@ -507,6 +507,119 @@ internal static class DaemonAndTrayTests
     }
 
     // -----------------------------------------------------------------------
+    // 45. MSI Installer Handoff Quits Cleanly & Missing-Asset Guard
+    // -----------------------------------------------------------------------
+    internal static async Task TestUpdaterMsiHandoffAndMissingAssetGuardAsync()
+    {
+        var backend = new InMemoryDaemonBackend
+        {
+            UpdateCheck = new UpdateCheckInfo
+            {
+                Current = "0.5.0",
+                Latest = "0.5.1",
+                Asset = "handfast-0.5.1-x64.msi",
+                AssetAvailable = false,
+                UpdateAvailable = true,
+                Summary = "update available: 0.5.0 -> 0.5.1 (handfast-0.5.1-x64.msi)",
+            },
+            UpdateApply = new UpdateApplyInfo
+            {
+                Version = "0.5.1",
+                Asset = "handfast-0.5.1-x64.msi",
+                Restarted = true,
+                InstallerLaunched = true,
+                Summary = "launched installer for 0.5.1 (handfast-0.5.1-x64.msi)",
+            },
+        };
+        var dispatcher = new ImmediateUiDispatcher();
+        using var guard = CreateController(backend, dispatcher, out AppController ctrl);
+        ctrl.InstallerExitDelay = TimeSpan.Zero;
+        await ctrl.InitializeAsync(cliMinimized: false);
+
+        int quitCount = 0;
+        ctrl.QuitRequested += () => quitCount++;
+
+        // Missing asset blocks ApplyUpdateAsync cleanly without crashing or quitting
+        await ctrl.CheckForUpdatesAsync();
+        Assert(ctrl.LastUpdateCheck?.AssetAvailable == false, "Check records AssetAvailable=false");
+        await ctrl.ApplyUpdateAsync();
+        Assert(!string.IsNullOrWhiteSpace(ctrl.UpdateApplyError), "Missing asset sets UpdateApplyError");
+        Assert(ctrl.LastUpdateApplied is null, "Missing asset does not invoke apply");
+        AssertEqual(0, quitCount, "Missing asset does not quit");
+
+        // Re-check once asset is published -> clears stale error, apply launches MSI and requests graceful quit
+        backend.UpdateCheck = backend.UpdateCheck with { AssetAvailable = true };
+        await ctrl.CheckForUpdatesAsync();
+        Assert(ctrl.UpdateApplyError is null, "CheckForUpdatesAsync clears stale UpdateApplyError");
+        Assert(ctrl.LastUpdateCheck?.AssetAvailable == true, "Updated check records AssetAvailable=true");
+
+        await ctrl.ApplyUpdateAsync();
+        Assert(ctrl.LastUpdateApplied?.InstallerLaunched == true, "Apply records InstallerLaunched=true");
+        Assert(ctrl.InstallerHandoffPending, "MSI installer launch latches InstallerHandoffPending");
+        Assert(ctrl.IsQuitting && quitCount == 1, "MSI installer launch requests graceful quit so msiexec has no file locks");
+
+        // Verify delayed-quit window: poll stops, daemon supervision stays suppressed, and duplicate clicks are ignored.
+        var delayedBackend = new InMemoryDaemonBackend
+        {
+            SnapshotResult = RunningSnapshotWithPeers(("peer_upd_1", "Phone", true, false)),
+            UpdateCheck = new UpdateCheckInfo
+            {
+                Current = "0.5.0",
+                Latest = "0.5.1",
+                Asset = "handfast-0.5.1-x64.msi",
+                AssetAvailable = true,
+                UpdateAvailable = true,
+                Summary = "update available",
+            },
+            UpdateApply = new UpdateApplyInfo
+            {
+                Version = "0.5.1",
+                Asset = "handfast-0.5.1-x64.msi",
+                Restarted = true,
+                InstallerLaunched = true,
+                Summary = "launched installer",
+            },
+        };
+        var delayedDispatcher = new ImmediateUiDispatcher();
+        using var delayedGuard = CreateController(delayedBackend, delayedDispatcher, out AppController delayedCtrl);
+        delayedCtrl.InstallerExitDelay = TimeSpan.FromMilliseconds(80);
+        await delayedCtrl.InitializeAsync(cliMinimized: false);
+
+        int delayedQuits = 0;
+        delayedCtrl.QuitRequested += () => delayedQuits++;
+
+        await delayedCtrl.CheckForUpdatesAsync();
+        await delayedCtrl.ApplyUpdateAsync();
+        Assert(delayedCtrl.InstallerHandoffPending, "InstallerHandoffPending is active during delayed exit window");
+        Assert(!delayedDispatcher.Timers[0].IsRunning, "Poll timer stops immediately on MSI handoff");
+
+        // A stopped snapshot during handoff MUST NOT trigger daemon auto-restart supervision
+        int startsBefore = delayedBackend.StartDaemonCalls;
+        delayedBackend.SnapshotResult = new GuiSnapshotResult { DaemonState = "stopped" };
+        await delayedCtrl.RefreshSnapshotAsync(forceFull: true);
+        AssertEqual(startsBefore, delayedBackend.StartDaemonCalls, "Supervision suppressed while InstallerHandoffPending");
+
+        // Close-to-tray check treats InstallerHandoffPending as real exit so WixCloseApplications is not hidden to tray
+        Assert(
+            !FormattingHelpers.ShouldInterceptCloseToTray(
+                delayedCtrl.Prefs.CloseToTray,
+                delayedCtrl.TraySupported,
+                delayedCtrl.IsQuitting || delayedCtrl.InstallerHandoffPending),
+            "WM_CLOSE during MSI handoff must close instead of hiding to tray");
+
+        // Duplicate Check/Apply calls during handoff window are no-ops
+        await delayedCtrl.CheckForUpdatesAsync();
+        await delayedCtrl.ApplyUpdateAsync();
+
+        for (int i = 0; i < 40 && delayedQuits == 0; i++)
+        {
+            await Task.Delay(10);
+        }
+        AssertEqual(1, delayedQuits, "Delayed MSI handoff fires RequestQuit cleanly");
+        Assert(delayedCtrl.IsQuitting, "Controller enters IsQuitting after delay");
+    }
+
+    // -----------------------------------------------------------------------
     // 39. Zero-XAML --minimized Deferred Window Lifecycle
     // -----------------------------------------------------------------------
     internal static async Task TestMinimizedDeferredWindowLifecycleAsync()

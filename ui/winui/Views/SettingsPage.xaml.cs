@@ -498,12 +498,32 @@ public sealed partial class SettingsPage : Page
         }
     }
 
+    private static string? AssemblyVersionFallback()
+    {
+        Version? v = typeof(SettingsPage).Assembly.GetName().Version;
+        if (v is null)
+        {
+            return null;
+        }
+        int build = Math.Max(0, v.Build);
+        return (v.Major == 0 && v.Minor == 0 && build == 0)
+            ? null
+            : $"{v.Major}.{v.Minor}.{build}";
+    }
+
     private void RenderUpdaterCard(GuiSnapshot? snap)
     {
-        string ver = !string.IsNullOrWhiteSpace(snap?.Status.Version) ? snap.Status.Version : "0.4.1";
-        InstalledVersionPill.Text = $"Installed v{ver}";
+        string? ver = !string.IsNullOrWhiteSpace(snap?.Status.Version)
+            ? snap.Status.Version
+            : (!string.IsNullOrWhiteSpace(_controller.LastUpdateCheck?.Current)
+                ? _controller.LastUpdateCheck.Current
+                : AssemblyVersionFallback());
+        InstalledVersionPill.Text = !string.IsNullOrWhiteSpace(ver)
+            ? $"Installed v{ver}"
+            : "Installed";
 
-        CheckUpdatesBtn.IsEnabled = !_controller.CheckingUpdates;
+        bool handoff = _controller.InstallerHandoffPending || _controller.IsQuitting;
+        CheckUpdatesBtn.IsEnabled = !_controller.CheckingUpdates && !_controller.ApplyingUpdate && !handoff;
         CheckUpdatesBtn.Content = _controller.CheckingUpdates ? "Checking..." : "Check for Updates";
 
         if (_controller.LastUpdateCheck is { } check)
@@ -514,10 +534,23 @@ public sealed partial class SettingsPage : Page
                 UpdateCheckStatusPill.Text = $"Update available: v{check.Latest}";
                 UpdateCheckStatusPill.Tone = StatusTone.Warning;
                 ApplyUpdateBtn.Visibility = Visibility.Visible;
-                ApplyUpdateBtn.IsEnabled = !_controller.ApplyingUpdate;
-                ApplyUpdateBtn.Content = _controller.ApplyingUpdate
-                    ? "Downloading & Verifying..."
-                    : "Download, Verify & Install Update";
+                if (check.AssetAvailable)
+                {
+                    ApplyUpdateBtn.IsEnabled = !_controller.ApplyingUpdate && !_controller.CheckingUpdates && !handoff;
+                    bool isMsi = check.Asset.EndsWith(".msi", StringComparison.OrdinalIgnoreCase);
+                    ApplyUpdateBtn.Content = handoff
+                        ? "Launching Installer..."
+                        : (_controller.ApplyingUpdate
+                            ? "Downloading & Verifying..."
+                            : (isMsi
+                                ? $"Download & Install v{check.Latest}"
+                                : "Download, Verify & Install Update"));
+                }
+                else
+                {
+                    ApplyUpdateBtn.IsEnabled = false;
+                    ApplyUpdateBtn.Content = "Automatic Update Unavailable";
+                }
             }
             else
             {
@@ -540,7 +573,9 @@ public sealed partial class SettingsPage : Page
         }
         else if (_controller.LastUpdateApplied is { } applied)
         {
-            UpdaterResultText.Text = $"Installed: {applied.Summary}";
+            UpdaterResultText.Text = applied.InstallerLaunched
+                ? $"Launching installer for v{applied.Version} ({applied.Asset}). Handfast will close and restart automatically."
+                : $"Installed: {applied.Summary}";
             UpdaterResultText.Foreground = SemanticPalette.SuccessBrush(ActualTheme);
             UpdaterResultText.Visibility = Visibility.Visible;
         }
@@ -548,6 +583,13 @@ public sealed partial class SettingsPage : Page
         {
             UpdaterResultText.Text = _controller.UpdateCheckError;
             UpdaterResultText.Foreground = SemanticPalette.CriticalBrush(ActualTheme);
+            UpdaterResultText.Visibility = Visibility.Visible;
+        }
+        else if (_controller.LastUpdateCheck is { UpdateAvailable: true, AssetAvailable: false } missing)
+        {
+            UpdaterResultText.Text = $"Release v{missing.Latest} does not include {missing.Asset} for automatic install. Download it from GitHub Releases.";
+            UpdaterResultText.Foreground = SemanticPalette.Brush(
+                SemanticPalette.Resolve(StatusTone.Warning, ActualTheme).Foreground);
             UpdaterResultText.Visibility = Visibility.Visible;
         }
         else

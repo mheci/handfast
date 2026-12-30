@@ -11,3 +11,11 @@ use super::UpdateError;
 pub(super) fn verify(_path: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
+
+/// Launching a Windows MSI installer is unsupported on Unix.
+pub(super) fn launch_msi_installer(msi_path: &Path) -> Result<(), UpdateError> {
+    Err(UpdateError::Installer(format!(
+        "MSI installation is only supported on Windows ({})",
+        msi_path.display()
+    )))
+}

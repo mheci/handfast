@@ -53,6 +53,7 @@ public static class Program
             Run("TitleBarPalette Light/Dark/System/High-Contrast caption button contrast", FormattingAndUiTests.TestTitleBarPaletteLightDarkAndHighContrast);
             await RunAsync("Default daemon supervision keeps daemon running unless explicitly stopped", DaemonAndTrayTests.TestDefaultDaemonSupervisionAndExplicitStopAsync);
             await RunAsync("Toast sanitization strips CLI dumps, XAML internals, paths, and enforces concise single-line feedback", FormattingAndUiTests.TestToastSanitizationAndFriendlyFeedbackAsync);
+            await RunAsync("MSI installer handoff requests graceful quit and missing-asset guard blocks broken apply", DaemonAndTrayTests.TestUpdaterMsiHandoffAndMissingAssetGuardAsync);
 
             Console.WriteLine($"PASS: {_passed} WinUI 3 headless interface test suites succeeded.");
 
