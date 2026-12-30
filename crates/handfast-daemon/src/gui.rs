@@ -1986,6 +1986,21 @@ mod tests {
         DeviceId::new("0123456789abcdef0123456789abcdef").expect("a valid device id")
     }
 
+    #[cfg(unix)]
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(unix)]
+    struct UnsetXdgGuard(Option<std::ffi::OsString>);
+
+    #[cfg(unix)]
+    impl Drop for UnsetXdgGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.0 {
+                std::env::set_var("XDG_RUNTIME_DIR", prev);
+            }
+        }
+    }
+
     fn make_test_app(
         data_dir: PathBuf,
         commands: Sender<WorkerCommand>,
@@ -2268,10 +2283,11 @@ mod tests {
         use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
         #[cfg(unix)]
-        let (_env, _runtime) = {
-            let env = crate::embedded::XDG_TEST_LOCK.lock().await;
-            let runtime = crate::embedded::XdgRuntimeGuard::new().expect("temp xdg runtime dir");
-            (env, runtime)
+        let (_env, _xdg_guard) = {
+            let env = ENV_LOCK.lock().await;
+            let prev = std::env::var_os("XDG_RUNTIME_DIR");
+            std::env::remove_var("XDG_RUNTIME_DIR");
+            (env, UnsetXdgGuard(prev))
         };
         let data_dir = tempfile::tempdir().expect("a temp data dir");
         let snap_dir = data_dir.path().to_path_buf();

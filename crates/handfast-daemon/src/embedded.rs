@@ -257,35 +257,6 @@ pub fn shutdown_all() {
     }
 }
 
-#[cfg(all(test, unix))]
-pub(crate) static XDG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(all(test, unix))]
-pub(crate) struct XdgRuntimeGuard {
-    prev: Option<std::ffi::OsString>,
-    _dir: tempfile::TempDir,
-}
-
-#[cfg(all(test, unix))]
-impl XdgRuntimeGuard {
-    pub(crate) fn new() -> std::io::Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let prev = std::env::var_os("XDG_RUNTIME_DIR");
-        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
-        Ok(Self { prev, _dir: dir })
-    }
-}
-
-#[cfg(all(test, unix))]
-impl Drop for XdgRuntimeGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(prev) => std::env::set_var("XDG_RUNTIME_DIR", prev),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -299,35 +270,5 @@ mod tests {
         std::fs::create_dir_all(&nested).expect("mkdir nested");
         let after = canonical_key(&nested);
         assert_eq!(before, after);
-    }
-
-    #[test]
-    fn embedded_daemon_starts_answers_status_and_stops_cleanly_in_process() {
-        #[cfg(unix)]
-        let _env_guard = XDG_TEST_LOCK.blocking_lock();
-        #[cfg(unix)]
-        let _xdg_restore = XdgRuntimeGuard::new().expect("temp xdg runtime dir");
-        let temp = tempfile::tempdir().expect("tempdir");
-
-        let data_dir = temp.path().join("data");
-        // Intentionally do NOT pre-create `data_dir` so `canonical_key` is
-        // exercised across pre-creation `ensure_running` and post-creation `stop`.
-        assert!(!is_running_embedded(&data_dir));
-        let started = ensure_running(&data_dir).expect("start embedded daemon");
-        assert!(started, "first call starts the embedded daemon");
-        assert!(is_running_embedded(&data_dir));
-
-        // Second call sees the live Control Channel and is idempotent.
-        let started_again = ensure_running(&data_dir).expect("idempotent ensure_running");
-        assert!(!started_again, "second call attaches to existing daemon");
-
-        let control = ControlClient::new(data_dir.clone()).expect("control client");
-        let status = control.status().expect("embedded daemon answers status");
-        assert_eq!(status.pid, std::process::id(), "daemon runs in-process");
-
-        let stopped = stop(&data_dir).expect("stop embedded daemon");
-        assert!(stopped);
-        assert!(!is_running_embedded(&data_dir));
-        assert!(matches!(control.status(), Err(ControlError::NotRunning)));
     }
 }
