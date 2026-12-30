@@ -15,8 +15,11 @@ pub mod traits;
 #[cfg(windows)]
 pub mod winacl;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -32,8 +35,8 @@ pub use model::{
     PointerAction, PointerButton, PointerEvent, Urgency, VirtualDisplay, VolumeState,
 };
 pub use traits::{
-    AudioSink, Battery, BatteryStatus, Clipboard, Contacts, Display, Input, Lock, Media, Notifier,
-    Presenter, Screensaver, Shell, Telephony, Volume,
+    AudioSink, Battery, BatteryStatus, Clipboard, ClipboardSnapshot, Contacts, Display, Input,
+    Lock, Media, Notifier, Presenter, Screensaver, Shell, Telephony, Volume,
 };
 
 /// Presence of desktop adapters on the current host.
@@ -90,20 +93,124 @@ impl std::fmt::Debug for DesktopOptions {
     }
 }
 
+/// Maximum number of recent `(sequence, timestamp_ms)` OS clipboard change
+/// records retained by [`DesktopChangeWatch`].
+const MAX_CLIPBOARD_CHANGE_RECORDS: usize = 16;
+
+type ReregisterCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Event-driven signal emitted by native OS desktop listeners (such as Win32
 /// `WM_CLIPBOARDUPDATE` and `WM_POWERBROADCAST`) whenever polled desktop state
 /// changes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DesktopChangeWatch {
     tx: Arc<watch::Sender<u64>>,
+    active: Arc<AtomicBool>,
+    clipboard_changes: Arc<Mutex<VecDeque<(u64, i64)>>>,
+    reregister: Arc<Mutex<Option<ReregisterCallback>>>,
+}
+
+impl std::fmt::Debug for DesktopChangeWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopChangeWatch")
+            .field("active", &self.is_active())
+            .finish()
+    }
 }
 
 impl DesktopChangeWatch {
-    /// Create a fresh desktop change watch initialized at sequence `0`.
+    /// Create a fresh active desktop change watch initialized at sequence `0`.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_active(true)
+    }
+
+    /// Create a desktop change watch with an explicit initial liveness flag.
+    #[must_use]
+    pub fn with_active(active: bool) -> Self {
         let (tx, _rx) = watch::channel(0u64);
-        Self { tx: Arc::new(tx) }
+        Self {
+            tx: Arc::new(tx),
+            active: Arc::new(AtomicBool::new(active)),
+            clipboard_changes: Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_CLIPBOARD_CHANGE_RECORDS,
+            ))),
+            reregister: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Register a self-healing callback invoked when a fallback poll detects
+    /// an OS clipboard change that the push listener missed.
+    pub fn set_reregister_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self
+            .reregister
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(cb);
+    }
+
+    /// Ask the backing OS event listener to re-verify/re-register its
+    /// clipboard notification hook (for example after Explorer restart or
+    /// desktop switch).
+    pub fn request_reregister(&self) {
+        let cb = self
+            .reregister
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Whether the backing OS event listener is alive and registered to push
+    /// clipboard change notifications.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Update whether the backing OS event listener is actively pushing events.
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    /// Record the wall-clock Unix-millisecond timestamp at which the OS
+    /// clipboard changed to `sequence`.
+    pub fn record_clipboard_change(&self, sequence: u64, timestamp_ms: i64) {
+        if sequence == 0 || timestamp_ms <= 0 {
+            return;
+        }
+        let mut guard = self
+            .clipboard_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, existing_ts)) = guard.iter_mut().find(|(seq, _)| *seq == sequence) {
+            *existing_ts = timestamp_ms;
+            return;
+        }
+        if guard.len() >= MAX_CLIPBOARD_CHANGE_RECORDS {
+            guard.pop_front();
+        }
+        guard.push_back((sequence, timestamp_ms));
+    }
+
+    /// Look up the wall-clock Unix-millisecond timestamp recorded when the OS
+    /// clipboard transitioned to `sequence`, if observed by this watch.
+    #[must_use]
+    pub fn clipboard_change_timestamp(&self, sequence: u64) -> Option<i64> {
+        if sequence == 0 {
+            return None;
+        }
+        let guard = self
+            .clipboard_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq == sequence)
+            .map(|(_, ts)| *ts)
     }
 
     /// Notify every subscribed session that desktop state (clipboard or power)
@@ -124,6 +231,245 @@ impl DesktopChangeWatch {
 impl Default for DesktopChangeWatch {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Provenance of the most recently observed or applied host clipboard text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ClipboardOrigin {
+    /// Text was already on the clipboard before Handfast observed a change.
+    #[default]
+    Unknown,
+    /// Text was copied locally on this host.
+    Local,
+    /// Text was applied from an inbound clipboard sync packet from `device_id`.
+    Remote {
+        /// Peer device ID that originated the clipboard content.
+        device_id: String,
+    },
+    /// Text was applied from an inbound `kdeconnect.share.request { text }`
+    /// packet from `device_id`.
+    ShareText {
+        /// Peer device ID that shared the text.
+        device_id: String,
+    },
+}
+
+/// Host-wide clipboard provenance snapshot tracked across sessions and
+/// reconnects.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardState {
+    /// Last known clipboard text on this host.
+    pub text: Option<String>,
+    /// OS clipboard sequence token associated with `text`, when supported.
+    pub sequence: Option<u64>,
+    /// True Unix-millisecond modification timestamp of `text`, or `0` if the
+    /// copy time is unknown.
+    pub updated_at_ms: i64,
+    /// Provenance of `text`.
+    pub origin: ClipboardOrigin,
+}
+
+/// Grace window after a programmatic remote/share clipboard write during which
+/// an OS sequence bump with identical text (for example Windows 11
+/// `CloseClipboard` format synthesis or `ClipboardSvc` Clipboard History) is
+/// treated as part of that write rather than a fresh local user re-copy.
+const POST_WRITE_SYNTHESIS_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct CoordinatorInner {
+    state: ClipboardState,
+    last_programmatic_write_at: Option<Instant>,
+}
+
+/// Host-wide clipboard state coordinator shared across all device sessions and
+/// plugins on one [`Desktop`].
+///
+/// Tracks true modification timestamps (never forging `now()` for stale
+/// clipboard contents on reconnect) and records provenance for remote clipboard
+/// writes and `SharePlugin` text writes so peers never receive echo storms.
+#[derive(Clone, Debug, Default)]
+pub struct ClipboardCoordinator {
+    inner: Arc<Mutex<CoordinatorInner>>,
+}
+
+impl ClipboardCoordinator {
+    /// Create an empty coordinator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read a clone of the current tracked clipboard state.
+    #[must_use]
+    pub fn snapshot(&self) -> ClipboardState {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state
+            .clone()
+    }
+
+    /// Record an inbound clipboard sync write applied from `device_id`.
+    pub fn record_remote_write(
+        &self,
+        device_id: &str,
+        text: String,
+        sequence: Option<u64>,
+        timestamp_ms: i64,
+    ) {
+        self.record_remote_write_at(device_id, text, sequence, timestamp_ms, Instant::now());
+    }
+
+    fn record_remote_write_at(
+        &self,
+        device_id: &str,
+        text: String,
+        sequence: Option<u64>,
+        timestamp_ms: i64,
+        at: Instant,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state.text = Some(text);
+        inner.state.sequence = sequence;
+        inner.state.updated_at_ms = timestamp_ms.max(0);
+        inner.state.origin = ClipboardOrigin::Remote {
+            device_id: device_id.to_string(),
+        };
+        inner.last_programmatic_write_at = Some(at);
+    }
+
+    /// Record a `SharePlugin` text write applied from `device_id` so the
+    /// clipboard plugin does not immediately echo the shared text back to the
+    /// sender.
+    pub fn record_share_write(
+        &self,
+        device_id: &str,
+        text: String,
+        sequence: Option<u64>,
+        timestamp_ms: i64,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.state.text = Some(text);
+        inner.state.sequence = sequence;
+        inner.state.updated_at_ms = timestamp_ms.max(0);
+        inner.state.origin = ClipboardOrigin::ShareText {
+            device_id: device_id.to_string(),
+        };
+        inner.last_programmatic_write_at = Some(Instant::now());
+    }
+
+    /// Reconcile a freshly read OS [`ClipboardSnapshot`] against tracked state
+    /// and return the resulting [`ClipboardState`].
+    ///
+    /// When `initial_probe` is `true` and the clipboard already held text with
+    /// no recorded OS change timestamp, `updated_at_ms` stays `0` so
+    /// `kdeconnect.clipboard.connect` does not stomp a newer peer clipboard.
+    pub fn observe_read(
+        &self,
+        snapshot: &ClipboardSnapshot,
+        os_change_ts_ms: Option<i64>,
+        now_ms: Option<i64>,
+        initial_probe: bool,
+    ) -> ClipboardState {
+        self.observe_read_at(
+            snapshot,
+            os_change_ts_ms,
+            now_ms,
+            initial_probe,
+            Instant::now(),
+        )
+    }
+
+    fn observe_read_at(
+        &self,
+        snapshot: &ClipboardSnapshot,
+        os_change_ts_ms: Option<i64>,
+        now_ms: Option<i64>,
+        initial_probe: bool,
+        at: Instant,
+    ) -> ClipboardState {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = snapshot.text.as_deref().filter(|t| !t.is_empty());
+        let Some(text) = text else {
+            inner.state.text = None;
+            inner.state.sequence = snapshot.sequence;
+            inner.state.updated_at_ms = 0;
+            inner.state.origin = ClipboardOrigin::Unknown;
+            inner.last_programmatic_write_at = None;
+            return inner.state.clone();
+        };
+
+        let same_text = inner.state.text.as_deref() == Some(text);
+        let sequence_advanced = match (inner.state.sequence, snapshot.sequence) {
+            (Some(prev), Some(curr)) => curr != prev,
+            _ => false,
+        };
+
+        if same_text && !sequence_advanced {
+            if inner.state.sequence.is_none() && snapshot.sequence.is_some() {
+                inner.state.sequence = snapshot.sequence;
+            }
+            if inner.state.updated_at_ms == 0 {
+                if let Some(ts) = os_change_ts_ms.filter(|&ts| ts > 0) {
+                    inner.state.updated_at_ms = ts;
+                    if matches!(inner.state.origin, ClipboardOrigin::Unknown) {
+                        inner.state.origin = ClipboardOrigin::Local;
+                    }
+                }
+            }
+            return inner.state.clone();
+        }
+
+        // On Windows 11, `CloseClipboard()` format synthesis and `ClipboardSvc`
+        // (Clipboard History) frequently advance `GetClipboardSequenceNumber()`
+        // milliseconds after our own remote/share write while the text stays
+        // identical. Adopt the post-synthesis sequence and preserve peer
+        // provenance so `ClipboardPlugin` does not echo the text back.
+        if same_text
+            && sequence_advanced
+            && matches!(
+                inner.state.origin,
+                ClipboardOrigin::Remote { .. } | ClipboardOrigin::ShareText { .. }
+            )
+            && inner.last_programmatic_write_at.is_some_and(|written_at| {
+                at.saturating_duration_since(written_at) < POST_WRITE_SYNTHESIS_GRACE
+            })
+        {
+            inner.state.sequence = snapshot.sequence;
+            return inner.state.clone();
+        }
+
+        // Either the text changed or the OS sequence number advanced (meaning
+        // the user explicitly re-copied the same text).
+        let is_unobserved_preexisting = initial_probe
+            && inner.state.text.is_none()
+            && inner.state.sequence.is_none()
+            && os_change_ts_ms.is_none();
+
+        inner.state.text = Some(text.to_string());
+        inner.state.sequence = snapshot.sequence;
+        inner.last_programmatic_write_at = None;
+        if is_unobserved_preexisting {
+            inner.state.updated_at_ms = 0;
+            inner.state.origin = ClipboardOrigin::Unknown;
+        } else {
+            inner.state.updated_at_ms = os_change_ts_ms
+                .filter(|&ts| ts > 0)
+                .or_else(|| now_ms.filter(|&ts| ts > 0))
+                .unwrap_or(0);
+            inner.state.origin = ClipboardOrigin::Local;
+        }
+        inner.state.clone()
     }
 }
 
@@ -161,6 +507,8 @@ pub struct Desktop {
     /// Optional OS-level push notifier waking sessions immediately on clipboard
     /// or power changes so idle polling timers can back off.
     pub change_watch: Option<DesktopChangeWatch>,
+    /// Shared host-wide clipboard provenance and modification-time tracker.
+    pub clipboard_coordinator: ClipboardCoordinator,
 }
 
 impl std::fmt::Debug for Desktop {
@@ -308,6 +656,32 @@ impl Desktop {
         self.change_watch
             .as_ref()
             .map(DesktopChangeWatch::subscribe)
+    }
+
+    /// Whether an OS-pushed desktop change listener is installed and actively
+    /// delivering clipboard notifications right now.
+    #[must_use]
+    pub fn has_active_change_watch(&self) -> bool {
+        self.change_watch
+            .as_ref()
+            .is_some_and(DesktopChangeWatch::is_active)
+    }
+
+    /// Look up the Unix-millisecond timestamp recorded by the OS change watch
+    /// when the clipboard transitioned to `sequence`, if available.
+    #[must_use]
+    pub fn clipboard_change_timestamp(&self, sequence: u64) -> Option<i64> {
+        self.change_watch
+            .as_ref()
+            .and_then(|watch| watch.clipboard_change_timestamp(sequence))
+    }
+
+    /// Ask the OS change watch to re-register its clipboard listener when a
+    /// fallback poll observes an un-notified OS sequence advance.
+    pub fn request_change_watch_reregister(&self) {
+        if let Some(watch) = &self.change_watch {
+            watch.request_reregister();
+        }
     }
 
     /// Report which adapters are present.
@@ -466,5 +840,124 @@ mod tests {
         });
         assert!(desktop.capabilities().files);
         assert!(desktop.capabilities().contacts);
+    }
+
+    #[test]
+    fn desktop_change_watch_tracks_liveness_timestamps_and_reregister() {
+        let watch = DesktopChangeWatch::with_active(false);
+        assert!(!watch.is_active());
+        watch.set_active(true);
+        assert!(watch.is_active());
+
+        // Zero sequence or non-positive timestamp is ignored.
+        watch.record_clipboard_change(0, 1_000);
+        watch.record_clipboard_change(5, 0);
+        assert_eq!(watch.clipboard_change_timestamp(0), None);
+        assert_eq!(watch.clipboard_change_timestamp(5), None);
+
+        // Ring retains recent sequences and evicts oldest beyond cap.
+        for seq in 1..=20u64 {
+            watch.record_clipboard_change(seq, (seq as i64) * 1_000);
+        }
+        assert_eq!(watch.clipboard_change_timestamp(1), None);
+        assert_eq!(watch.clipboard_change_timestamp(20), Some(20_000));
+
+        let reregisters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&reregisters);
+        watch.set_reregister_callback(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        watch.request_reregister();
+        assert_eq!(reregisters.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn clipboard_coordinator_tracks_true_timestamps_and_provenance() {
+        let coord = ClipboardCoordinator::new();
+
+        // Pre-existing startup text with no OS timestamp stays at 0 (Unknown).
+        let startup = coord.observe_read(
+            &ClipboardSnapshot {
+                text: Some("old-startup".to_string()),
+                sequence: Some(10),
+            },
+            None,
+            Some(999_000),
+            true,
+        );
+        assert_eq!(startup.updated_at_ms, 0);
+        assert_eq!(startup.origin, ClipboardOrigin::Unknown);
+
+        // Remote write records peer provenance.
+        let t0 = Instant::now();
+        coord.record_remote_write_at("peer-a", "from-phone".to_string(), Some(11), 500_000, t0);
+        let unchanged = coord.observe_read_at(
+            &ClipboardSnapshot {
+                text: Some("from-phone".to_string()),
+                sequence: Some(11),
+            },
+            None,
+            Some(501_000),
+            false,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(
+            unchanged.origin,
+            ClipboardOrigin::Remote {
+                device_id: "peer-a".to_string()
+            }
+        );
+        assert_eq!(unchanged.updated_at_ms, 500_000);
+
+        // Immediate OS sequence bump with identical text (e.g. Windows 11
+        // CloseClipboard / ClipboardSvc format synthesis) preserves peer
+        // provenance and adopts the new sequence instead of echoing back.
+        let synthesized = coord.observe_read_at(
+            &ClipboardSnapshot {
+                text: Some("from-phone".to_string()),
+                sequence: Some(12),
+            },
+            Some(500_010),
+            Some(500_010),
+            false,
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(
+            synthesized.origin,
+            ClipboardOrigin::Remote {
+                device_id: "peer-a".to_string()
+            }
+        );
+        assert_eq!(synthesized.sequence, Some(12));
+        assert_eq!(synthesized.updated_at_ms, 500_000);
+
+        // Re-copying the exact same text locally after the synthesis grace
+        // window advances OS sequence -> Local!
+        let recopied = coord.observe_read_at(
+            &ClipboardSnapshot {
+                text: Some("from-phone".to_string()),
+                sequence: Some(13),
+            },
+            Some(503_000),
+            Some(503_500),
+            false,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(recopied.origin, ClipboardOrigin::Local);
+        assert_eq!(recopied.updated_at_ms, 503_000);
+
+        // Clearing clipboard resets provenance and timestamp.
+        let cleared = coord.observe_read(
+            &ClipboardSnapshot {
+                text: None,
+                sequence: Some(14),
+            },
+            None,
+            Some(504_000),
+            false,
+        );
+        assert_eq!(cleared.text, None);
+        assert_eq!(cleared.updated_at_ms, 0);
+        assert_eq!(cleared.origin, ClipboardOrigin::Unknown);
     }
 }

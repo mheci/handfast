@@ -967,6 +967,94 @@ async fn outbound_backoff_resets_after_a_successful_handshake() {
 }
 
 #[tokio::test]
+async fn paired_peer_rediscovery_on_new_port_replaces_stale_link() {
+    let config = peer(PEER_ID);
+    let peer_id = device_id(PEER_ID);
+    let pin = Fingerprint::of_certificate(config.cert_der());
+    let mut trust = TrustTable::default();
+    trust.set(peer_id.clone(), pin);
+
+    let mut harness = start(
+        LOCAL_ID,
+        trust,
+        LinkLimits::default(),
+        Duration::from_millis(100),
+    )
+    .await;
+
+    // 1. Initial paired link connects (simulating phone before crash/force-stop).
+    let mut stale_link = dial(harness.address, LOCAL_ID, &config)
+        .await
+        .expect("initial paired dial succeeds");
+    assert!(expect_connected(&mut harness.events).await);
+
+    // 2. Phone restarts and binds a new listener (without sending TCP FIN on
+    // the half-open old socket) and sends a UDP discovery announcement.
+    let new_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind restarted phone listener");
+    let new_addr = new_listener.local_addr().expect("read restarted addr");
+    let server = tokio::spawn(async move { accept(&new_listener, &config).await });
+
+    harness.handle.consider_peer(peer_id.clone(), new_addr);
+
+    let _replacement = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("manager probes replacement link on paired rediscovery")
+        .expect("accept task joins")
+        .expect("replacement TLS handshake succeeds");
+
+    let (disconnected, reason) = expect_disconnected(&mut harness.events).await;
+    assert_eq!(disconnected, peer_id);
+    assert_eq!(reason, "replaced");
+    assert!(expect_connected(&mut harness.events).await);
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), stale_link.recv())
+        .await
+        .expect("old half-open socket is closed after replacement");
+    assert!(matches!(closed, Ok(None) | Err(_)));
+
+    harness.handle.shutdown();
+    let _ = harness.task.await;
+}
+
+#[tokio::test]
+async fn paired_peer_bypasses_short_inbound_rate_limit_on_rapid_relaunch() {
+    let config = peer(PEER_ID);
+    let peer_id = device_id(PEER_ID);
+    let pin = Fingerprint::of_certificate(config.cert_der());
+    let mut trust = TrustTable::default();
+    trust.set(peer_id.clone(), pin);
+
+    let mut harness = start(
+        LOCAL_ID,
+        trust,
+        LinkLimits {
+            per_ip_interval: Duration::from_secs(30),
+            ..LinkLimits::default()
+        },
+        Duration::from_millis(100),
+    )
+    .await;
+
+    let first = dial(harness.address, LOCAL_ID, &config)
+        .await
+        .expect("first paired dial succeeds");
+    assert!(expect_connected(&mut harness.events).await);
+    drop(first);
+    expect_disconnected(&mut harness.events).await;
+
+    // Immediate relaunch well inside the 30s unpaired rate window must succeed.
+    let _second = dial(harness.address, LOCAL_ID, &config)
+        .await
+        .expect("paired peer reconnects immediately without rate-limit rejection");
+    assert!(expect_connected(&mut harness.events).await);
+
+    harness.handle.shutdown();
+    let _ = harness.task.await;
+}
+
+#[tokio::test]
 async fn set_trust_opens_the_gate_and_none_closes_the_link() {
     let mut harness = start(
         LOCAL_ID,

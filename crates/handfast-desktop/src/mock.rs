@@ -1,7 +1,7 @@
 //! In-memory desktop backend for contract tests.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,10 +13,10 @@ use crate::model::{
     VirtualDisplay, VolumeState,
 };
 use crate::traits::{
-    AudioSink, Battery, BatteryStatus, Clipboard, Contacts, Display, Input, Lock, Media, Notifier,
-    Presenter, Screensaver, Shell, Telephony, Volume,
+    AudioSink, Battery, BatteryStatus, Clipboard, ClipboardSnapshot, Contacts, Display, Input,
+    Lock, Media, Notifier, Presenter, Screensaver, Shell, Telephony, Volume,
 };
-use crate::Desktop;
+use crate::{ClipboardCoordinator, Desktop};
 
 /// Recorded synthetic input.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +62,7 @@ impl Lock for MockLock {
 #[derive(Default)]
 struct MockState {
     clipboard: Mutex<Option<String>>,
+    clipboard_seq: AtomicU64,
     notifications: Mutex<Vec<Notification>>,
     volume: Mutex<VolumeState>,
     input: Mutex<Vec<InputEvent>>,
@@ -107,6 +108,7 @@ impl MockDesktop {
             contacts: Some(Arc::clone(&backend) as Arc<dyn Contacts>),
             display: Some(Arc::clone(&backend) as Arc<dyn Display>),
             change_watch: None,
+            clipboard_coordinator: ClipboardCoordinator::new(),
         };
         Self {
             state,
@@ -172,6 +174,18 @@ impl MockDesktop {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Replace the mock clipboard directly and return the new monotonic
+    /// sequence token.
+    pub fn set_clipboard(&self, text: Option<&str>) -> u64 {
+        let mut guard = self
+            .state
+            .clipboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = text.map(str::to_string);
+        self.state.clipboard_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Notifications delivered so far.
@@ -317,6 +331,21 @@ impl MockBackend {
 
 #[async_trait]
 impl Clipboard for MockBackend {
+    fn sequence(&self) -> Option<u64> {
+        let seq = self.0.clipboard_seq.load(Ordering::Acquire);
+        (seq != 0).then_some(seq)
+    }
+
+    fn try_read_snapshot(&self) -> Option<Result<ClipboardSnapshot>> {
+        Some(self.lock(&self.0.clipboard).map(|g| {
+            let seq = self.0.clipboard_seq.load(Ordering::Acquire);
+            ClipboardSnapshot {
+                text: g.clone(),
+                sequence: (seq != 0).then_some(seq),
+            }
+        }))
+    }
+
     fn try_read_text(&self) -> Option<Result<Option<String>>> {
         Some(self.lock(&self.0.clipboard).map(|g| g.clone()))
     }
@@ -325,9 +354,26 @@ impl Clipboard for MockBackend {
         Ok(self.lock(&self.0.clipboard)?.clone())
     }
 
+    async fn read_snapshot(&self) -> Result<ClipboardSnapshot> {
+        let guard = self.lock(&self.0.clipboard)?;
+        let seq = self.0.clipboard_seq.load(Ordering::Acquire);
+        Ok(ClipboardSnapshot {
+            text: guard.clone(),
+            sequence: (seq != 0).then_some(seq),
+        })
+    }
+
     async fn write_text(&self, text: &str) -> Result<()> {
         *self.lock(&self.0.clipboard)? = Some(text.to_string());
+        self.0.clipboard_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    async fn write_text_snapshot(&self, text: &str) -> Result<Option<u64>> {
+        let mut guard = self.lock(&self.0.clipboard)?;
+        *guard = Some(text.to_string());
+        let seq = self.0.clipboard_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(Some(seq))
     }
 }
 

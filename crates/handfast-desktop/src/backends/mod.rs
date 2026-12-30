@@ -95,10 +95,11 @@ fn install_host_adapters(desktop: &mut Desktop, wayland: bool, available: impl F
     let clipboard_available = if wayland {
         available("wl-paste") && available("wl-copy")
     } else {
-        available("xclip")
+        available("xclip") || available("xsel")
     };
     if clipboard_available {
-        desktop.clipboard = Some(clipboard());
+        let flavor = clipboard::ClipboardFlavor::detect_with_probe(wayland, &available);
+        desktop.clipboard = Some(Arc::new(clipboard::CommandClipboard::with_flavor(flavor)));
     }
     if available("notify-send") {
         desktop.notifier = Some(notifier());

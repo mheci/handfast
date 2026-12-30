@@ -19,7 +19,8 @@ use crate::link::LinkLimits;
 #[derive(Debug)]
 struct PolicyState {
     unpaired: usize,
-    inbound: HashMap<IpAddr, Instant>,
+    /// Per-IP rate-limit window: `(window_start, attempts_in_window)`.
+    inbound: HashMap<IpAddr, (Instant, u8)>,
     pending: HashMap<IpAddr, usize>,
 }
 
@@ -74,14 +75,17 @@ impl LinkPolicy {
 
     /// Reserve a slot for an incoming connection.
     ///
-    /// Every inbound connection passes the per-IP window. An unpaired peer also
-    /// consumes one of the unpaired slots; a pinned peer does not. The returned
-    /// permit releases its slot on drop.
+    /// Every inbound connection passes the per-IP rate window (unpaired peers
+    /// allow 1 attempt per window; claimed pinned peers allow a bounded burst
+    /// of 2 attempts per window so legitimate rapid mobile relaunches succeed
+    /// immediately while preventing unauthenticated LAN TLS-handshake floods).
+    /// An unpaired peer also consumes one of the unpaired slots; a pinned peer
+    /// does not. The returned permit releases its slot on drop.
     ///
     /// # Errors
     ///
-    /// Fails when the IP is inside the inbound window or every unpaired slot is
-    /// reserved or active.
+    /// Fails when the IP exceeds its per-window allowance or every unpaired
+    /// slot is reserved or active.
     pub fn reserve_incoming(
         &self,
         address: IpAddr,
@@ -90,28 +94,36 @@ impl LinkPolicy {
     ) -> Result<AdmissionPermit> {
         let now = Instant::now();
         let mut state = self.lock();
+        let max_in_window: u8 = match trust {
+            PeerTrust::Pinned(_) => 2,
+            PeerTrust::Unpaired => 1,
+        };
 
-        if let Some(last) = state.inbound.get(&address) {
-            if now.duration_since(*last) < self.limits.per_ip_interval {
-                return Err(NetError::Admission(format!(
-                    "inbound connection from {address} inside the rate window"
-                )));
+        if let Some((window_start, count)) = state.inbound.get_mut(&address) {
+            if now.duration_since(*window_start) < self.limits.per_ip_interval {
+                if *count >= max_in_window {
+                    return Err(NetError::Admission(format!(
+                        "inbound connection from {address} inside the rate window"
+                    )));
+                }
+                *count = count.saturating_add(1);
+            } else {
+                *window_start = now;
+                *count = 1;
             }
-        }
-
-        if state.inbound.len() >= self.limits.rate_limit_entries
-            && !state.inbound.contains_key(&address)
-        {
-            if let Some(oldest) = state
-                .inbound
-                .iter()
-                .min_by_key(|(_, instant)| **instant)
-                .map(|(ip, _)| *ip)
-            {
-                state.inbound.remove(&oldest);
+        } else {
+            if state.inbound.len() >= self.limits.rate_limit_entries {
+                if let Some(oldest) = state
+                    .inbound
+                    .iter()
+                    .min_by_key(|(_, (instant, _))| *instant)
+                    .map(|(ip, _)| *ip)
+                {
+                    state.inbound.remove(&oldest);
+                }
             }
+            state.inbound.insert(address, (now, 1));
         }
-        state.inbound.insert(address, now);
 
         self.reserve_unpaired(state, peer, trust)
     }
@@ -333,6 +345,31 @@ mod tests {
                 .reserve_incoming(address(1), &peer(), PeerTrust::Unpaired)
                 .is_ok(),
             "the reciprocal accept is not rate limited by our own dial"
+        );
+    }
+
+    #[test]
+    fn pinned_peer_allows_bounded_burst_of_two_inside_rate_window() {
+        let policy = LinkPolicy::new(LinkLimits {
+            per_ip_interval: Duration::from_secs(60),
+            ..limits()
+        });
+        let pin = Fingerprint::of_certificate(b"paired-phone-cert");
+        assert!(policy
+            .reserve_incoming(address(1), &peer(), PeerTrust::Pinned(pin))
+            .is_ok());
+        assert!(
+            policy
+                .reserve_incoming(address(1), &peer(), PeerTrust::Pinned(pin))
+                .is_ok(),
+            "second rapid reconnect for a pinned peer must be admitted"
+        );
+        assert!(
+            matches!(
+                policy.reserve_incoming(address(1), &peer(), PeerTrust::Pinned(pin)),
+                Err(NetError::Admission(_))
+            ),
+            "third attempt inside the window must still be rate-limited"
         );
     }
 

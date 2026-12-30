@@ -8,6 +8,17 @@ use crate::model::{
     VirtualDisplay, VolumeState,
 };
 
+/// Atomic snapshot of clipboard text paired with its OS change sequence token.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardSnapshot {
+    /// Current UTF-8 clipboard text, or `None` when the clipboard is empty or
+    /// holds non-text data.
+    pub text: Option<String>,
+    /// Monotonic OS clipboard sequence token observed atomically with `text`,
+    /// when the host exposes one (such as Win32 `GetClipboardSequenceNumber`).
+    pub sequence: Option<u64>,
+}
+
 /// Text clipboard access.
 #[async_trait]
 pub trait Clipboard: Send + Sync {
@@ -17,16 +28,49 @@ pub trait Clipboard: Send + Sync {
     /// Replace the clipboard text.
     async fn write_text(&self, text: &str) -> Result<()>;
 
-    /// Fast synchronous check whether the OS clipboard sequence counter is
-    /// unchanged since `*last_seq` (avoiding async boxing and multi-MB text
-    /// clones on idle Windows ticks). Updates `*last_seq` when observed.
-    fn try_is_unchanged(&self, _last_seq: &mut u32) -> bool {
-        false
+    /// Lock-free observation of the current OS clipboard sequence number, if
+    /// the host supports one.
+    ///
+    /// Calling this method never mutates caller state, so a subsequent
+    /// transient read failure cannot lose a clipboard change.
+    fn sequence(&self) -> Option<u64> {
+        None
+    }
+
+    /// Optional synchronous fast path for [`Self::read_snapshot`].
+    ///
+    /// Returns `Some(...)` when the snapshot is immediately available without
+    /// blocking or spawning work (for example a Windows sequence cache hit or
+    /// an in-memory mock).
+    fn try_read_snapshot(&self) -> Option<Result<ClipboardSnapshot>> {
+        self.try_read_text().map(|res| {
+            res.map(|text| ClipboardSnapshot {
+                text,
+                sequence: self.sequence(),
+            })
+        })
     }
 
     /// Optional synchronous fast path for [`Self::read_text`].
     fn try_read_text(&self) -> Option<Result<Option<String>>> {
         None
+    }
+
+    /// Read the current clipboard text paired with its OS sequence token,
+    /// captured atomically where the platform supports it.
+    async fn read_snapshot(&self) -> Result<ClipboardSnapshot> {
+        let text = self.read_text().await?;
+        Ok(ClipboardSnapshot {
+            text,
+            sequence: self.sequence(),
+        })
+    }
+
+    /// Replace the clipboard text and return the resulting OS sequence token
+    /// captured atomically while the clipboard lock is held, when supported.
+    async fn write_text_snapshot(&self, text: &str) -> Result<Option<u64>> {
+        self.write_text(text).await?;
+        Ok(self.sequence())
     }
 }
 

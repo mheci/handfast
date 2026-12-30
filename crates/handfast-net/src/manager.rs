@@ -379,14 +379,34 @@ enum LinkControl {
     Close(String),
 }
 
+/// Minimum idle time without inbound traffic before a fresh UDP discovery
+/// announcement from an already-connected paired peer triggers a non-destructive
+/// replacement dial to recover from half-open/crashed mobile sockets without
+/// disrupting active file transfers or normal periodic broadcasts.
+const STALE_LINK_REDIAL_IDLE: Duration = Duration::from_secs(25);
+
+/// Cooldown between rediscovery replacement probes for the same active peer.
+const STALE_LINK_REDIAL_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Maximum outbound dial backoff for paired (pinned) peers so force-stopping
+/// and relaunching a mobile app reconnects promptly.
+const PAIRED_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
 struct ActiveLink {
     generation: u64,
     peer: Identity,
     certificate: PeerCertificate,
+    remote_addr: SocketAddr,
+    /// Last known peer TCP listen port (from encrypted identity or UDP
+    /// discovery) used to detect real port changes without false positives
+    /// when the encrypted identity omits `tcpPort`.
+    announced_tcp_port: Option<u16>,
     link: LinkHandle,
     control: watch::Sender<LinkControl>,
     paired: bool,
     last_activity: Instant,
+    last_inbound: Instant,
+    last_redial_probe: Option<Instant>,
     permit: Option<AdmissionPermit>,
 }
 
@@ -546,20 +566,54 @@ impl ManagerState {
         if &id == self.local.device_id() {
             return;
         }
-        if !self.remember_peer(id.clone(), addr) {
-            return;
-        }
-        if self.active.contains_key(&id) || self.pending_outbound.contains_key(&id) {
-            return;
-        }
         let now = Instant::now();
-        let Some(state) = self.peers.get(&id) else {
-            return;
-        };
-        if state.next_attempt > now {
+        let is_active = self.active.contains_key(&id);
+        if !is_active && !self.remember_peer(id.clone(), addr, now) {
             return;
         }
-        let addr = state.addr;
+        if self.pending_outbound.contains_key(&id) {
+            return;
+        }
+        if let Some(state) = self.peers.get(&id) {
+            if state.next_attempt > now {
+                return;
+            }
+        }
+        let dial_addr = if let Some(active) = self.active.get_mut(&id) {
+            // Unpaired active links are never probed on discovery broadcasts.
+            if !active.paired {
+                return;
+            }
+            // Do not mutate `self.peers[id].addr` or `announced_tcp_port` from
+            // an unauthenticated UDP packet; only update after a replacement
+            // TLS handshake authenticates the pinned certificate in `install()`.
+            let endpoint_changed = active.remote_addr.ip() != addr.ip()
+                || active
+                    .announced_tcp_port
+                    .is_some_and(|port| port != addr.port());
+            let link_idle = now.duration_since(active.last_inbound) >= STALE_LINK_REDIAL_IDLE;
+            let cooldown_elapsed = active
+                .last_redial_probe
+                .is_none_or(|last| now.duration_since(last) >= STALE_LINK_REDIAL_COOLDOWN);
+            if (!endpoint_changed && !link_idle) || !cooldown_elapsed {
+                return;
+            }
+            // Non-destructive probe: keep the existing link open until the
+            // replacement handshake succeeds and `install()` swaps it in.
+            active.last_redial_probe = Some(now);
+            debug!(
+                %id,
+                %addr,
+                endpoint_changed,
+                "paired peer rediscovered while link active; probing replacement connection"
+            );
+            addr
+        } else {
+            let Some(state) = self.peers.get(&id) else {
+                return;
+            };
+            state.addr
+        };
         let trust = self.trust.trust(&id);
         let permit = match self.policy.reserve_outgoing(&id, trust) {
             Ok(permit) => permit,
@@ -575,7 +629,7 @@ impl ManagerState {
         let token = self.dial_generation;
         self.dial_generation = self.dial_generation.wrapping_add(1);
         let abort = handshakes.spawn(async move {
-            let result = connect(addr, local.as_ref(), &target, trust, &limits, permit).await;
+            let result = connect(dial_addr, local.as_ref(), &target, trust, &limits, permit).await;
             let _ = messages
                 .send(ManagerMessage::HandshakeFinished {
                     expected: Some(target),
@@ -588,8 +642,7 @@ impl ManagerState {
             .insert(id, PendingDial { token, abort });
     }
 
-    fn remember_peer(&mut self, id: DeviceId, addr: SocketAddr) -> bool {
-        let now = Instant::now();
+    fn remember_peer(&mut self, id: DeviceId, addr: SocketAddr, now: Instant) -> bool {
         if let Some(state) = self.peers.get_mut(&id) {
             state.addr = addr;
             state.last_seen = now;
@@ -660,11 +713,15 @@ impl ManagerState {
             }
             Err(error) => {
                 if let Some(id) = expected {
+                    let pinned = matches!(self.trust.trust(&id), PeerTrust::Pinned(_));
                     if let Some(state) = self.peers.get_mut(&id) {
                         state.failures = state.failures.saturating_add(1);
                         let exponent = state.failures.saturating_sub(1).min(4);
-                        let backoff = Duration::from_secs(5 * 2u64.pow(exponent))
-                            .min(Duration::from_secs(60));
+                        let backoff = if pinned {
+                            Duration::from_secs(2u64.pow(exponent.min(2))).min(PAIRED_MAX_BACKOFF)
+                        } else {
+                            Duration::from_secs(5 * 2u64.pow(exponent)).min(Duration::from_secs(60))
+                        };
                         state.next_attempt = Instant::now() + backoff;
                     }
                     debug!(%error, %id, "outgoing handshake failed");
@@ -735,6 +792,13 @@ impl ManagerState {
             })
             .await;
         }
+        // Abort any racing outbound probe for a paired peer so an inbound
+        // reconnect does not immediately tear itself down milliseconds later.
+        if paired {
+            if let Some(dial) = self.pending_outbound.remove(device_id.as_ref()) {
+                dial.abort.abort();
+            }
+        }
 
         let generation = self.generation;
         self.generation = self.generation.wrapping_add(1);
@@ -745,16 +809,24 @@ impl ManagerState {
             device_id: (*device_id).clone(),
             tx: outbound,
         };
+        let now = Instant::now();
+        let announced_tcp_port = identity
+            .tcp_port
+            .or_else(|| self.peers.get(device_id.as_ref()).map(|p| p.addr.port()));
         self.active.insert(
             (*device_id).clone(),
             ActiveLink {
                 generation,
                 peer: identity.clone(),
                 certificate: certificate.clone(),
+                remote_addr,
+                announced_tcp_port,
                 link: handle.clone(),
                 control,
                 paired,
-                last_activity: Instant::now(),
+                last_activity: now,
+                last_inbound: now,
+                last_redial_probe: None,
                 permit,
             },
         );
@@ -796,8 +868,10 @@ impl ManagerState {
             if active.generation != generation {
                 return;
             }
+            let now = Instant::now();
+            active.last_inbound = now;
             if !active.paired {
-                active.last_activity = Instant::now();
+                active.last_activity = now;
             }
             if is_unpaired_allowed(packet.ptype.as_str()) {
                 match PairingRequest::from_packet(&packet) {
@@ -1158,6 +1232,8 @@ mod tests {
                 generation: 0,
                 peer: identity,
                 certificate,
+                remote_addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
+                announced_tcp_port: Some(1716),
                 link: LinkHandle {
                     device_id: device_id.clone(),
                     tx: outbound,
@@ -1165,6 +1241,8 @@ mod tests {
                 control,
                 paired: true,
                 last_activity: Instant::now(),
+                last_inbound: Instant::now(),
+                last_redial_probe: None,
                 permit: None,
             },
         );

@@ -373,6 +373,27 @@ impl DeviceHost {
         }
     }
 
+    /// Reconcile `next_due[idx]` after `on_connect`, `dispatch`, or `act_on`
+    /// without pushing an already-armed earlier deadline further into the
+    /// future (or deferring a not-yet-ticked plugin), while immediately
+    /// pulling in deadlines when a plugin shrinks its interval (for example
+    /// entering sub-second retry mode).
+    #[inline]
+    fn reconcile_due(&mut self, idx: usize, now: Instant) {
+        if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
+            self.next_due[idx] = None;
+            return;
+        }
+        let Some(interval) = self.plugins[idx].next_tick_interval() else {
+            self.next_due[idx] = None;
+            return;
+        };
+        if let Some(existing) = self.next_due[idx] {
+            let candidate = now + interval;
+            self.next_due[idx] = Some(existing.min(candidate));
+        }
+    }
+
     #[inline]
     fn bump_revision(&mut self) {
         self.telemetry_revision = self.telemetry_revision.wrapping_add(1);
@@ -685,12 +706,17 @@ impl DeviceHost {
                 Call::Connect,
             )
             .await;
-            self.next_due[idx] = None;
             match outcome {
-                Ok(output) => result.absorb(output),
+                Ok(output) => {
+                    result.absorb(output);
+                    self.reconcile_due(idx, Instant::now());
+                }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
                         self.record_fault(idx, error.to_string());
+                        self.next_due[idx] = None;
+                    } else {
+                        self.reconcile_due(idx, Instant::now());
                     }
                     result.errors.push(error);
                 }
@@ -735,10 +761,10 @@ impl DeviceHost {
                 Call::Packet(packet),
             )
             .await;
-            self.next_due[idx] = None;
             self.refresh_tick_bit(idx);
             return match outcome {
                 Ok(output) => {
+                    self.reconcile_due(idx, Instant::now());
                     if (matched_targets & self.telemetry_mask) != 0 {
                         self.bump_revision();
                     }
@@ -753,6 +779,9 @@ impl DeviceHost {
                     let fatal = is_fatal_plugin_error(&error);
                     if fatal {
                         self.record_fault(idx, error.to_string());
+                        self.next_due[idx] = None;
+                    } else {
+                        self.reconcile_due(idx, Instant::now());
                     }
                     if fatal || (matched_targets & self.telemetry_mask) != 0 {
                         self.bump_revision();
@@ -787,16 +816,21 @@ impl DeviceHost {
             )
             .await
             {
-                Ok(output) => result.absorb(output),
+                Ok(output) => {
+                    result.absorb(output);
+                    self.reconcile_due(idx, Instant::now());
+                }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
                         had_fault = true;
                         self.record_fault(idx, error.to_string());
+                        self.next_due[idx] = None;
+                    } else {
+                        self.reconcile_due(idx, Instant::now());
                     }
                     result.errors.push(error);
                 }
             }
-            self.next_due[idx] = None;
             self.refresh_tick_bit(idx);
         }
         if had_fault || (matched_targets & self.telemetry_mask) != 0 {
@@ -864,7 +898,9 @@ impl DeviceHost {
                 continue;
             };
             let wait = match self.next_due[idx] {
-                Some(due) if interval > Duration::ZERO => due.saturating_duration_since(now),
+                Some(due) if interval > Duration::ZERO => {
+                    due.saturating_duration_since(now).min(interval)
+                }
                 _ => interval,
             };
             if wait.is_zero() {
@@ -904,7 +940,11 @@ impl DeviceHost {
             };
             if !pre_interval.is_zero() {
                 if let Some(due) = self.next_due[idx] {
-                    if now < due {
+                    // Only skip when `due` is still in the future AND within
+                    // the plugin's current `pre_interval`. If the plugin
+                    // shrunk its interval below the remaining wait, run now
+                    // instead of spinning at `pre_interval`.
+                    if now < due && due.saturating_duration_since(now) <= pre_interval {
                         continue;
                     }
                 }
@@ -932,6 +972,10 @@ impl DeviceHost {
                         had_fault = true;
                         self.record_fault(idx, error.to_string());
                         self.next_due[idx] = None;
+                    } else {
+                        self.next_due[idx] = self.plugins[idx]
+                            .next_tick_interval()
+                            .map(|next| now + next);
                     }
                     result.errors.push(error);
                     self.refresh_tick_bit(idx);
@@ -959,6 +1003,7 @@ impl DeviceHost {
             let idx = active.trailing_zeros() as usize;
             active &= active - 1;
             if idx >= self.plugins.len() || !self.plugins[idx].has_tick_work() {
+                self.next_due[idx] = None;
                 self.tick_mask &= !bit(idx);
                 continue;
             }
@@ -975,12 +1020,22 @@ impl DeviceHost {
             {
                 Ok(output) => {
                     result.absorb(output);
+                    let finished = Instant::now();
+                    self.next_due[idx] = self.plugins[idx]
+                        .next_tick_interval()
+                        .map(|next| finished + next);
                     self.refresh_tick_bit(idx);
                 }
                 Err(error) => {
                     if is_fatal_plugin_error(&error) {
                         had_fault = true;
                         self.record_fault(idx, error.to_string());
+                        self.next_due[idx] = None;
+                    } else {
+                        let finished = Instant::now();
+                        self.next_due[idx] = self.plugins[idx]
+                            .next_tick_interval()
+                            .map(|next| finished + next);
                     }
                     result.errors.push(error);
                     self.refresh_tick_bit(idx);
@@ -1077,16 +1132,21 @@ impl DeviceHost {
         )
         .await
         {
-            Ok(output) => result.absorb(output),
+            Ok(output) => {
+                result.absorb(output);
+                self.reconcile_due(idx, Instant::now());
+            }
             Err(error) => {
                 if is_fatal_plugin_error(&error) {
                     had_fault = true;
                     self.record_fault(idx, error.to_string());
+                    self.next_due[idx] = None;
+                } else {
+                    self.reconcile_due(idx, Instant::now());
                 }
                 result.errors.push(error);
             }
         }
-        self.next_due[idx] = None;
         self.refresh_tick_bit(idx);
         if had_fault || (mask & self.telemetry_mask) != 0 {
             self.bump_revision();
@@ -1924,5 +1984,44 @@ mod tests {
         assert_eq!(host.next_tick_interval(), None);
         let (_, delay_idle) = host.on_tick_scheduled(t0 + Duration::from_secs(2)).await;
         assert_eq!(delay_idle, None);
+    }
+
+    #[tokio::test]
+    async fn on_tick_and_shrunk_interval_clamp_next_tick_delay_immediately() {
+        let interval = Arc::new(Mutex::new(Some(Duration::from_secs(30))));
+        let ticks = Arc::new(Mutex::new(0));
+        let mut host = host(vec![Box::new(AdaptiveTickFactory {
+            meta: meta("clip", PluginStatus::Implemented, &[types::PING]),
+            interval: Arc::clone(&interval),
+            ticks: Arc::clone(&ticks),
+        })]);
+
+        let t0 = Instant::now();
+        let (_, delay0) = host.on_tick_scheduled(t0).await;
+        assert_eq!(delay0, Some(Duration::from_secs(30)));
+
+        // Plugin shrinks its interval (e.g. entering 150ms urgent retry mode
+        // after an event-driven tick): `next_tick_delay_at` must clamp to 150ms
+        // immediately instead of returning the stale 30s deadline.
+        *interval.lock().unwrap() = Some(Duration::from_millis(150));
+        let delay_shrunk = host.next_tick_delay_at(t0);
+        assert_eq!(delay_shrunk, Some(Duration::from_millis(150)));
+
+        // Calling `on_tick_scheduled` at `t0 + 150ms` must actually execute
+        // the plugin instead of spinning on a stale 30s `next_due`.
+        let ticks_before = *ticks.lock().unwrap();
+        let (_, delay_after_scheduled) = host
+            .on_tick_scheduled(t0 + Duration::from_millis(150))
+            .await;
+        assert_eq!(*ticks.lock().unwrap(), ticks_before + 1);
+        assert_eq!(delay_after_scheduled, Some(Duration::from_millis(150)));
+
+        // `on_tick()` must also advance `next_due` using the new 150ms interval.
+        let _ = host.on_tick().await;
+        let delay_after = host.next_tick_delay_at(Instant::now());
+        assert!(
+            delay_after.is_some_and(|d| d <= Duration::from_millis(150)),
+            "expected <=150ms after on_tick, got {delay_after:?}"
+        );
     }
 }

@@ -8,7 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use handfast_desktop::{Desktop, FilesError};
@@ -18,12 +18,12 @@ use handfast_net::{
 };
 #[cfg(test)]
 use handfast_proto::PayloadSize;
-use handfast_proto::{DeviceId, Identity, Packet, ProtoError};
+use handfast_proto::{types, DeviceId, Identity, Packet, ProtoError};
 use handfast_runtime::{
     Device, DeviceHost, DeviceTelemetry, Dispatch, PluginAction, PluginConfig, PluginEvent,
     Registry, SftpCredentials, Transfer,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 
 #[cfg(test)]
@@ -343,12 +343,18 @@ impl DeviceSession {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let (stop_tx, stop_rx) = watch::channel(None);
         let telemetry_revision = Arc::new(AtomicU64::new(1));
+        let overflow_clipboard = Arc::new(Mutex::new(None));
+        let overflow_clipboard_notify = Arc::new(Notify::new());
+        let clipboard_seq = Arc::new(AtomicU64::new(0));
         let handle = SessionHandle {
             tx,
             stop_tx,
             delivery_timeout: limits.delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
             telemetry_revision: Arc::clone(&telemetry_revision),
+            overflow_clipboard: Arc::clone(&overflow_clipboard),
+            overflow_clipboard_notify: Arc::clone(&overflow_clipboard_notify),
+            clipboard_seq,
         };
         let task = tokio::spawn(run(
             peer,
@@ -359,6 +365,8 @@ impl DeviceSession {
             SessionChannels {
                 input: rx,
                 stop: stop_rx,
+                overflow_clipboard,
+                overflow_clipboard_notify,
             },
             deps,
             config,
@@ -394,6 +402,17 @@ pub struct SessionHandle {
     delivery_timeout: Duration,
     drops: Arc<AtomicU64>,
     telemetry_revision: Arc<AtomicU64>,
+    /// Latest-wins overflow slot protecting `kdeconnect.clipboard*` packets
+    /// from being dropped when high-frequency input bursts fill `SESSION_QUEUE`,
+    /// tagged with a monotonic enqueue sequence so older queued clipboard
+    /// packets can never overwrite a newer overflow packet.
+    overflow_clipboard: Arc<Mutex<Option<(u64, Packet)>>>,
+    overflow_clipboard_notify: Arc<Notify>,
+    clipboard_seq: Arc<AtomicU64>,
+}
+
+fn is_clipboard_packet(ptype: &str) -> bool {
+    ptype == types::CLIPBOARD || ptype == types::CLIPBOARD_CONNECT
 }
 
 impl SessionHandle {
@@ -404,8 +423,33 @@ impl SessionHandle {
         self.telemetry_revision.load(Ordering::Acquire)
     }
 
-    /// Deliver one packet without waiting. A full queue drops the packet.
+    /// Deliver one packet without waiting. A full queue drops ordinary packets,
+    /// while clipboard sync packets fall back to an order-preserving
+    /// latest-wins overflow slot so high-rate input bursts cannot drop or
+    /// reorder them.
     pub fn deliver(&self, packet: Packet) {
+        if is_clipboard_packet(&packet.ptype) {
+            let seq = self.clipboard_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Err(error) = self.tx.try_send(SessionInput::Clipboard { packet, seq }) {
+                let full = matches!(&error, mpsc::error::TrySendError::Full(_));
+                if let SessionInput::Clipboard { packet, seq } = error.into_inner() {
+                    if full {
+                        let mut guard = self
+                            .overflow_clipboard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.as_ref().is_none_or(|(prev, _)| seq > *prev) {
+                            *guard = Some((seq, packet));
+                        }
+                        drop(guard);
+                        self.overflow_clipboard_notify.notify_one();
+                    } else {
+                        tracing::debug!("dropping a clipboard packet for a closed session");
+                    }
+                }
+            }
+            return;
+        }
         if let Err(error) = self.tx.try_send(SessionInput::Packet(packet)) {
             let full = matches!(&error, mpsc::error::TrySendError::Full(_));
             // `try_send` hands the input back; only packets use this path.
@@ -694,6 +738,13 @@ impl From<SessionError> for TransferError {
 pub enum SessionInput {
     /// One inbound packet on the best-effort path.
     Packet(Packet),
+    /// One inbound clipboard packet tagged with its monotonic enqueue sequence.
+    Clipboard {
+        /// Clipboard update or connect packet.
+        packet: Packet,
+        /// Monotonic per-session delivery sequence.
+        seq: u64,
+    },
     /// One share packet on the reliable path.
     Share(Packet),
     /// One outbound file share. The session replies exactly once.
@@ -741,10 +792,27 @@ pub enum SessionInput {
 /// One step of the session loop.
 enum SessionStep {
     Input(Option<SessionInput>),
+    OverflowClipboard(u64, Packet),
     DesktopChange,
     Tick,
     Stop(String),
     Transfer(TransferCompletion),
+}
+
+async fn next_overflow_clipboard(
+    slot: &Mutex<Option<(u64, Packet)>>,
+    notify: &Notify,
+) -> (u64, Packet) {
+    loop {
+        if let Some(entry) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return entry;
+        }
+        notify.notified().await;
+    }
 }
 
 async fn next_stop(stop: &mut watch::Receiver<Option<String>>) -> String {
@@ -761,6 +829,8 @@ async fn next_stop(stop: &mut watch::Receiver<Option<String>>) -> String {
 struct SessionChannels {
     input: mpsc::Receiver<SessionInput>,
     stop: watch::Receiver<Option<String>>,
+    overflow_clipboard: Arc<Mutex<Option<(u64, Packet)>>>,
+    overflow_clipboard_notify: Arc<Notify>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,6 +849,8 @@ async fn run(
     let SessionChannels {
         mut input,
         mut stop,
+        overflow_clipboard,
+        overflow_clipboard_notify,
     } = channels;
     let device_id = peer.device_id.clone();
     let device = Device {
@@ -789,7 +861,6 @@ async fn run(
         connected: true,
     };
     let mut desktop_changes = desktop.subscribe_changes();
-    let event_driven = desktop_changes.is_some();
     let mut host = DeviceHost::with_config(device, registry.as_ref(), desktop, config);
     for (name, enabled) in plugin_overrides {
         // Respect persisted per-device disables; only enable a plugin if its
@@ -808,16 +879,22 @@ async fn run(
         runner.enqueue_all(transfers).await;
     }
 
-    let initial_delay = effective_tick_delay(event_driven, host.next_tick_delay_at(Instant::now()));
-    let mut tick_armed = initial_delay.is_some();
+    let initial_delay = effective_tick_delay(
+        host.desktop().has_active_change_watch(),
+        host.next_tick_delay_at(Instant::now()),
+    );
+    let mut tick_deadline = initial_delay.map(|delay| tokio::time::Instant::now() + delay);
     let tick_sleep = tokio::time::sleep(initial_delay.unwrap_or(EVENT_DRIVEN_FALLBACK_INTERVAL));
     tokio::pin!(tick_sleep);
+    let mut last_clipboard_seq: u64 = 0;
 
     let reason = loop {
         if let Some(runner) = runner.as_mut() {
             runner.start_front();
         }
 
+        let event_driven = host.desktop().has_active_change_watch();
+        let tick_armed = tick_deadline.is_some();
         let transfers_open = runner
             .as_ref()
             .is_some_and(TransferRunner::has_active_tasks);
@@ -826,6 +903,9 @@ async fn run(
                 tokio::select! {
                     biased;
                     reason = next_stop(&mut stop) => SessionStep::Stop(reason),
+                    (seq, packet) = next_overflow_clipboard(&overflow_clipboard, &overflow_clipboard_notify) => {
+                        SessionStep::OverflowClipboard(seq, packet)
+                    }
                     input = input.recv() => SessionStep::Input(input),
                     () = next_desktop_change(&mut desktop_changes), if event_driven => {
                         SessionStep::DesktopChange
@@ -840,6 +920,9 @@ async fn run(
                 tokio::select! {
                     biased;
                     reason = next_stop(&mut stop) => SessionStep::Stop(reason),
+                    (seq, packet) = next_overflow_clipboard(&overflow_clipboard, &overflow_clipboard_notify) => {
+                        SessionStep::OverflowClipboard(seq, packet)
+                    }
                     input = input.recv() => SessionStep::Input(input),
                     () = next_desktop_change(&mut desktop_changes), if event_driven => {
                         SessionStep::DesktopChange
@@ -852,10 +935,54 @@ async fn run(
         match step {
             SessionStep::Stop(reason) => break reason,
             SessionStep::Input(None) => break "session channel closed".to_string(),
+            SessionStep::OverflowClipboard(seq, packet) => {
+                if let Some(reason) = stop.borrow().clone() {
+                    break reason;
+                }
+                if seq > last_clipboard_seq {
+                    last_clipboard_seq = seq;
+                    handle_input(
+                        SessionInput::Packet(packet),
+                        &mut host,
+                        &mut runner,
+                        &link,
+                        &events,
+                        &device_id,
+                        &telemetry_revision,
+                    )
+                    .await;
+                    // Only shorten or arm the timer — never push an existing
+                    // earlier deadline further out.
+                    match effective_tick_delay(
+                        host.desktop().has_active_change_watch(),
+                        host.next_tick_delay_at(Instant::now()),
+                    ) {
+                        Some(delay) => {
+                            let candidate = tokio::time::Instant::now() + delay;
+                            if tick_deadline.is_none_or(|cur| candidate < cur) {
+                                tick_deadline = Some(candidate);
+                                tick_sleep.as_mut().reset(candidate);
+                            }
+                        }
+                        None => tick_deadline = None,
+                    }
+                }
+            }
             SessionStep::Input(Some(input)) => {
                 if let Some(reason) = stop.borrow().clone() {
                     break reason;
                 }
+                let input = match input {
+                    SessionInput::Clipboard { packet, seq } => {
+                        if seq <= last_clipboard_seq {
+                            // Superseded by a newer overflow clipboard packet.
+                            continue;
+                        }
+                        last_clipboard_seq = seq;
+                        SessionInput::Packet(packet)
+                    }
+                    other => other,
+                };
                 let may_reschedule = !matches!(
                     input,
                     SessionInput::Telemetry { .. } | SessionInput::SftpCredentials { .. }
@@ -871,17 +998,21 @@ async fn run(
                 )
                 .await;
                 if may_reschedule {
+                    // Only arm or pull in `tick_deadline` so frequent inbound
+                    // traffic (e.g. 120 Hz touchpad input) can never starve
+                    // pending retries or the 60 s fallback tick.
                     match effective_tick_delay(
-                        event_driven,
+                        host.desktop().has_active_change_watch(),
                         host.next_tick_delay_at(Instant::now()),
                     ) {
                         Some(delay) => {
-                            tick_armed = true;
-                            tick_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + delay);
+                            let candidate = tokio::time::Instant::now() + delay;
+                            if tick_deadline.is_none_or(|cur| candidate < cur) {
+                                tick_deadline = Some(candidate);
+                                tick_sleep.as_mut().reset(candidate);
+                            }
                         }
-                        None => tick_armed = false,
+                        None => tick_deadline = None,
                     }
                 }
             }
@@ -898,14 +1029,16 @@ async fn run(
                 if let Some(runner) = runner.as_mut() {
                     runner.enqueue_all(transfers).await;
                 }
-                match effective_tick_delay(event_driven, host.next_tick_delay_at(Instant::now())) {
+                match effective_tick_delay(
+                    host.desktop().has_active_change_watch(),
+                    host.next_tick_delay_at(Instant::now()),
+                ) {
                     Some(delay) => {
-                        tick_armed = true;
-                        tick_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + delay);
+                        let candidate = tokio::time::Instant::now() + delay;
+                        tick_deadline = Some(candidate);
+                        tick_sleep.as_mut().reset(candidate);
                     }
-                    None => tick_armed = false,
+                    None => tick_deadline = None,
                 }
             }
             SessionStep::Tick => {
@@ -921,14 +1054,13 @@ async fn run(
                 if let Some(runner) = runner.as_mut() {
                     runner.enqueue_all(transfers).await;
                 }
-                match effective_tick_delay(event_driven, host_delay) {
+                match effective_tick_delay(host.desktop().has_active_change_watch(), host_delay) {
                     Some(delay) => {
-                        tick_armed = true;
-                        tick_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + delay);
+                        let candidate = tokio::time::Instant::now() + delay;
+                        tick_deadline = Some(candidate);
+                        tick_sleep.as_mut().reset(candidate);
                     }
-                    None => tick_armed = false,
+                    None => tick_deadline = None,
                 }
             }
             SessionStep::Transfer(completion) => {
@@ -985,7 +1117,9 @@ async fn handle_input(
     telemetry_revision: &AtomicU64,
 ) {
     match input {
-        SessionInput::Packet(packet) | SessionInput::Share(packet) => {
+        SessionInput::Packet(packet)
+        | SessionInput::Clipboard { packet, .. }
+        | SessionInput::Share(packet) => {
             let may_mutate = packet_may_mutate_telemetry(&packet.ptype);
             let dispatch = host.dispatch(&packet).await;
             if may_mutate || !dispatch.errors.is_empty() {
@@ -1060,6 +1194,19 @@ async fn send_dispatch(
     dispatch: Dispatch,
 ) -> Vec<Transfer> {
     for packet in dispatch.packets {
+        if is_clipboard_packet(&packet.ptype) {
+            let bytes = packet
+                .body
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map_or(0, str::len);
+            tracing::debug!(
+                %device_id,
+                ptype = %packet.ptype,
+                bytes,
+                "sending outbound clipboard packet"
+            );
+        }
         if let Err(error) = link.send(packet).await {
             tracing::warn!(%error, %device_id, "failed to send a plugin packet");
         }
@@ -2057,6 +2204,9 @@ mod tests {
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
             telemetry_revision: Arc::new(AtomicU64::new(0)),
+            overflow_clipboard: Arc::new(Mutex::new(None)),
+            overflow_clipboard_notify: Arc::new(Notify::new()),
+            clipboard_seq: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));
@@ -2088,6 +2238,9 @@ mod tests {
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
             telemetry_revision: Arc::new(AtomicU64::new(0)),
+            overflow_clipboard: Arc::new(Mutex::new(None)),
+            overflow_clipboard_notify: Arc::new(Notify::new()),
+            clipboard_seq: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));
@@ -2433,6 +2586,9 @@ mod tests {
             delivery_timeout: SessionLimits::default().delivery_timeout,
             drops: Arc::new(AtomicU64::new(0)),
             telemetry_revision: Arc::new(AtomicU64::new(0)),
+            overflow_clipboard: Arc::new(Mutex::new(None)),
+            overflow_clipboard_notify: Arc::new(Notify::new()),
+            clipboard_seq: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..SESSION_QUEUE {
             handle.deliver(Packet::empty(types::PING).expect("a valid empty ping"));
@@ -2721,6 +2877,332 @@ mod tests {
         assert_eq!(temp_files(&desktop), 0, ".part temp file must be removed");
 
         send_task.abort();
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn full_session_queue_protects_clipboard_via_latest_wins_overflow_slot() {
+        let mock = MockDesktop::new();
+        let (link_tx, _link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            mock.desktop(),
+            events_tx,
+            SessionLimits::default(),
+        );
+        let handle = session.handle();
+
+        // Flood the 64-slot queue with pings, then deliver two clipboard packets
+        // while the queue is saturated.
+        for _ in 0..(SESSION_QUEUE * 2) {
+            handle.deliver(Packet::empty(types::PING).expect("ping"));
+        }
+        handle.deliver(
+            handfast_plugins::clipboard::clipboard_packet("first-under-burst").expect("clip1"),
+        );
+        handle.deliver(
+            handfast_plugins::clipboard::clipboard_packet("latest-under-burst").expect("clip2"),
+        );
+
+        let applied = wait_for_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                PluginEvent::Clipboard { text, .. } if text == "latest-under-burst"
+            )
+        })
+        .await;
+        assert!(matches!(
+            applied,
+            PluginEvent::Clipboard { ref text, .. } if text == "latest-under-burst"
+        ));
+        assert_eq!(mock.clipboard().as_deref(), Some("latest-under-burst"));
+
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn transient_clipboard_read_failure_in_event_driven_session_retries_within_one_second() {
+        struct OnceFailClipboard {
+            text: Mutex<Option<String>>,
+            seq: AtomicU64,
+            fail_reads: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl handfast_desktop::Clipboard for OnceFailClipboard {
+            fn sequence(&self) -> Option<u64> {
+                let s = self.seq.load(Ordering::Acquire);
+                (s != 0).then_some(s)
+            }
+
+            async fn read_text(&self) -> handfast_desktop::Result<Option<String>> {
+                Ok(self.read_snapshot().await?.text)
+            }
+
+            async fn read_snapshot(
+                &self,
+            ) -> handfast_desktop::Result<handfast_desktop::ClipboardSnapshot> {
+                let left = self.fail_reads.load(Ordering::Acquire);
+                if left > 0 {
+                    self.fail_reads.store(left - 1, Ordering::Release);
+                    return Err(handfast_desktop::DesktopError::Backend(
+                        "OpenClipboard access denied".to_string(),
+                    ));
+                }
+                Ok(handfast_desktop::ClipboardSnapshot {
+                    text: self.text.lock().unwrap().clone(),
+                    sequence: self.sequence(),
+                })
+            }
+
+            async fn write_text(&self, text: &str) -> handfast_desktop::Result<()> {
+                *self.text.lock().unwrap() = Some(text.to_string());
+                self.seq.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let flaky = Arc::new(OnceFailClipboard {
+            text: Mutex::new(None),
+            seq: AtomicU64::new(0),
+            fail_reads: AtomicUsize::new(0),
+        });
+        let watch = handfast_desktop::DesktopChangeWatch::new();
+        let desktop = Desktop::default()
+            .with_clipboard(Arc::clone(&flaky) as Arc<dyn handfast_desktop::Clipboard>)
+            .with_change_watch(watch.clone());
+
+        let (link_tx, mut link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, _events_rx) = mpsc::channel(32);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            desktop,
+            events_tx,
+            SessionLimits::default(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while link_rx.try_recv().is_ok() {}
+
+        // Simulate Win32 WM_CLIPBOARDUPDATE firing while OpenClipboard is locked
+        // for the first read attempt: session must retry on its sub-second
+        // schedule instead of waiting 60 seconds!
+        *flaky.text.lock().unwrap() = Some("recovered-after-lock".to_string());
+        flaky.seq.fetch_add(1, Ordering::AcqRel);
+        flaky.fail_reads.store(1, Ordering::Release);
+        let start = Instant::now();
+        watch.notify();
+
+        let packet = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let pkt = link_rx.recv().await.expect("link open");
+                if pkt.ptype == types::CLIPBOARD {
+                    break pkt;
+                }
+            }
+        })
+        .await
+        .expect("clipboard retry must fire well before 60s event-driven fallback");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "expected sub-second retry recovery, got {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            packet
+                .body
+                .get("content")
+                .and_then(serde_json::Value::as_str),
+            Some("recovered-after-lock")
+        );
+
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_change_watch_falls_back_to_responsive_polling() {
+        let mock = MockDesktop::new();
+        let watch = handfast_desktop::DesktopChangeWatch::with_active(false);
+        let desktop = mock.desktop().with_change_watch(watch);
+        let (link_tx, mut link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, _events_rx) = mpsc::channel(16);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            desktop,
+            events_tx,
+            SessionLimits::default(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while link_rx.try_recv().is_ok() {}
+
+        // Mutate clipboard WITHOUT calling watch.notify(): because the watch is
+        // inactive, the session must poll within ~1-2s instead of sleeping 60s.
+        mock.set_clipboard(Some("polled-fallback"));
+
+        let packet = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let pkt = link_rx.recv().await.expect("link open");
+                if pkt.ptype == types::CLIPBOARD {
+                    break pkt;
+                }
+            }
+        })
+        .await
+        .expect("inactive watch must fall back to responsive polling");
+        assert_eq!(
+            packet
+                .body
+                .get("content")
+                .and_then(serde_json::Value::as_str),
+            Some("polled-fallback")
+        );
+
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn older_queued_clipboard_cannot_overwrite_newer_overflow_clipboard() {
+        let mock = MockDesktop::new();
+        let (link_tx, _link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            mock.desktop(),
+            events_tx,
+            SessionLimits::default(),
+        );
+        let handle = session.handle();
+
+        // Queue one clipboard packet in the normal mpsc channel (seq = 1),
+        // fill the remaining queue capacity with pings, then deliver a newer
+        // clipboard packet that spills into the overflow slot (seq = 2).
+        handle.deliver(handfast_plugins::clipboard::clipboard_packet("older-in-mpsc").expect("c1"));
+        for _ in 0..(SESSION_QUEUE * 2) {
+            handle.deliver(Packet::empty(types::PING).expect("ping"));
+        }
+        handle.deliver(
+            handfast_plugins::clipboard::clipboard_packet("newer-in-overflow").expect("c2"),
+        );
+
+        let _ = wait_for_event(&mut events_rx, |event| {
+            matches!(
+                event,
+                PluginEvent::Clipboard { text, .. } if text == "newer-in-overflow"
+            )
+        })
+        .await;
+        // Let the entire mpsc queue drain; "older-in-mpsc" must NOT overwrite
+        // "newer-in-overflow".
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(mock.clipboard().as_deref(), Some("newer-in-overflow"));
+
+        stop_session(session).await;
+    }
+
+    #[tokio::test]
+    async fn continuous_inbound_traffic_does_not_starve_clipboard_retry_timer() {
+        struct FailOnceWriteClipboard {
+            text: Mutex<Option<String>>,
+            seq: AtomicU64,
+            fail_writes: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl handfast_desktop::Clipboard for FailOnceWriteClipboard {
+            fn sequence(&self) -> Option<u64> {
+                let s = self.seq.load(Ordering::Acquire);
+                (s != 0).then_some(s)
+            }
+
+            async fn read_text(&self) -> handfast_desktop::Result<Option<String>> {
+                Ok(self.text.lock().unwrap().clone())
+            }
+
+            async fn write_text(&self, text: &str) -> handfast_desktop::Result<()> {
+                let left = self.fail_writes.load(Ordering::Acquire);
+                if left > 0 {
+                    self.fail_writes.store(left - 1, Ordering::Release);
+                    return Err(handfast_desktop::DesktopError::Backend(
+                        "OpenClipboard locked".to_string(),
+                    ));
+                }
+                *self.text.lock().unwrap() = Some(text.to_string());
+                self.seq.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let flaky = Arc::new(FailOnceWriteClipboard {
+            text: Mutex::new(None),
+            seq: AtomicU64::new(0),
+            fail_writes: AtomicUsize::new(1),
+        });
+        let desktop = Desktop::default()
+            .with_clipboard(Arc::clone(&flaky) as Arc<dyn handfast_desktop::Clipboard>)
+            .with_change_watch(handfast_desktop::DesktopChangeWatch::new());
+        let (link_tx, _link_rx) = mpsc::channel(16);
+        let link = LinkHandle::from_channel(peer_identity().device_id, link_tx);
+        let (events_tx, mut events_rx) = mpsc::channel(128);
+        let session = DeviceSession::start(
+            peer_identity(),
+            link,
+            Arc::new(handfast_plugins::registry()),
+            desktop,
+            events_tx,
+            SessionLimits::default(),
+        );
+        let handle = session.handle();
+
+        // Trigger a failed inbound write (arms 150ms retry timer).
+        handle.deliver(
+            handfast_plugins::clipboard::clipboard_packet("retry-under-pings").expect("clip"),
+        );
+
+        // Continuously bombard the session with inbound PINGs every 20ms while
+        // waiting for the 150ms retry to fire.
+        let spam_handle = handle.clone();
+        let spammer = tokio::spawn(async move {
+            for _ in 0..40 {
+                spam_handle.deliver(Packet::empty(types::PING).expect("ping"));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let applied = tokio::time::timeout(Duration::from_secs(2), async {
+            wait_for_event(&mut events_rx, |event| {
+                matches!(
+                    event,
+                    PluginEvent::Clipboard { text, .. } if text == "retry-under-pings"
+                )
+            })
+            .await
+        })
+        .await
+        .expect("clipboard retry timer must not be starved by inbound packets");
+        assert!(matches!(
+            applied,
+            PluginEvent::Clipboard { ref text, .. } if text == "retry-under-pings"
+        ));
+        assert_eq!(
+            flaky.text.lock().unwrap().as_deref(),
+            Some("retry-under-pings")
+        );
+
+        spammer.abort();
         stop_session(session).await;
     }
 }

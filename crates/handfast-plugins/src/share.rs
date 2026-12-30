@@ -449,7 +449,23 @@ impl Plugin for SharePlugin {
                 },
                 Ok(ShareRequest::Text(text)) => {
                     let copied = match ctx.desktop.clipboard.as_ref() {
-                        Some(clipboard) => clipboard.write_text(&text).await.is_ok(),
+                        Some(clipboard) => match clipboard.write_text_snapshot(&text).await {
+                            Ok(written_seq) => {
+                                let ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .ok()
+                                    .and_then(|d| i64::try_from(d.as_millis()).ok())
+                                    .unwrap_or(0);
+                                ctx.desktop.clipboard_coordinator.record_share_write(
+                                    ctx.device.id.as_str(),
+                                    text.clone(),
+                                    written_seq,
+                                    ts,
+                                );
+                                true
+                            }
+                            Err(_) => false,
+                        },
                         None => false,
                     };
                     let output = PluginOutput::new();

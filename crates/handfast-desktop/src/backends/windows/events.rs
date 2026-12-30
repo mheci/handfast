@@ -2,48 +2,126 @@
 //! `WM_POWERBROADCAST`).
 //!
 //! Spawns a single lightweight hidden top-level Win32 message-loop thread
-//! blocked in `GetMessageW` (0% idle CPU) that wakes subscribed daemon sessions
-//! immediately whenever the Windows clipboard or AC/battery power state changes.
+//! blocked in `GetMessageW` (0% idle CPU) using a dedicated registered window
+//! class. Window state ownership transfers cleanly into `GWLP_USERDATA` on
+//! `WM_NCCREATE`, is accessed strictly through shared `&WindowState` with
+//! interior mutability (`AtomicBool`) so re-entrant Win32 calls can never alias
+//! `&mut`, and is reclaimed once in `WM_NCDESTROY` (with an explicit
+//! `IsWindow` + `DestroyWindow` guard on abnormal loop exit).
 
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
-#[cfg(test)]
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW, GWLP_USERDATA, GWLP_WNDPROC, MSG,
-    PBT_APMPOWERSTATUSCHANGE, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_NCDESTROY, WM_POWERBROADCAST,
-    WM_USER, WS_OVERLAPPED,
+    GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, MSG, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, WM_CLIPBOARDUPDATE,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_USER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::DesktopChangeWatch;
 
 const WM_EVENTS_QUIT: u32 = WM_USER + 1;
+const WM_EVENTS_REREGISTER: u32 = WM_USER + 2;
+const EVENTS_CLASS_NAME: &str = "HandfastDesktopEventsClass";
+const REGISTER_ATTEMPTS: usize = 5;
+const REGISTER_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+struct SharedEventListener {
+    watch: DesktopChangeWatch,
+    hwnd: Arc<AtomicUsize>,
+}
 
 /// Return a process-shared [`DesktopChangeWatch`] driven by one hidden Win32
 /// event window listening for `WM_CLIPBOARDUPDATE` and `WM_POWERBROADCAST`.
 ///
-/// Returns `None` if Win32 window creation fails (callers fall back to
-/// periodic polling).
+/// Reuses the live listener thread (requesting clipboard re-registration if
+/// inactive) and only spawns a replacement if the thread has exited or an
+/// earlier startup attempt failed.
 #[must_use]
 pub fn shared_change_watch() -> Option<DesktopChangeWatch> {
-    static SHARED: OnceLock<Option<DesktopChangeWatch>> = OnceLock::new();
-    SHARED
-        .get_or_init(|| Win32EventListener::spawn_detached().ok())
-        .clone()
+    static SHARED: Mutex<Option<SharedEventListener>> = Mutex::new(None);
+    let mut guard = SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        if existing.hwnd.load(Ordering::Acquire) != 0 {
+            if !existing.watch.is_active() {
+                existing.watch.request_reregister();
+            }
+            return Some(existing.watch.clone());
+        }
+    }
+    match Win32EventListener::spawn_detached() {
+        Ok((watch, hwnd)) => {
+            *guard = Some(SharedEventListener {
+                watch: watch.clone(),
+                hwnd,
+            });
+            Some(watch)
+        }
+        Err(_) => None,
+    }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[allow(unsafe_code)]
+fn register_clipboard_listener_with_retry(hwnd: HWND) -> bool {
+    for attempt in 0..REGISTER_ATTEMPTS {
+        // SAFETY: `hwnd` is a valid top-level window owned by this thread.
+        if unsafe { AddClipboardFormatListener(hwnd) } != 0 {
+            return true;
+        }
+        if attempt + 1 < REGISTER_ATTEMPTS {
+            thread::sleep(REGISTER_RETRY_DELAY);
+        }
+    }
+    false
 }
 
 struct WindowState {
     watch: DesktopChangeWatch,
-    clipboard_registered: bool,
+    clipboard_registered: AtomicBool,
+}
+
+impl WindowState {
+    #[allow(unsafe_code)]
+    fn reregister_clipboard(&self, hwnd: HWND, notify_on_success: bool) {
+        let was_active = self.watch.is_active();
+        if self.clipboard_registered.swap(false, Ordering::AcqRel) {
+            // SAFETY: `hwnd` belongs to this thread and was registered via
+            // `AddClipboardFormatListener`.
+            unsafe {
+                let _ = RemoveClipboardFormatListener(hwnd);
+            }
+        }
+        let registered = register_clipboard_listener_with_retry(hwnd);
+        self.clipboard_registered
+            .store(registered, Ordering::Release);
+        self.watch.set_active(registered);
+        // Notify subscribers on resume/display changes or whenever active
+        // state flips false so parked 60s sessions switch to polling promptly.
+        if notify_on_success || (was_active && !registered) {
+            self.watch.notify();
+        }
+    }
 }
 
 /// Owned handle to a hidden Win32 desktop event window.
@@ -61,9 +139,9 @@ struct Win32EventListener {
 struct Win32EventListener;
 
 impl Win32EventListener {
-    fn spawn_detached() -> io::Result<DesktopChangeWatch> {
-        let (watch, _hwnd, _handle) = spawn_inner()?;
-        Ok(watch)
+    fn spawn_detached() -> io::Result<(DesktopChangeWatch, Arc<AtomicUsize>)> {
+        let (watch, hwnd, _handle) = spawn_inner()?;
+        Ok((watch, hwnd))
     }
 
     #[cfg(test)]
@@ -119,7 +197,7 @@ impl Drop for Win32EventListener {
 }
 
 fn spawn_inner() -> io::Result<(DesktopChangeWatch, Arc<AtomicUsize>, JoinHandle<()>)> {
-    let watch = DesktopChangeWatch::new();
+    let watch = DesktopChangeWatch::with_active(false);
     let thread_watch = watch.clone();
     let hwnd_slot = Arc::new(AtomicUsize::new(0));
     let thread_hwnd = Arc::clone(&hwnd_slot);
@@ -132,7 +210,21 @@ fn spawn_inner() -> io::Result<(DesktopChangeWatch, Arc<AtomicUsize>, JoinHandle
         })?;
 
     match ready_rx.recv() {
-        Ok(Ok(_raw_hwnd)) => Ok((watch, hwnd_slot, handle)),
+        Ok(Ok(_raw_hwnd)) => {
+            let reregister_hwnd = Arc::clone(&hwnd_slot);
+            watch.set_reregister_callback(Arc::new(move || {
+                let raw = reregister_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `raw` is a live `HWND` owned by the event thread
+                    // until cleared on shutdown; `PostMessageW` is thread-safe.
+                    unsafe {
+                        let _ = PostMessageW(raw as HWND, WM_EVENTS_REREGISTER, 0, 0);
+                    }
+                }
+            }));
+            Ok((watch, hwnd_slot, handle))
+        }
         Ok(Err(err)) => {
             let _ = handle.join();
             Err(err)
@@ -147,19 +239,61 @@ fn spawn_inner() -> io::Result<(DesktopChangeWatch, Arc<AtomicUsize>, JoinHandle
 }
 
 #[allow(unsafe_code)]
+fn register_events_class(class_name_w: &[u16]) -> io::Result<()> {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(events_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: null_mut(),
+        hIcon: null_mut(),
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class_name_w.as_ptr(),
+        hIconSm: null_mut(),
+    };
+    // SAFETY: `wc` is fully initialized with a valid static `lpfnWndProc` and
+    // NUL-terminated `lpszClassName`.
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
 fn run_event_thread(
     watch: DesktopChangeWatch,
     hwnd_slot: Arc<AtomicUsize>,
     ready_tx: mpsc::Sender<io::Result<usize>>,
 ) {
-    let class_name_w = to_wide_nul("STATIC");
-    let title_w = to_wide_nul("Handfast Desktop Events");
+    let class_name_w = to_wide_nul(EVENTS_CLASS_NAME);
+    if let Err(err) = register_events_class(&class_name_w) {
+        let _ = ready_tx.send(Err(err));
+        return;
+    }
 
-    // Create a hidden top-level `WS_OVERLAPPED` window using the built-in
-    // `"STATIC"` system class (not `HWND_MESSAGE`) so Windows delivers both
-    // `WM_CLIPBOARDUPDATE` and broadcast `WM_POWERBROADCAST` without requiring
-    // `RegisterClassW` / GDI types.
-    // SAFETY: `class_name_w` and `title_w` are NUL-terminated UTF-16 strings.
+    let title_w = to_wide_nul("Handfast Desktop Events");
+    let mut initial_state = Some(Box::new(WindowState {
+        watch: watch.clone(),
+        clipboard_registered: AtomicBool::new(false),
+    }));
+    let init_slot_ptr: *mut Option<Box<WindowState>> = &mut initial_state;
+
+    // Create a hidden top-level `WS_OVERLAPPED` window using our dedicated
+    // custom class so Windows delivers both `WM_CLIPBOARDUPDATE` and broadcast
+    // `WM_POWERBROADCAST`. Ownership of `WindowState` moves out of
+    // `initial_state` into `GWLP_USERDATA` inside `WM_NCCREATE` and is freed
+    // exclusively inside `WM_NCDESTROY` (or dropped automatically via
+    // `initial_state` if `CreateWindowExW` fails before `WM_NCCREATE`).
+    // SAFETY: `class_name_w` and `title_w` are NUL-terminated UTF-16 strings;
+    // `init_slot_ptr` lives on this thread's stack for the duration of
+    // `CreateWindowExW`.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -173,29 +307,12 @@ fn run_event_thread(
             null_mut(),
             null_mut(),
             null_mut(),
-            null(),
+            init_slot_ptr.cast(),
         )
     };
     if hwnd.is_null() {
         let _ = ready_tx.send(Err(io::Error::last_os_error()));
         return;
-    }
-
-    // SAFETY: `hwnd` is a valid window owned by this thread.
-    let clipboard_registered = unsafe { AddClipboardFormatListener(hwnd) != 0 };
-
-    let mut state = Box::new(WindowState {
-        watch,
-        clipboard_registered,
-    });
-    let state_ptr: *mut WindowState = &mut *state;
-
-    // SAFETY: `state` remains pinned on the heap for the entire message loop,
-    // `GWLP_USERDATA` is set before subclassing `GWLP_WNDPROC`, and
-    // `WM_NCDESTROY` clears `GWLP_USERDATA` before `state` drops.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, events_wnd_proc as *const () as isize);
     }
 
     hwnd_slot.store(hwnd as usize, Ordering::Release);
@@ -215,7 +332,16 @@ fn run_event_thread(
     }
 
     hwnd_slot.store(0, Ordering::Release);
-    drop(state);
+    // If the loop exited via an external `WM_QUIT` or `GetMessageW == -1`
+    // while `hwnd` is still alive, destroy it explicitly so `WM_DESTROY` and
+    // `WM_NCDESTROY` run and reclaim `Box<WindowState>` before thread exit.
+    // SAFETY: `hwnd` was created on this thread.
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+    }
+    watch.set_active(false);
 }
 
 #[allow(unsafe_code)]
@@ -225,24 +351,79 @@ unsafe extern "system" fn events_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // SAFETY: For `WM_NCCREATE`, `lparam` points to `CREATESTRUCTW`, whose
+        // `lpCreateParams` is our stack `*mut Option<Box<WindowState>>`.
+        let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        let slot = create.lpCreateParams as *mut Option<Box<WindowState>>;
+        if !slot.is_null() {
+            if let Some(boxed) = unsafe { (*slot).take() } {
+                let raw = Box::into_raw(boxed);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+                }
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: `state_ptr` is non-null, properly aligned, and accessed strictly
-    // on this single Win32 message-loop thread until `WM_NCDESTROY` clears it.
-    let state = unsafe { &mut *state_ptr };
+
+    if msg == WM_NCDESTROY {
+        // SAFETY: `state_ptr` was installed by `Box::into_raw` in `WM_NCCREATE`
+        // and `WM_NCDESTROY` is the final message delivered to `hwnd`. Clearing
+        // `GWLP_USERDATA` before reclaiming prevents any re-entrant access.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(state_ptr));
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+    }
+
+    // SAFETY: `state_ptr` is exclusively owned by `GWLP_USERDATA` on this
+    // single Win32 thread until `WM_NCDESTROY`. Borrowing `&WindowState` (never
+    // `&mut`) ensures re-entrant synchronous Win32 callbacks cannot alias `&mut`.
+    let state = unsafe { &*state_ptr };
 
     match msg {
+        WM_CREATE => {
+            let registered = register_clipboard_listener_with_retry(hwnd);
+            state
+                .clipboard_registered
+                .store(registered, Ordering::Release);
+            state.watch.set_active(registered);
+            0
+        }
         WM_CLIPBOARDUPDATE => {
+            // Capture the OS sequence number and exact wall-clock timestamp at
+            // the moment Windows notifies us, even if no session is connected.
+            // SAFETY: `GetClipboardSequenceNumber` is lock-free.
+            let seq = u64::from(unsafe { GetClipboardSequenceNumber() });
+            state.watch.record_clipboard_change(seq, unix_now_ms());
             state.watch.notify();
             0
         }
         WM_POWERBROADCAST => {
             if wparam == PBT_APMPOWERSTATUSCHANGE as usize {
                 state.watch.notify();
+            } else if wparam == PBT_APMRESUMEAUTOMATIC as usize
+                || wparam == PBT_APMRESUMESUSPEND as usize
+                || wparam == PBT_APMRESUMECRITICAL as usize
+            {
+                state.reregister_clipboard(hwnd, true);
             }
             1
+        }
+        WM_DISPLAYCHANGE => {
+            state.reregister_clipboard(hwnd, true);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_EVENTS_REREGISTER => {
+            state.reregister_clipboard(hwnd, false);
+            0
         }
         WM_EVENTS_QUIT => {
             // SAFETY: `hwnd` belongs to this thread.
@@ -252,8 +433,8 @@ unsafe extern "system" fn events_wnd_proc(
             0
         }
         WM_DESTROY => {
-            if state.clipboard_registered {
-                state.clipboard_registered = false;
+            state.watch.set_active(false);
+            if state.clipboard_registered.swap(false, Ordering::AcqRel) {
                 // SAFETY: `hwnd` was registered via `AddClipboardFormatListener`.
                 unsafe {
                     let _ = RemoveClipboardFormatListener(hwnd);
@@ -264,13 +445,6 @@ unsafe extern "system" fn events_wnd_proc(
                 PostQuitMessage(0);
             }
             0
-        }
-        WM_NCDESTROY => {
-            // SAFETY: Detach `WindowState` pointer before `run_event_thread` drops it.
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -288,8 +462,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn win32_event_listener_wakes_on_clipboard_and_power_messages() {
+    async fn win32_event_listener_wakes_on_clipboard_power_and_resume_messages() {
         let mut listener = Win32EventListener::spawn().expect("spawn hidden win32 event window");
+        assert!(
+            listener.watch().is_active(),
+            "listener must report active after AddClipboardFormatListener succeeds"
+        );
         let mut rx = listener.watch().subscribe();
         assert_eq!(*rx.borrow(), 0);
 
@@ -301,13 +479,41 @@ mod tests {
         let after_clip = *rx.borrow_and_update();
         assert!(after_clip >= 1);
 
+        // If the OS has a non-zero clipboard sequence number, WM_CLIPBOARDUPDATE
+        // must have stamped it on the watch.
+        #[allow(unsafe_code)]
+        let current_seq = u64::from(unsafe { GetClipboardSequenceNumber() });
+        if current_seq != 0 {
+            let stamped = listener.watch().clipboard_change_timestamp(current_seq);
+            assert!(
+                stamped.is_some_and(|ts| ts > 0),
+                "expected recorded timestamp for seq {current_seq}, got {stamped:?}"
+            );
+        }
+
         assert!(listener.post_message(WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE as usize, 0));
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
             .expect("power broadcast wakes watcher within timeout")
             .expect("watch channel remains open");
-        assert!(*rx.borrow_and_update() > after_clip);
+        let after_power = *rx.borrow_and_update();
+        assert!(after_power > after_clip);
+
+        assert!(listener.post_message(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0));
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("resume broadcast wakes watcher within timeout")
+            .expect("watch channel remains open");
+        assert!(*rx.borrow_and_update() > after_power);
+        assert!(
+            listener.watch().is_active(),
+            "listener remains active after resume re-registration"
+        );
 
         listener.shutdown();
+        assert!(
+            !listener.watch().is_active(),
+            "listener must mark watch inactive after shutdown"
+        );
     }
 }
