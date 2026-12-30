@@ -9,6 +9,7 @@ depends=('glibc' 'gcc-libs' 'vulkan-icd-loader' 'wayland' 'libxcb' 'libxkbcommon
 optdepends=(
     'wl-clipboard: clipboard sync on Wayland'
     'xclip: clipboard sync on X11'
+    'xsel: clipboard sync fallback on X11'
     'libnotify: desktop notification popups'
     'playerctl: MPRIS media player remote control'
     'wireplumber: PipeWire system volume control (wpctl)'

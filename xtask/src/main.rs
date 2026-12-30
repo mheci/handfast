@@ -987,6 +987,24 @@ fn rewrite_csproj_version(content: &str, version: &str) -> Result<String, String
     Ok(updated)
 }
 
+fn rewrite_app_manifest_version(content: &str, version: &str) -> Result<String, String> {
+    const MARKER: &str = "<assemblyIdentity version=\"";
+    let Some(start) = content.find(MARKER) else {
+        return Err("missing `<assemblyIdentity version=\"...\"` in app.manifest".to_string());
+    };
+    let val_start = start + MARKER.len();
+    let Some(rel_end) = content[val_start..].find('"') else {
+        return Err("unclosed version attribute in app.manifest".to_string());
+    };
+    let val_end = val_start + rel_end;
+    let mut updated = String::with_capacity(content.len() + 8);
+    updated.push_str(&content[..val_start]);
+    updated.push_str(version);
+    updated.push_str(".0");
+    updated.push_str(&content[val_end..]);
+    Ok(updated)
+}
+
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
@@ -1055,6 +1073,14 @@ fn bump_version_at(repo_root: &Path, version: &str) -> Result<usize, String> {
         .map_err(|e| format!("failed to read {}: {e}", csproj.display()))?;
     let new_csproj = rewrite_csproj_version(&csproj_text, version)?;
     staged_writes.push((csproj, new_csproj));
+
+    let app_manifest = repo_root.join("ui").join("winui").join("app.manifest");
+    if app_manifest.is_file() {
+        let manifest_text = std::fs::read_to_string(&app_manifest)
+            .map_err(|e| format!("failed to read {}: {e}", app_manifest.display()))?;
+        let new_manifest = rewrite_app_manifest_version(&manifest_text, version)?;
+        staged_writes.push((app_manifest, new_manifest));
+    }
 
     let total = staged_writes.len();
     for (path, content) in staged_writes {

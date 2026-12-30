@@ -2202,7 +2202,7 @@ mod tests {
             peer_locked: Some(false),
             remote_keyboard_ready: true,
             input_share_granted: true,
-            plugins: roster_plugins.clone(),
+            plugins: roster_plugins.clone().into(),
         };
 
         GuiSnapshot {

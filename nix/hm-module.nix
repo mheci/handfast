@@ -67,6 +67,7 @@ let
   desktopTools = with pkgs; [
     wl-clipboard
     xclip
+    xsel
     libnotify
     playerctl
     wireplumber
@@ -112,7 +113,7 @@ in
     withDesktopTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Expose Wayland/X11 helper tools (wl-clipboard, xclip, libnotify, playerctl, wireplumber, xdotool, xdg-utils) on the user service PATH.";
+      description = "Expose Wayland/X11 helper tools (wl-clipboard, xclip, xsel, libnotify, playerctl, wireplumber, xdotool, xdg-utils) on the user service PATH.";
     };
 
     settings = lib.mkOption {

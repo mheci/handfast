@@ -69,6 +69,7 @@
               rust-analyzer
               wl-clipboard
               xclip
+              xsel
               libnotify
               playerctl
               wireplumber

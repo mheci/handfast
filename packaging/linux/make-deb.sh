@@ -50,7 +50,7 @@ Priority: optional
 Architecture: ${arch}
 Depends: libc6 (>= ${glibc}), libgcc-s1, libvulkan1, libwayland-client0,
  libxcb1, libxkbcommon0, libxkbcommon-x11-0
-Recommends: mesa-vulkan-drivers, wl-clipboard | xclip, libnotify-bin, playerctl, wireplumber, xdotool, xdg-utils
+Recommends: mesa-vulkan-drivers, wl-clipboard | xclip | xsel, libnotify-bin, playerctl, wireplumber, xdotool, xdg-utils
 Conflicts: handfastd
 Replaces: handfastd
 Provides: handfastd

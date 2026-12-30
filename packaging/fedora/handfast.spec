@@ -22,6 +22,7 @@ Requires:       libxkbcommon-x11
 
 Recommends:     wl-clipboard
 Recommends:     xclip
+Recommends:     xsel
 Recommends:     libnotify
 Recommends:     playerctl
 Recommends:     wireplumber

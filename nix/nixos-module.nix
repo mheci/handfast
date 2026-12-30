@@ -11,6 +11,7 @@ let
   desktopTools = with pkgs; [
     wl-clipboard
     xclip
+    xsel
     libnotify
     playerctl
     wireplumber
@@ -45,7 +46,7 @@ in
     withDesktopTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Provide standard Wayland/X11 desktop integration binaries (wl-clipboard, xclip, libnotify, playerctl, wireplumber, xdotool, xdg-utils) on the user service PATH.";
+      description = "Provide standard Wayland/X11 desktop integration binaries (wl-clipboard, xclip, xsel, libnotify, playerctl, wireplumber, xdotool, xdg-utils) on the user service PATH.";
     };
   };
 
