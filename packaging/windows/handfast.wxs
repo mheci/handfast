@@ -82,6 +82,7 @@
     <Feature Id="ProductFeature" Title="Handfast" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="WinUIComponents" />
+      <ComponentRef Id="LegacyWinUiCleanup" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="SendToShortcut" />
       <ComponentRef Id="AutostartRegistry" />
@@ -89,11 +90,21 @@
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="Handfast" />
+        <Directory Id="INSTALLFOLDER" Name="Handfast">
+          <Directory Id="LEGACYWINUIDIR" Name="winui" />
+        </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder" />
       <Directory Id="SendToFolder" />
     </Directory>
+
+    <Component Id="LegacyWinUiCleanup" Directory="LEGACYWINUIDIR"
+               Guid="D8A4E2F0-7C19-4B3D-8E55-1A9C2F6B4D71">
+      <RemoveFile Id="RemoveLegacyWinUiFiles" Name="*" On="install" />
+      <RemoveFolder Id="RemoveLegacyWinUiDir" On="both" />
+      <RegistryValue Root="HKCU" Key="Software\Handfast" Name="UnifiedSingleBinary"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="HandfastExe" Guid="C3B8E0D2-5F4A-4A97-8B6E-1D2F3C4A5B60">

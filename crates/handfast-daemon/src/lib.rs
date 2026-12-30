@@ -7,9 +7,11 @@ pub mod control;
 #[cfg(all(feature = "gui", not(windows)))]
 pub mod dialogs;
 pub mod doctor;
+pub mod embedded;
 #[cfg(all(feature = "gui", not(windows)))]
 pub mod gui;
 pub mod icon;
+pub mod install_layout;
 pub mod log_tail;
 pub mod prefs;
 pub mod service;

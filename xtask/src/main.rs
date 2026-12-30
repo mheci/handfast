@@ -686,6 +686,21 @@ fn portable() -> bool {
         return false;
     };
     let suffix = std::env::consts::EXE_SUFFIX;
+    #[cfg(windows)]
+    let source = {
+        let unified = Path::new("target")
+            .join("release")
+            .join("winui")
+            .join("Handfast.exe");
+        if unified.is_file() {
+            unified
+        } else {
+            Path::new("target")
+                .join("release")
+                .join(format!("handfast{suffix}"))
+        }
+    };
+    #[cfg(not(windows))]
     let source = Path::new("target")
         .join("release")
         .join(format!("handfast{suffix}"));

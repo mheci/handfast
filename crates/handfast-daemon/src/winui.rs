@@ -1,16 +1,15 @@
-//! Native Windows launcher for the unpackaged WinUI 3 GUI (`winui\Handfast.exe`).
+//! Native Windows launcher for the unpackaged WinUI 3 GUI (`Handfast.exe`).
 //!
-//! When `handfast` (with `--features gui`) or `handfast gui [--minimized]` runs
-//! on Windows, this module locates `winui\Handfast.exe` alongside `handfast.exe`
-//! (or inside the repository's `ui/winui/bin` build tree during development) and
-//! spawns it detached, forwarding `--data-dir` and `--minimized`.
+//! Delegates installation-layout resolution to [`crate::install_layout`] so
+//! unified single-binary installs and development workspace builds share one
+//! source of truth.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-/// Canonical WinUI 3 desktop executable filename (staged under `winui\Handfast.exe`).
-pub const WINUI_EXE_NAME: &str = "Handfast.exe";
+pub use crate::install_layout::WINUI_EXE_NAME;
+use crate::install_layout::InstallLayout;
 
 /// Launch the Windows WinUI 3 desktop client.
 pub fn launch(data_dir: PathBuf, hide_console: bool, minimized: bool) -> ExitCode {
@@ -46,16 +45,8 @@ pub fn launch(data_dir: PathBuf, hide_console: bool, minimized: bool) -> ExitCod
     }
 }
 
-/// Resolve `Handfast.exe` (WinUI 3) relative to `handfast_exe` (the Rust daemon/CLI).
-///
-/// Search order:
-/// 1. `HANDFAST_WINUI_EXE` environment override (when pointing to an existing file).
-/// 2. `<exe_dir>\winui\Handfast.exe` (staged release, portable, and MSI layout).
-/// 3. Workspace development output under `<repo_root>\ui\winui\bin\**` when
-///    `handfast.exe` runs from `target\release` or `target\debug`.
-///
-/// Never matches `<exe_dir>\Handfast.exe` directly because on case-insensitive
-/// Windows NTFS that path is `handfast_exe` itself.
+/// Resolve `Handfast.exe` (WinUI 3) relative to `handfast_exe`, honoring
+/// `HANDFAST_WINUI_EXE` when set.
 #[must_use]
 pub fn find_winui_executable(handfast_exe: &Path) -> Option<PathBuf> {
     if let Some(override_path) = std::env::var_os("HANDFAST_WINUI_EXE") {
@@ -64,65 +55,10 @@ pub fn find_winui_executable(handfast_exe: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    find_winui_from_exe_path(handfast_exe)
+    InstallLayout::resolve_from(handfast_exe).gui_exe
 }
 
-#[must_use]
-fn find_winui_from_exe_path(handfast_exe: &Path) -> Option<PathBuf> {
-    let exe_dir = handfast_exe.parent()?;
-
-    let staged = exe_dir.join("winui").join(WINUI_EXE_NAME);
-    if staged.is_file() {
-        return Some(staged);
-    }
-
-    // Walk up at most 4 ancestor directories to locate a development repo root
-    // containing `ui/winui/bin/.../Handfast.exe`.
-    for ancestor in exe_dir.ancestors().skip(1).take(4) {
-        let dev_bin = ancestor.join("ui").join("winui").join("bin");
-        if dev_bin.is_dir() {
-            if let Some(found) = scan_for_winui_exe(&dev_bin, 5) {
-                return Some(found);
-            }
-        }
-    }
-
-    None
-}
-
-fn scan_for_winui_exe(dir: &Path, max_depth: usize) -> Option<PathBuf> {
-    if max_depth == 0 {
-        return None;
-    }
-    let direct = dir.join(WINUI_EXE_NAME);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut subdirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    // Prefer `Release` paths before `Debug` paths deterministically.
-    subdirs.sort_by(|a, b| {
-        let a_rel = a
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Release"));
-        let b_rel = b
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Release"));
-        b_rel.cmp(&a_rel).then_with(|| a.cmp(b))
-    });
-    for sub in subdirs {
-        if let Some(found) = scan_for_winui_exe(&sub, max_depth - 1) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Build the detached `Command` used to spawn `winui\Handfast.exe`.
+/// Build the detached `Command` used to spawn `Handfast.exe`.
 #[must_use]
 pub fn build_winui_command(winui_exe: &Path, data_dir: &Path, minimized: bool) -> Command {
     let mut cmd = Command::new(winui_exe);
@@ -153,41 +89,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_staged_sibling_and_dev_build_winui_executables() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let release_dir = root.path().join("target").join("release");
-        std::fs::create_dir_all(&release_dir).expect("mkdir target/release");
-        let handfast_exe = release_dir.join("handfast.exe");
-        std::fs::write(&handfast_exe, b"").expect("touch handfast.exe");
-
-        assert!(find_winui_from_exe_path(&handfast_exe).is_none());
-
-        // 1. Dev build fallback (`ui/winui/bin/x64/Release/net10.0-windows.../Handfast.exe`)
-        let dev_dir = root
-            .path()
-            .join("ui/winui/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64");
-        std::fs::create_dir_all(&dev_dir).expect("mkdir dev");
-        let dev_exe = dev_dir.join(WINUI_EXE_NAME);
-        std::fs::write(&dev_exe, b"pe").expect("touch dev exe");
-        assert_eq!(
-            find_winui_from_exe_path(&handfast_exe).as_deref(),
-            Some(dev_exe.as_path())
-        );
-
-        // 2. Staged `winui/Handfast.exe` has highest priority
-        let staged_dir = release_dir.join("winui");
-        std::fs::create_dir_all(&staged_dir).expect("mkdir winui");
-        let staged_exe = staged_dir.join(WINUI_EXE_NAME);
-        std::fs::write(&staged_exe, b"pe").expect("touch staged exe");
-        assert_eq!(
-            find_winui_from_exe_path(&handfast_exe).as_deref(),
-            Some(staged_exe.as_path())
-        );
-    }
-
-    #[test]
     fn build_winui_command_forwards_data_dir_and_minimized_flag() {
-        let exe = Path::new("C:\\Handfast\\winui\\Handfast.exe");
+        let exe = Path::new("C:\\Handfast\\Handfast.exe");
         let data = Path::new("C:\\Users\\me\\AppData\\Local\\handfast");
 
         let normal = build_winui_command(exe, data, false);

@@ -233,20 +233,19 @@ impl StudioClient {
         })
     }
 
-    /// Start the daemon detached (or via service registration) using `daemon_exe`.
-    pub fn start_daemon(&self, daemon_exe: PathBuf) -> Result<(), String> {
-        let log = default_log_path(&self.data_dir);
-        let service = Service::new(daemon_exe, self.data_dir.clone(), log, &SystemCommands)
-            .map_err(|e| e.to_string())?;
-        let pooled = self.checkout()?;
-        let control = pooled.client().map_err(|e| e.to_string())?;
-        service
-            .start_or_spawn_detached(control)
-            .map_err(|e| e.to_string())
+    /// Start the daemon in-process (single-process embedded daemon) unless an
+    /// external daemon is already answering on the Control Channel.
+    pub fn start_daemon(&self, _daemon_exe: PathBuf) -> Result<(), String> {
+        let _ = crate::embedded::ensure_running(&self.data_dir)?;
+        Ok(())
     }
 
-    /// Stop the running daemon using `daemon_exe`.
+    /// Stop the running daemon (in-process embedded daemon first, falling back
+    /// to external Control Channel / platform service stop).
     pub fn stop_daemon(&self, daemon_exe: PathBuf) -> Result<(), String> {
+        if crate::embedded::stop(&self.data_dir)? {
+            return Ok(());
+        }
         let log = default_log_path(&self.data_dir);
         let service = Service::new(daemon_exe, self.data_dir.clone(), log, &SystemCommands)
             .map_err(|e| e.to_string())?;
@@ -255,14 +254,12 @@ impl StudioClient {
         service.stop(control).map_err(|e| e.to_string())
     }
 
-    /// Stop the running daemon, wait up to 5 s for exit, and start it again.
+    /// Stop the running daemon, wait up to 5 s for exit, and start it again
+    /// in-process.
     pub fn restart_daemon(&self, daemon_exe: PathBuf) -> Result<(), String> {
-        let log = default_log_path(&self.data_dir);
-        let service = Service::new(daemon_exe, self.data_dir.clone(), log, &SystemCommands)
-            .map_err(|e| e.to_string())?;
+        let _ = self.stop_daemon(daemon_exe);
         let pooled = self.checkout()?;
         let control = pooled.client().map_err(|e| e.to_string())?;
-        let _ = service.stop(control);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if matches!(control.status(), Err(ControlError::NotRunning)) {
@@ -270,9 +267,8 @@ impl StudioClient {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        service
-            .start_or_spawn_detached(control)
-            .map_err(|e| e.to_string())
+        let _ = crate::embedded::ensure_running(&self.data_dir)?;
+        Ok(())
     }
 
     /// Initiate an outbound Pairing request and return the Verification Key.

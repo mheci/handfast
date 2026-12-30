@@ -954,21 +954,7 @@ fn windows_delete_task() -> Cmd {
 
 #[cfg(any(windows, test))]
 fn resolve_sibling_winui_exe(handfast_exe: &Path) -> Option<PathBuf> {
-    let exe_dir = handfast_exe.parent()?;
-    // Unified single-binary Windows install: `Handfast.exe` sits alongside
-    // `Microsoft.ui.xaml.dll` and serves both the WinUI 3 tray app and CLI/daemon.
-    if exe_dir.join("Microsoft.ui.xaml.dll").is_file() {
-        return Some(handfast_exe.to_path_buf());
-    }
-    let staged = exe_dir.join("winui").join("Handfast.exe");
-    if staged.is_file() {
-        return Some(staged);
-    }
-    let legacy_staged = exe_dir.join("winui").join("Handfast.WinUI.exe");
-    if legacy_staged.is_file() {
-        return Some(legacy_staged);
-    }
-    None
+    crate::install_layout::find_gui_exe_from(handfast_exe)
 }
 
 #[cfg(any(windows, test))]

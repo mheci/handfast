@@ -749,88 +749,10 @@ fn normalize_dir_key(data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Return `true` when `path` is a legacy split WinUI 3 GUI executable
-/// (`winui\Handfast.exe` or `ui\winui\bin\...\Handfast.exe`) that needs a
-/// separate Rust `handfast.exe` to run the daemon.
-///
-/// Unified single-binary installs place `Handfast.exe`, `handfast_daemon.dll`,
-/// and `Microsoft.ui.xaml.dll` together in `INSTALLFOLDER` (no `winui\`
-/// subfolder and no CoreCLR `*.runtimeconfig.json`), so `Handfast.exe` itself
-/// handles `daemon` and all CLI subcommands in-process.
-fn is_split_winui_gui_exe(path: &Path) -> bool {
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    if dir
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("winui"))
-        || dir.join("Handfast.runtimeconfig.json").is_file()
-        || dir.join("Handfast.WinUI.runtimeconfig.json").is_file()
-    {
-        return true;
-    }
-    // Unified NativeAOT single-binary install has `handfast_daemon.dll` directly
-    // alongside `Handfast.exe` and serves both GUI and daemon/CLI.
-    if dir.join("handfast_daemon.dll").is_file() {
-        return false;
-    }
-    dir.join("Microsoft.ui.xaml.dll").is_file()
-}
-
-/// Resolve the executable used to spawn `daemon` and register service/firewall
-/// rules. In unified single-binary Windows installs this is `current_exe()`
-/// (`Handfast.exe`) itself; in legacy split or `ui\winui\bin` dev layouts it
-/// resolves to the sibling/workspace `handfast.exe`.
+/// Resolve the executable used for service registration, updates, and
+/// Windows Firewall rules via [`handfast_daemon::install_layout::InstallLayout`].
 fn resolve_daemon_exe() -> io::Result<PathBuf> {
-    if let Some(override_exe) = std::env::var_os("HANDFAST_DAEMON_EXE") {
-        let candidate = PathBuf::from(override_exe);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-
-    let current = std::env::current_exe()?;
-    Ok(resolve_daemon_exe_from(&current))
-}
-
-fn resolve_daemon_exe_from(current: &Path) -> PathBuf {
-    let bin_name = format!("handfast{}", std::env::consts::EXE_SUFFIX);
-    let current_is_split_winui = is_split_winui_gui_exe(current);
-
-    if !current_is_split_winui
-        && current
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&bin_name))
-    {
-        return current.to_path_buf();
-    }
-
-    if let Some(dir) = current.parent() {
-        if !current_is_split_winui {
-            let sibling = dir.join(&bin_name);
-            if sibling.is_file() && !is_split_winui_gui_exe(&sibling) {
-                return sibling;
-            }
-        }
-        if let Some(parent) = dir.parent() {
-            let parent_bin = parent.join(&bin_name);
-            if parent_bin.is_file() && !is_split_winui_gui_exe(&parent_bin) {
-                return parent_bin;
-            }
-        }
-        for ancestor in dir.ancestors().take(8) {
-            let rel = ancestor.join("target").join("release").join(&bin_name);
-            if rel.is_file() {
-                return rel;
-            }
-            let dbg = ancestor.join("target").join("debug").join(&bin_name);
-            if dbg.is_file() {
-                return dbg;
-            }
-        }
-    }
-
-    current.to_path_buf()
+    Ok(handfast_daemon::install_layout::InstallLayout::resolve_current()?.daemon_exe)
 }
 
 fn parse_device_id(raw: &str) -> Result<DeviceId, String> {
@@ -1316,6 +1238,7 @@ fn execute_op(data_dir: &Path, op: BridgeOp) -> Result<Vec<u8>, String> {
                 }
                 drop(entry.single_instance.take());
             }
+            let _ = handfast_daemon::embedded::stop(data_dir);
             serialize_ok(&StoppedResp { stopped: true })
         }
     }
@@ -1824,48 +1747,5 @@ mod tests {
         assert!(cancel_stopped["error"]
             .as_str()
             .is_some_and(|e| !e.is_empty()));
-    }
-
-    #[test]
-    fn resolve_daemon_exe_skips_winui_handfast_exe_and_finds_rust_daemon() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let bin_name = format!("handfast{}", std::env::consts::EXE_SUFFIX);
-
-        // Installed layout: <install>\handfast.exe and <install>\winui\Handfast.exe
-        let install = root.path().join("Handfast");
-        let winui_dir = install.join("winui");
-        std::fs::create_dir_all(&winui_dir).expect("mkdir winui");
-        let daemon_exe = install.join(&bin_name);
-        let gui_exe = winui_dir.join(format!("Handfast{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&daemon_exe, b"daemon").expect("touch daemon");
-        std::fs::write(&gui_exe, b"gui").expect("touch gui");
-        std::fs::write(winui_dir.join("Handfast.runtimeconfig.json"), b"{}").expect("touch cfg");
-
-        assert_eq!(resolve_daemon_exe_from(&gui_exe), daemon_exe);
-        assert_eq!(resolve_daemon_exe_from(&daemon_exe), daemon_exe);
-
-        // Dev layout: ui/winui/bin/.../Handfast.exe -> target/release/handfast.exe
-        let repo = root.path().join("repo");
-        let dev_gui_dir = repo.join("ui/winui/bin/x64/Release/win-x64");
-        let target_rel = repo.join("target/release");
-        std::fs::create_dir_all(&dev_gui_dir).expect("mkdir dev gui");
-        std::fs::create_dir_all(&target_rel).expect("mkdir target/release");
-        let dev_gui_exe = dev_gui_dir.join(format!("Handfast{}", std::env::consts::EXE_SUFFIX));
-        let target_daemon = target_rel.join(&bin_name);
-        std::fs::write(&dev_gui_exe, b"gui").expect("touch dev gui");
-        std::fs::write(dev_gui_dir.join("Handfast.runtimeconfig.json"), b"{}").expect("touch cfg");
-        std::fs::write(&target_daemon, b"daemon").expect("touch target daemon");
-
-        assert_eq!(resolve_daemon_exe_from(&dev_gui_exe), target_daemon);
-
-        // Unified single-binary NativeAOT install: <install>\Handfast.exe + handfast_daemon.dll
-        // + Microsoft.ui.xaml.dll resolves to itself so Windows Firewall sees ONE binary.
-        let unified = root.path().join("Unified");
-        std::fs::create_dir_all(&unified).expect("mkdir unified");
-        let unified_exe = unified.join(format!("Handfast{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&unified_exe, b"unified").expect("touch unified");
-        std::fs::write(unified.join("handfast_daemon.dll"), b"dll").expect("touch dll");
-        std::fs::write(unified.join("Microsoft.ui.xaml.dll"), b"xaml").expect("touch xaml");
-        assert_eq!(resolve_daemon_exe_from(&unified_exe), unified_exe);
     }
 }
