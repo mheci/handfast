@@ -31,24 +31,22 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[cfg(test)]
-use crate::control::RunCommandEntry;
+use crate::control::{RunCommandEntry, MAX_STATUS_DEVICES};
 use crate::control::{
     ControlResponse, ControlServer, DaemonCommand, DaemonConfigSnapshot, DaemonStatus,
-    DeviceSummary, GuiSnapshot, IdentitySummary, PairedDevice, PairingSummary, SaveConfigRequest,
-    TransferSummary, MAX_STATUS_DEVICES,
+    DeviceSummary, GuiSnapshot, IdentitySummary, PairingSummary, SaveConfigRequest,
 };
+use crate::daemon_state::{compact_telemetry, DaemonState};
 use crate::default_data_dir;
-use crate::gui_cache::{compact_telemetry, CachedPluginConfigFields, DaemonGuiCache};
 use crate::identity;
 use crate::limits::{ShareLimits, STALE_TEMP_AGE};
 use crate::pairing;
 #[cfg(test)]
 use crate::pairing::PairingDecision;
-use crate::peer_registry::PeerRegistry;
 #[cfg(test)]
 use crate::peer_registry::PendingPrompt;
 use crate::redact;
-use crate::session::{DaemonEvent, DeviceSession, SessionLimits, TransferSetup};
+use crate::session::{DaemonEvent, DeviceSession, SessionLimits, SessionOptions, TransferSetup};
 
 /// How often to announce this device over UDP discovery when no peer is
 /// connected.
@@ -397,7 +395,7 @@ pub async fn run(
         payloads,
         limits,
         events: daemon_tx,
-        peers: PeerRegistry::default(),
+        state: DaemonState::default(),
         prompt_tx,
         prompt_task,
         started_at,
@@ -405,9 +403,6 @@ pub async fn run(
         incoming_dir: incoming_dir.clone(),
         config_file: config_path,
         log_file,
-        connected: HashMap::new(),
-        transfers: HashMap::new(),
-        gui_cache: DaemonGuiCache::default(),
         active_links: Some(active_links_tx),
         shutdown: Some(shutdown_tx),
     };
@@ -511,7 +506,7 @@ struct Daemon {
     payloads: Arc<PayloadService>,
     limits: ShareLimits,
     events: mpsc::Sender<DaemonEvent>,
-    peers: PeerRegistry,
+    state: DaemonState,
     prompt_tx: mpsc::Sender<pairing::PromptRequest>,
     prompt_task: JoinHandle<()>,
     started_at: Instant,
@@ -519,9 +514,6 @@ struct Daemon {
     incoming_dir: PathBuf,
     config_file: PathBuf,
     log_file: PathBuf,
-    connected: HashMap<DeviceId, DeviceSummary>,
-    transfers: HashMap<(DeviceId, u64), TransferSummary>,
-    gui_cache: DaemonGuiCache,
     active_links: Option<watch::Sender<bool>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -546,7 +538,7 @@ impl Daemon {
 
     fn sync_active_links_signal(&self) {
         if let Some(tx) = &self.active_links {
-            let has_links = !self.connected.is_empty();
+            let has_links = self.state.has_connected();
             if *tx.borrow() != has_links {
                 let _ = tx.send(has_links);
             }
@@ -563,38 +555,31 @@ impl Daemon {
         certificate: PeerCertificate,
     ) -> DeviceSession {
         let plugin_overrides = self.load_plugin_overrides(&peer.device_id).await;
-        let session_limits = SessionLimits {
+        let limits = SessionLimits {
             delivery_timeout: self.limits.share_delivery_timeout,
             max_queued_receives: self.limits.max_queued_receives,
         };
-        if self.desktop.files.is_some() {
-            DeviceSession::start_with_transfers_config_and_overrides(
-                peer,
-                link,
-                Arc::clone(&self.registry),
-                self.desktop.clone(),
-                self.events.clone(),
-                TransferSetup {
-                    remote_addr,
-                    certificate,
-                    payloads: Arc::clone(&self.payloads),
-                    limits: session_limits,
-                },
-                Arc::clone(&self.plugin_config),
+        let transfers = self.desktop.files.is_some().then(|| TransferSetup {
+            remote_addr,
+            certificate,
+            payloads: Arc::clone(&self.payloads),
+            limits,
+        });
+        DeviceSession::start_with_options(
+            peer,
+            link,
+            Arc::clone(&self.registry),
+            self.desktop.clone(),
+            self.events.clone(),
+            SessionOptions {
+                limits,
+                transfers,
+                config: Arc::clone(&self.plugin_config),
                 plugin_overrides,
-            )
-        } else {
-            DeviceSession::start_with_config_and_overrides(
-                peer,
-                link,
-                Arc::clone(&self.registry),
-                self.desktop.clone(),
-                self.events.clone(),
-                session_limits,
-                Arc::clone(&self.plugin_config),
-                plugin_overrides,
-            )
-        }
+                #[cfg(test)]
+                connect_probe: None,
+            },
+        )
     }
 
     async fn handle_link_event(&mut self, event: LinkEvent) {
@@ -610,15 +595,12 @@ impl Daemon {
                 let id = device_id.as_str().to_string();
                 let name = peer.device_name.as_str().to_string();
                 let device_type = peer.device_type.as_str().to_string();
-                self.connected.insert(
-                    device_id.clone(),
-                    DeviceSummary {
-                        device_id: device_id.clone(),
-                        device_name: name.clone(),
-                        device_type: device_type.clone(),
-                        connected: true,
-                    },
-                );
+                self.state.record_connected(DeviceSummary {
+                    device_id: device_id.clone(),
+                    device_name: name.clone(),
+                    device_type: device_type.clone(),
+                    connected: true,
+                });
                 if let Err(error) = Arc::clone(&self.store)
                     .run_blocking(move |store| {
                         store.record_authenticated_identity(&id, &name, &device_type)
@@ -633,17 +615,17 @@ impl Daemon {
                 }
 
                 if paired {
-                    let _ = self.peers.take_pending(&device_id);
-                    self.peers.stop_session(&device_id, "replaced");
+                    let _ = self.state.take_pending(&device_id);
+                    self.state.stop_session(&device_id, "replaced");
                     let session_link = link.clone();
                     let session = self
                         .start_session(peer, link, remote_addr, certificate)
                         .await;
                     tracing::info!(%device_id, %remote_addr, "paired link connected");
-                    self.peers
+                    self.state
                         .install_paired(device_id, session, session_link, VecDeque::new());
                 } else {
-                    self.peers.install_pending(PendingLink {
+                    self.state.install_pending(PendingLink {
                         peer,
                         certificate,
                         remote_addr,
@@ -656,11 +638,10 @@ impl Daemon {
                         "unpaired link authenticated; waiting for a pairing request"
                     );
                 }
-                self.gui_cache.invalidate_store();
                 self.sync_active_links_signal();
             }
             LinkEvent::Packet { device_id, packet } => {
-                if !self.peers.deliver_or_queue(&device_id, packet) {
+                if !self.state.deliver_or_queue(&device_id, packet) {
                     tracing::debug!(%device_id, "packet for an unknown device");
                 }
             }
@@ -675,12 +656,7 @@ impl Daemon {
                     .await;
             }
             LinkEvent::Disconnected { device_id, reason } => {
-                self.connected.remove(&device_id);
-                // A mid-transfer disconnect aborts the session without a
-                // ShareFailed, so the row would otherwise stay forever.
-                self.transfers.retain(|(id, _), _| id != &device_id);
-                self.peers.remove_peer(&device_id, &reason);
-                self.gui_cache.bump();
+                self.state.record_disconnected(&device_id, &reason);
                 self.sync_active_links_signal();
                 tracing::info!(%device_id, %reason, "device link closed");
             }
@@ -698,7 +674,7 @@ impl Daemon {
         let protocol_version = peer.protocol_version;
         if paired {
             let outcome = self
-                .peers
+                .state
                 .pairing_mut(&device_id, true)
                 .handle_for_version(&request, protocol_version);
             match outcome {
@@ -720,7 +696,7 @@ impl Daemon {
             return;
         }
 
-        let Some(pending_ref) = self.peers.pending(&device_id) else {
+        let Some(pending_ref) = self.state.pending(&device_id) else {
             tracing::warn!(%device_id, "pairing request without a pending link");
             return;
         };
@@ -729,7 +705,7 @@ impl Daemon {
         let pending_link = pending_ref.link.clone();
 
         let (action, verification_key) = {
-            let pairing_session = self.peers.pairing_mut(&device_id, false);
+            let pairing_session = self.state.pairing_mut(&device_id, false);
             match pairing_session.handle_for_version(&request, protocol_version) {
                 Ok(action) => {
                     let key = matches!(action, Some(PairingAction::RequestReceived))
@@ -740,8 +716,7 @@ impl Daemon {
                 Err(error) => {
                     tracing::warn!(%error, %device_id, "rejecting invalid pairing packet");
                     let _ = pairing_session.reject();
-                    self.peers.cancel_prompt(&device_id);
-                    self.gui_cache.bump();
+                    self.state.cancel_prompt(&device_id);
                     if let Ok(packet) = PairingRequest::reject().to_packet() {
                         let _ = pending_link.send(packet).await;
                     }
@@ -754,15 +729,14 @@ impl Daemon {
             None => {}
             Some(PairingAction::Rejected) => {
                 // Incoming `pair: false` must never open a pairing prompt.
-                self.peers.cancel_prompt(&device_id);
-                self.gui_cache.bump();
+                self.state.cancel_prompt(&device_id);
                 tracing::info!(%device_id, "peer rejected or cancelled pairing");
             }
             Some(PairingAction::Accepted) => {
                 self.complete_outbound_pairing(device_id).await;
             }
             Some(PairingAction::RequestReceived) => {
-                if self.peers.has_prompt(&device_id) {
+                if self.state.has_prompt(&device_id) {
                     tracing::debug!(%device_id, "pairing prompt already open");
                     return;
                 }
@@ -773,8 +747,7 @@ impl Daemon {
                     verification_key: verification_key.clone(),
                 };
                 let (token, cancel_rx, decision_rx) =
-                    self.peers.open_prompt(device_id.clone(), summary);
-                self.gui_cache.bump();
+                    self.state.open_prompt(device_id.clone(), summary);
                 if let Err(error) = self.prompt_tx.try_send(pairing::PromptRequest {
                     peer: pending_peer,
                     certificate: peer_cert,
@@ -784,8 +757,7 @@ impl Daemon {
                     cancel: cancel_rx,
                     decision: decision_rx,
                 }) {
-                    self.peers.cancel_prompt(&device_id);
-                    self.gui_cache.bump();
+                    self.state.cancel_prompt(&device_id);
                     tracing::warn!(?error, %device_id, "pairing prompt queue is full");
                 }
             }
@@ -795,8 +767,8 @@ impl Daemon {
     /// Pin a peer that accepted our outbound pairing request and promote its
     /// pending link into an active device session.
     async fn complete_outbound_pairing(&mut self, device_id: DeviceId) {
-        self.peers.cancel_prompt(&device_id);
-        let Some(pending) = self.peers.take_pending(&device_id) else {
+        self.state.cancel_prompt(&device_id);
+        let Some(pending) = self.state.take_pending(&device_id) else {
             tracing::warn!(%device_id, "peer accepted pairing without a pending link");
             return;
         };
@@ -808,11 +780,10 @@ impl Daemon {
             if let Ok(packet) = PairingRequest::reject().to_packet() {
                 let _ = pending.link.send(packet).await;
             }
-            self.peers.reset_unpaired(device_id);
-            self.gui_cache.bump();
+            self.state.reset_unpaired(device_id);
             return;
         }
-        self.peers.stop_session(&device_id, "replaced");
+        self.state.stop_session(&device_id, "replaced");
         let session_link = pending.link.clone();
         let queued = pending.queued;
         let session = self
@@ -823,33 +794,31 @@ impl Daemon {
                 pending.certificate,
             )
             .await;
-        self.peers
+        self.state
             .install_paired(device_id.clone(), session, session_link, queued);
-        self.gui_cache.invalidate_store();
         tracing::info!(%device_id, "outbound pairing accepted");
     }
 
     async fn unpair(&mut self, device_id: DeviceId) {
         pairing::unpin_peer(&self.store, &self.links, &device_id).await;
-        self.peers.remove_peer(&device_id, "unpaired");
-        self.gui_cache.invalidate_store();
+        self.state.record_unpaired(&device_id);
     }
 
     async fn handle_daemon_event(&mut self, event: DaemonEvent) {
         match event {
             DaemonEvent::PluginEvents { device_id, events } => {
-                self.record_transfers(&device_id, &events);
+                self.state.record_transfer_events(&device_id, &events);
                 redact::log_plugin_events(&device_id, &events);
             }
             DaemonEvent::PairingAccepted { device_id, token } => {
-                if !self.peers.take_prompt(&device_id, token) {
+                if !self.state.take_prompt(&device_id, token) {
                     return;
                 }
-                let Some(pending) = self.peers.take_pending(&device_id) else {
+                let Some(pending) = self.state.take_pending(&device_id) else {
                     tracing::warn!(%device_id, "pairing accepted without a pending link");
                     return;
                 };
-                self.peers.stop_session(&device_id, "replaced");
+                self.state.stop_session(&device_id, "replaced");
                 let session_link = pending.link.clone();
                 let queued = pending.queued;
                 let session = self
@@ -860,15 +829,13 @@ impl Daemon {
                         pending.certificate,
                     )
                     .await;
-                self.peers
+                self.state
                     .install_paired(device_id.clone(), session, session_link, queued);
-                self.gui_cache.invalidate_store();
                 tracing::info!(%device_id, "pairing accepted");
             }
             DaemonEvent::PairingRejected { device_id, token } => {
-                if self.peers.take_prompt(&device_id, token) {
-                    self.peers.reject_pairing_if_present(&device_id);
-                    self.gui_cache.bump();
+                if self.state.take_prompt(&device_id, token) {
+                    self.state.reject_pairing_if_present(&device_id);
                     tracing::info!(%device_id, "pairing rejected");
                 }
             }
@@ -879,33 +846,14 @@ impl Daemon {
                 direction,
                 total,
             } => {
-                let entry = self
-                    .transfers
-                    .entry((device_id.clone(), transfer_id))
-                    .or_insert_with(|| TransferSummary {
-                        device_id,
-                        transfer_id,
-                        bytes: 0,
-                        total,
-                        filename: None,
-                        direction: None,
-                    });
-                if filename.is_some() {
-                    entry.filename = filename;
-                }
-                entry.direction = Some(direction.to_string());
-                if entry.total.is_none() {
-                    entry.total = total;
-                }
-                self.gui_cache.bump();
+                self.state
+                    .record_transfer_started(device_id, transfer_id, filename, direction, total);
             }
             DaemonEvent::TransferFinished {
                 device_id,
                 transfer_id,
             } => {
-                if self.transfers.remove(&(device_id, transfer_id)).is_some() {
-                    self.gui_cache.bump();
-                }
+                self.state.record_transfer_finished(device_id, transfer_id);
             }
         }
     }
@@ -919,9 +867,9 @@ impl Daemon {
     /// when `PairingAccepted` creates the session.
     async fn handle_share(&mut self, event: ShareEvent) {
         let ShareEvent { device_id, packet } = event;
-        let handle = self.peers.session(&device_id).map(DeviceSession::handle);
+        let handle = self.state.session(&device_id).map(DeviceSession::handle);
         let Some(handle) = handle else {
-            if self.peers.queue_pending(&device_id, packet) {
+            if self.state.queue_pending(&device_id, packet) {
                 return;
             }
             tracing::warn!(%device_id, "share packet without a session; closing the link");
@@ -933,7 +881,7 @@ impl Daemon {
 
         if let Err(error) = handle.deliver_share(packet).await {
             tracing::warn!(%error, %device_id, "share delivery failed; closing the link");
-            self.peers.stop_session(&device_id, "share delivery failed");
+            self.state.stop_session(&device_id, "share delivery failed");
             if let Err(close_error) = self.links.close(device_id.clone()).await {
                 tracing::warn!(%close_error, %device_id, "failed to close the link");
             }
@@ -953,106 +901,24 @@ impl Daemon {
         }
     }
 
-    fn record_transfers(&mut self, device_id: &DeviceId, events: &[PluginEvent]) {
-        let mut changed = false;
-        for event in events {
-            match event {
-                PluginEvent::ShareProgress {
-                    transfer_id,
-                    bytes,
-                    total,
-                } => {
-                    let entry = self
-                        .transfers
-                        .entry((device_id.clone(), *transfer_id))
-                        .or_insert_with(|| TransferSummary {
-                            device_id: device_id.clone(),
-                            transfer_id: *transfer_id,
-                            bytes: *bytes,
-                            total: *total,
-                            filename: None,
-                            direction: None,
-                        });
-                    entry.bytes = *bytes;
-                    if total.is_some() {
-                        entry.total = *total;
-                    }
-                    changed = true;
-                }
-                PluginEvent::ShareCompleted { transfer_id, .. }
-                | PluginEvent::ShareFailed { transfer_id, .. } => {
-                    changed |= self
-                        .transfers
-                        .remove(&(device_id.clone(), *transfer_id))
-                        .is_some();
-                }
-                _ => {}
-            }
-        }
-        if changed {
-            self.gui_cache.bump();
-        }
-    }
-
-    fn build_status_from_records(
-        &self,
-        records: &[handfast_store::DeviceRecord],
-    ) -> Result<DaemonStatus, StoreError> {
-        let mut paired = Vec::with_capacity(records.len());
-        for record in records {
-            let device_id =
-                DeviceId::new(&record.id).map_err(|error| StoreError::Data(error.to_string()))?;
-            paired.push(PairedDevice {
-                connected: self.connected.contains_key(&device_id),
-                device_id,
-                device_name: record.name.clone(),
-                device_type: record.device_type.clone(),
-            });
-        }
-        paired.sort_by(|left, right| left.device_id.as_str().cmp(right.device_id.as_str()));
-
-        let mut connected: Vec<DeviceSummary> = self.connected.values().cloned().collect();
-        connected.sort_by(|left, right| left.device_id.as_str().cmp(right.device_id.as_str()));
-
-        let mut pending_pairings = self.peers.pending_pairings();
-
-        let mut transfers: Vec<TransferSummary> = self.transfers.values().cloned().collect();
-        transfers.sort_by(|left, right| {
-            left.device_id
-                .as_str()
-                .cmp(right.device_id.as_str())
-                .then(left.transfer_id.cmp(&right.transfer_id))
-        });
-
-        let truncated = connected.len() > MAX_STATUS_DEVICES
-            || paired.len() > MAX_STATUS_DEVICES
-            || pending_pairings.len() > MAX_STATUS_DEVICES;
-        connected.truncate(MAX_STATUS_DEVICES);
-        paired.truncate(MAX_STATUS_DEVICES);
-        pending_pairings.truncate(MAX_STATUS_DEVICES);
-
-        Ok(DaemonStatus {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            pid: std::process::id(),
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            identity: self.identity.clone(),
-            incoming_dir: self.incoming_dir.clone(),
-            connected,
-            paired,
-            pending_pairings,
-            transfers,
-            truncated,
-        })
-    }
-
     async fn status(&self) -> Result<DaemonStatus, StoreError> {
-        if let Some(store_snap) = self.gui_cache.store_snapshot.as_ref() {
-            return self.build_status_from_records(&store_snap.paired_devices);
+        if let Some(store_snap) = self.state.cached_store_snapshot() {
+            return self.state.build_status_from_records(
+                &self.identity,
+                &self.incoming_dir,
+                self.started_at,
+                &store_snap.paired_devices,
+            );
         }
         let records = Arc::clone(&self.store)
             .run_blocking(|store| store.paired_devices())
             .await?;
-        self.build_status_from_records(&records)
+        self.state.build_status_from_records(
+            &self.identity,
+            &self.incoming_dir,
+            self.started_at,
+            &records,
+        )
     }
 
     async fn handle_command(&mut self, command: DaemonCommand) {
@@ -1062,7 +928,7 @@ impl Daemon {
                 path,
                 reply,
             } => {
-                let Some(session) = self.peers.session(&device_id) else {
+                let Some(session) = self.state.session(&device_id) else {
                     let _ = reply.send(ControlResponse::Err {
                         message: format!("device {device_id} is not connected"),
                     });
@@ -1104,10 +970,7 @@ impl Daemon {
                 fingerprint,
                 reply,
             } => {
-                let response = self.peers.decide_prompt(&device_id, accept, &fingerprint);
-                if matches!(response, ControlResponse::Decided) {
-                    self.gui_cache.bump();
-                }
+                let response = self.state.decide_prompt(&device_id, accept, &fingerprint);
                 let _ = reply.send(response);
             }
             DaemonCommand::PairRequest { device_id, reply } => {
@@ -1123,7 +986,7 @@ impl Daemon {
                 action,
                 reply,
             } => {
-                let Some(session) = self.peers.session(&device_id) else {
+                let Some(session) = self.state.session(&device_id) else {
                     let _ = reply.send(ControlResponse::Err {
                         message: format!("device {device_id} is not connected"),
                     });
@@ -1178,7 +1041,7 @@ impl Daemon {
                 let _ = reply.send(response);
             }
             DaemonCommand::GetSftpCredentials { device_id, reply } => {
-                let Some(session) = self.peers.session(&device_id) else {
+                let Some(session) = self.state.session(&device_id) else {
                     let _ = reply.send(ControlResponse::Err {
                         message: format!("device {device_id} is not connected"),
                     });
@@ -1195,7 +1058,7 @@ impl Daemon {
                 transfer_id,
                 reply,
             } => {
-                let Some(session) = self.peers.session(&device_id) else {
+                let Some(session) = self.state.session(&device_id) else {
                     let _ = reply.send(ControlResponse::Err {
                         message: format!("device {device_id} is not connected"),
                     });
@@ -1214,9 +1077,7 @@ impl Daemon {
     }
 
     async fn gui_snapshot_if_changed(&mut self, since_revision: u64) -> ControlResponse {
-        let rev = self
-            .gui_cache
-            .effective_revision(self.peers.session_telemetry_revision_sum());
+        let rev = self.state.effective_revision();
         if since_revision != 0 && since_revision == rev {
             return ControlResponse::GuiSnapshotUnchanged {
                 revision: rev,
@@ -1233,25 +1094,28 @@ impl Daemon {
     }
 
     async fn gui_snapshot(&mut self) -> Result<(u64, GuiSnapshot), String> {
-        let revision = self
-            .gui_cache
-            .effective_revision(self.peers.session_telemetry_revision_sum());
+        let revision = self.state.effective_revision();
 
-        if self.gui_cache.store_snapshot.is_none() {
+        if self.state.cached_store_snapshot().is_none() {
             let fresh = Arc::clone(&self.store)
                 .run_blocking(|store| store.gui_state_snapshot())
                 .await
                 .map_err(|e| e.to_string())?;
-            self.gui_cache.store_snapshot = Some(fresh);
+            self.state.set_store_snapshot(fresh);
         }
 
         let store_snap = self
-            .gui_cache
-            .store_snapshot
-            .as_ref()
+            .state
+            .cached_store_snapshot()
             .ok_or_else(|| "store cache missing".to_string())?;
         let status = self
-            .build_status_from_records(&store_snap.paired_devices)
+            .state
+            .build_status_from_records(
+                &self.identity,
+                &self.incoming_dir,
+                self.started_at,
+                &store_snap.paired_devices,
+            )
             .map_err(|e| e.to_string())?;
 
         let global_plugin_overrides = store_snap.global_plugin_overrides.clone();
@@ -1268,16 +1132,14 @@ impl Daemon {
             .as_ref()
             .map(PathBuf::from);
 
+        let registry = &self.registry;
+        let desktop = &self.desktop;
         let roster_plugins = self
-            .gui_cache
-            .roster_plugins
-            .get_or_insert_with(|| self.registry.plugin_slots(&self.desktop))
-            .clone();
+            .state
+            .roster_plugins_or_init(|| registry.plugin_slots(desktop))
+            .to_vec();
 
-        let cached_cfg = self
-            .gui_cache
-            .plugin_config_fields
-            .get_or_insert_with(|| CachedPluginConfigFields::from_config(&self.plugin_config));
+        let cached_cfg = self.state.plugin_config_fields_or_init(&self.plugin_config);
         let config = DaemonConfigSnapshot {
             configured_device_name,
             configured_incoming_dir,
@@ -1289,10 +1151,10 @@ impl Daemon {
             log_file: self.log_file.clone(),
         };
 
-        let session_ids = self.peers.sorted_session_ids();
+        let session_ids = self.state.sorted_session_ids();
         let mut telemetry = Vec::with_capacity(session_ids.len());
         for device_id in session_ids {
-            if let Some(session) = self.peers.session(&device_id) {
+            if let Some(session) = self.state.session(&device_id) {
                 if let Some(item) = session.handle().telemetry().await {
                     telemetry.push((device_id, compact_telemetry(item)));
                 }
@@ -1338,7 +1200,7 @@ impl Daemon {
             };
         }
 
-        let active_ids = self.peers.sorted_session_ids();
+        let active_ids = self.state.sorted_session_ids();
         let plugin_for_store = plugin.clone();
         let sessions_without_override = match Arc::clone(&self.store)
             .run_blocking(move |store| {
@@ -1366,7 +1228,7 @@ impl Daemon {
 
         let effective = enabled.unwrap_or(host_default) && host_default;
         for dev_id in sessions_without_override {
-            if let Some(session) = self.peers.session(&dev_id) {
+            if let Some(session) = self.state.session(&dev_id) {
                 if let Err(error) = session
                     .handle()
                     .set_plugin_enabled(plugin.clone(), effective)
@@ -1376,7 +1238,7 @@ impl Daemon {
                 }
             }
         }
-        self.gui_cache.invalidate_store();
+        self.state.invalidate_store();
         ControlResponse::PluginUpdated
     }
 
@@ -1422,12 +1284,12 @@ impl Daemon {
             }
         };
 
-        if let Some(session) = self.peers.session(&device_id) {
+        if let Some(session) = self.state.session(&device_id) {
             if let Err(error) = session.handle().set_plugin_enabled(plugin, effective).await {
                 return ControlResponse::Err { message: error };
             }
         }
-        self.gui_cache.invalidate_store();
+        self.state.invalidate_store();
         ControlResponse::PluginUpdated
     }
 
@@ -1521,25 +1383,25 @@ impl Daemon {
         let plugins_changed = parsed != *self.plugin_config;
         let restart_required = effective_name != self.identity.device_name
             || effective_incoming != self.incoming_dir
-            || (plugins_changed && self.peers.has_sessions());
+            || (plugins_changed && self.state.has_sessions());
 
         self.desktop.reconfigure_opt_in(
             parsed.contacts_directory().as_deref(),
             parsed.mmtelephony_enabled(),
         );
         self.plugin_config = Arc::new(parsed);
-        self.gui_cache.invalidate_config();
+        self.state.invalidate_config();
 
         ControlResponse::ConfigSaved { restart_required }
     }
 
     async fn initiate_pairing(&mut self, device_id: &DeviceId) -> ControlResponse {
-        if self.peers.has_session(device_id) {
+        if self.state.has_session(device_id) {
             return ControlResponse::Err {
                 message: format!("device {device_id} is already paired"),
             };
         }
-        let Some(pending) = self.peers.pending(device_id) else {
+        let Some(pending) = self.state.pending(device_id) else {
             return ControlResponse::Err {
                 message: format!("device {device_id} is not connected"),
             };
@@ -1547,7 +1409,7 @@ impl Daemon {
         let peer_cert = pending.certificate.clone();
         let link = pending.link.clone();
         let (packet, verification_key) = {
-            let pairing = self.peers.pairing_mut(device_id, false);
+            let pairing = self.state.pairing_mut(device_id, false);
             let packet = match pairing.request_now_packet() {
                 Ok(packet) => packet,
                 Err(error) => {
@@ -1562,7 +1424,7 @@ impl Daemon {
             (packet, verification_key)
         };
         if let Err(error) = link.send(packet).await {
-            self.peers.reject_pairing_if_present(device_id);
+            self.state.reject_pairing_if_present(device_id);
             return ControlResponse::Err {
                 message: format!("failed to send pairing request: {error}"),
             };
@@ -1572,7 +1434,7 @@ impl Daemon {
     }
 
     async fn handle_unpair_command(&mut self, device_id: DeviceId) -> ControlResponse {
-        let active_link = self.peers.active_link(&device_id);
+        let active_link = self.state.active_link(&device_id);
         let known_in_store = {
             let id = device_id.as_str().to_string();
             Arc::clone(&self.store)
@@ -1586,7 +1448,7 @@ impl Daemon {
             };
         }
         if let Some(link) = active_link {
-            let packet = self.peers.pairing_mut(&device_id, true).unpair_packet();
+            let packet = self.state.pairing_mut(&device_id, true).unpair_packet();
             if let Ok(packet) = packet {
                 if let Err(error) = link.send(packet).await {
                     tracing::debug!(%error, %device_id, "failed to send unpair packet");
@@ -1605,14 +1467,14 @@ impl Daemon {
     ) {
         let Daemon {
             links,
-            peers,
+            state,
             prompt_task,
             ..
         } = self;
         let _ = discovery_stop.send(true);
         links.shutdown();
 
-        let mut session_tasks = peers.shutdown_all();
+        let mut session_tasks = state.shutdown_all();
         prompt_task.abort();
 
         let mut discovery_task = discovery_task;
@@ -2153,7 +2015,7 @@ mod tests {
             payloads,
             limits: ShareLimits::default(),
             events,
-            peers: PeerRegistry::default(),
+            state: DaemonState::default(),
             prompt_tx,
             prompt_task: tokio::spawn(async {}),
             started_at: Instant::now(),
@@ -2167,9 +2029,6 @@ mod tests {
             incoming_dir: directory.path().join("incoming"),
             config_file: directory.path().join("plugins.toml"),
             log_file: directory.path().join("handfast.log"),
-            connected: HashMap::new(),
-            transfers: HashMap::new(),
-            gui_cache: DaemonGuiCache::default(),
             active_links: None,
             shutdown: Some(shutdown),
         };
@@ -2193,7 +2052,7 @@ mod tests {
         assert!(!*paired, "the link starts unpaired");
         daemon.handle_link_event(connected).await;
         assert!(
-            daemon.peers.has_pending(&device_id),
+            daemon.state.has_pending(&device_id),
             "the link waits for pairing"
         );
 
@@ -2228,11 +2087,11 @@ mod tests {
         daemon.handle_share(racing_share).await;
 
         assert!(
-            !daemon.peers.has_sessions(),
+            !daemon.state.has_sessions(),
             "a share during pairing creates no session"
         );
         assert!(
-            daemon.peers.has_pending(&device_id),
+            daemon.state.has_pending(&device_id),
             "a share during pairing keeps the pending link"
         );
         assert!(
@@ -2247,7 +2106,7 @@ mod tests {
             })
             .await;
         assert!(
-            daemon.peers.has_session(&device_id),
+            daemon.state.has_session(&device_id),
             "PairingAccepted creates the session"
         );
 
@@ -2281,7 +2140,7 @@ mod tests {
         assert_eq!(texts[1], "after pairing", "the later share is delivered");
 
         let session = daemon
-            .peers
+            .state
             .take_session_for_test(&device_id)
             .expect("the session exists");
         session.handle().stop("test done".to_string());
@@ -2374,7 +2233,7 @@ mod tests {
             )),
             limits: ShareLimits::default(),
             events,
-            peers: PeerRegistry::default(),
+            state: DaemonState::default(),
             prompt_tx,
             prompt_task,
             started_at: Instant::now(),
@@ -2388,9 +2247,6 @@ mod tests {
             incoming_dir: directory.join("incoming"),
             config_file: directory.join("plugins.toml"),
             log_file: directory.join("handfast.log"),
-            connected: HashMap::new(),
-            transfers: HashMap::new(),
-            gui_cache: DaemonGuiCache::default(),
             active_links: None,
             shutdown: Some(shutdown),
         };
@@ -2414,15 +2270,12 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         for index in 0..=MAX_STATUS_DEVICES {
             let device_id = DeviceId::new(format!("{index:032x}")).expect("a device id");
-            daemon.connected.insert(
-                device_id.clone(),
-                DeviceSummary {
-                    device_id,
-                    device_name: "Peer".to_string(),
-                    device_type: "phone".to_string(),
-                    connected: true,
-                },
-            );
+            daemon.state.record_connected(DeviceSummary {
+                device_id,
+                device_name: "Peer".to_string(),
+                device_type: "phone".to_string(),
+                connected: true,
+            });
         }
 
         let status = daemon.status().await.expect("build the status");
@@ -2465,7 +2318,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
 
         let (reply, reply_rx) = oneshot::channel();
         daemon
@@ -2486,7 +2339,7 @@ mod tests {
             PairingDecision::Accept
         );
         assert!(
-            daemon.peers.has_prompt(&peer),
+            daemon.state.has_prompt(&peer),
             "the prompt stays until the task reports the outcome"
         );
 
@@ -2502,7 +2355,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
 
         let (reply, reply_rx) = oneshot::channel();
         daemon
@@ -2564,7 +2417,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, _decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
 
         let (reply, reply_rx) = oneshot::channel();
         daemon
@@ -2609,7 +2462,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, mut decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
         decision_rx.close();
 
         let (reply, reply_rx) = oneshot::channel();
@@ -2641,7 +2494,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, mut decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
 
         let (reply, reply_rx) = oneshot::channel();
         daemon
@@ -2698,7 +2551,7 @@ mod tests {
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
         let (prompt, _decision_rx) = pending_prompt(&peer);
-        daemon.peers.insert_prompt_for_test(peer.clone(), prompt);
+        daemon.state.insert_prompt_for_test(peer.clone(), prompt);
 
         let status = daemon.status().await.expect("build the status");
         assert_eq!(status.pending_pairings.len(), 1);
@@ -2717,16 +2570,12 @@ mod tests {
             Arc::new(Store::open(directory.path().join("state.db")).expect("open the store"));
         let (mut daemon, links, manager_task) = status_daemon(store, directory.path()).await;
         let peer = DeviceId::new("fedcba9876543210fedcba9876543210").expect("a device id");
-        daemon.transfers.insert(
-            (peer.clone(), 1),
-            TransferSummary {
-                device_id: peer.clone(),
-                transfer_id: 1,
-                bytes: 1024,
-                total: Some(4096),
-                filename: Some("test.bin".to_string()),
-                direction: Some("inbound".to_string()),
-            },
+        daemon.state.record_transfer_started(
+            peer.clone(),
+            1,
+            Some("test.bin".to_string()),
+            "inbound",
+            Some(4096),
         );
 
         daemon
@@ -2736,7 +2585,7 @@ mod tests {
             })
             .await;
         assert!(
-            daemon.transfers.is_empty(),
+            daemon.state.transfers_is_empty(),
             "a mid-transfer disconnect drops the row"
         );
 
@@ -2827,7 +2676,7 @@ mod tests {
             .handle_pairing_request(peer.clone(), PairingRequest::reject(), link.clone(), false)
             .await;
         assert!(
-            !daemon.peers.has_any_prompts(),
+            !daemon.state.has_any_prompts(),
             "incoming pair:false must never open a prompt"
         );
 
@@ -2842,7 +2691,7 @@ mod tests {
             )
             .await;
         let summary = daemon
-            .peers
+            .state
             .prompt_summary(&peer_id)
             .expect("prompt opened");
         let expected_key = daemon.tls.verification_key(&cert, Some(ts));
@@ -2857,7 +2706,7 @@ mod tests {
             .handle_pairing_request(peer, PairingRequest::reject(), link, false)
             .await;
         assert!(
-            !daemon.peers.has_any_prompts(),
+            !daemon.state.has_any_prompts(),
             "incoming pair:false cancels the pending prompt"
         );
 
@@ -2932,7 +2781,7 @@ mod tests {
             )),
             limits: ShareLimits::default(),
             events,
-            peers: PeerRegistry::default(),
+            state: DaemonState::default(),
             prompt_tx,
             prompt_task,
             started_at: Instant::now(),
@@ -2946,9 +2795,6 @@ mod tests {
             incoming_dir: directory.path().join("incoming"),
             config_file: directory.path().join("plugins.toml"),
             log_file: directory.path().join("handfast.log"),
-            connected: HashMap::new(),
-            transfers: HashMap::new(),
-            gui_cache: DaemonGuiCache::default(),
             active_links: None,
             shutdown: Some(shutdown),
         };
@@ -3012,7 +2858,7 @@ mod tests {
             .expect("PairingRequest arrives")
             .expect("manager running");
         daemon.handle_link_event(pair_event).await;
-        assert!(daemon.peers.has_session(&peer_id), "session started");
+        assert!(daemon.state.has_session(&peer_id), "session started");
         assert!(
             store
                 .trust_table()
@@ -3064,7 +2910,7 @@ mod tests {
             reply_rx.await.expect("unpair replies"),
             ControlResponse::Unpaired
         );
-        assert!(!daemon.peers.has_session(&peer_id));
+        assert!(!daemon.state.has_session(&peer_id));
         assert!(store.trust_table().expect("read trust table").is_empty());
 
         let _ = peer.close().await;
@@ -3127,7 +2973,7 @@ mod tests {
             )),
             limits: ShareLimits::default(),
             events,
-            peers: PeerRegistry::default(),
+            state: DaemonState::default(),
             prompt_tx,
             prompt_task,
             started_at: Instant::now(),
@@ -3141,9 +2987,6 @@ mod tests {
             incoming_dir: directory.path().join("incoming"),
             config_file: directory.path().join("plugins.toml"),
             log_file: directory.path().join("handfast.log"),
-            connected: HashMap::new(),
-            transfers: HashMap::new(),
-            gui_cache: DaemonGuiCache::default(),
             active_links: None,
             shutdown: Some(shutdown),
         };
@@ -3397,14 +3240,14 @@ mod tests {
                 paired: true,
             })
             .await;
-        assert!(daemon.peers.has_session(&peer_id));
+        assert!(daemon.state.has_session(&peer_id));
 
         daemon
             .handle_pairing_request(peer, PairingRequest::unpair(), link, true)
             .await;
 
         assert!(
-            !daemon.peers.has_session(&peer_id),
+            !daemon.state.has_session(&peer_id),
             "incoming unpair stops and removes the active session"
         );
         assert!(

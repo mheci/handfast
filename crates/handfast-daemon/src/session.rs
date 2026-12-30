@@ -152,6 +152,35 @@ pub struct TransferSetup {
     pub limits: SessionLimits,
 }
 
+/// Configuration bundle for starting a [`DeviceSession`].
+pub struct SessionOptions {
+    /// Session queue bounds.
+    pub limits: SessionLimits,
+    /// Optional payload transfer wiring. Active only when the desktop also
+    /// provides a Files adapter.
+    pub transfers: Option<TransferSetup>,
+    /// Host-wide plugin configuration.
+    pub config: Arc<PluginConfig>,
+    /// Per-device effective plugin enable/disable overrides.
+    pub plugin_overrides: Vec<(&'static str, bool)>,
+    /// Optional test-only probe counting payload connect completions.
+    #[cfg(test)]
+    pub connect_probe: Option<Arc<AtomicUsize>>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            limits: SessionLimits::default(),
+            transfers: None,
+            config: Arc::new(PluginConfig::new()),
+            plugin_overrides: Vec::new(),
+            #[cfg(test)]
+            connect_probe: None,
+        }
+    }
+}
+
 /// A running session and its handle.
 pub struct DeviceSession {
     task: JoinHandle<()>,
@@ -159,187 +188,39 @@ pub struct DeviceSession {
 }
 
 impl DeviceSession {
-    /// Start a session for an authenticated, paired link without transfers.
+    /// Start a session with explicit [`SessionOptions`].
     ///
-    /// Convenience wrapper used by the session tests, which have no config to
-    /// pass. The daemon always uses [`DeviceSession::start_with_config`].
-    #[cfg(test)]
-    pub fn start(
+    /// The transfer runner is wired only when both `options.transfers` and
+    /// `desktop.files` are present.
+    pub fn start_with_options(
         peer: Identity,
         link: LinkHandle,
         registry: Arc<Registry>,
         desktop: Desktop,
         events: mpsc::Sender<DaemonEvent>,
-        limits: SessionLimits,
+        options: SessionOptions,
     ) -> Self {
-        Self::start_with_config_and_overrides(
-            peer,
-            link,
-            registry,
-            desktop,
-            events,
-            limits,
-            Arc::new(PluginConfig::new()),
-            Vec::new(),
-        )
-    }
-
-    /// Start a session with explicit plugin settings and per-device enablement
-    /// overrides loaded from the store.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_config_and_overrides(
-        peer: Identity,
-        link: LinkHandle,
-        registry: Arc<Registry>,
-        desktop: Desktop,
-        events: mpsc::Sender<DaemonEvent>,
-        limits: SessionLimits,
-        config: Arc<PluginConfig>,
-        plugin_overrides: Vec<(&'static str, bool)>,
-    ) -> Self {
-        Self::start_inner(
-            peer,
-            link,
-            registry,
-            desktop,
-            events,
-            limits,
-            None,
-            config,
-            plugin_overrides,
-        )
-    }
-
-    /// Start a session with the share transfer runner.
-    ///
-    /// The runner exists only when the desktop has a Files adapter. Without one
-    /// the share plugin is disabled, so no transfer intent can arrive and an
-    /// outbound share is unavailable.
-    ///
-    /// Test-only, like [`DeviceSession::start`]: the daemon passes its config
-    /// through `start_with_transfers_config`.
-    #[cfg(test)]
-    pub fn start_with_transfers(
-        peer: Identity,
-        link: LinkHandle,
-        registry: Arc<Registry>,
-        desktop: Desktop,
-        events: mpsc::Sender<DaemonEvent>,
-        setup: TransferSetup,
-    ) -> Self {
-        let deps = desktop.files.clone().map(|files| TransferDeps {
-            peer: PayloadPeer {
-                device_id: peer.device_id.clone(),
-                address: setup.remote_addr,
-                certificate: setup.certificate,
-            },
-            files,
-            payloads: setup.payloads,
-            max_queued_receives: setup.limits.max_queued_receives,
-            #[cfg(test)]
-            connects: Arc::new(AtomicUsize::new(0)),
-        });
-        Self::start_inner(
-            peer,
-            link,
-            registry,
-            desktop,
-            events,
-            setup.limits,
-            deps,
-            Arc::new(PluginConfig::new()),
-            Vec::new(),
-        )
-    }
-
-    /// Start a session with the share transfer runner, explicit plugin
-    /// settings, and per-device enablement overrides loaded from the store.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_transfers_config_and_overrides(
-        peer: Identity,
-        link: LinkHandle,
-        registry: Arc<Registry>,
-        desktop: Desktop,
-        events: mpsc::Sender<DaemonEvent>,
-        setup: TransferSetup,
-        config: Arc<PluginConfig>,
-        plugin_overrides: Vec<(&'static str, bool)>,
-    ) -> Self {
-        let deps = desktop.files.clone().map(|files| TransferDeps {
-            peer: PayloadPeer {
-                device_id: peer.device_id.clone(),
-                address: setup.remote_addr,
-                certificate: setup.certificate,
-            },
-            files,
-            payloads: setup.payloads,
-            max_queued_receives: setup.limits.max_queued_receives,
-            #[cfg(test)]
-            connects: Arc::new(AtomicUsize::new(0)),
-        });
-        Self::start_inner(
-            peer,
-            link,
-            registry,
-            desktop,
-            events,
-            setup.limits,
-            deps,
-            config,
-            plugin_overrides,
-        )
-    }
-
-    /// Start a session and return the connect-completion probe. Test only.
-    #[cfg(test)]
-    pub fn start_with_probe(
-        peer: Identity,
-        link: LinkHandle,
-        registry: Arc<Registry>,
-        desktop: Desktop,
-        events: mpsc::Sender<DaemonEvent>,
-        setup: TransferSetup,
-    ) -> (Self, Arc<AtomicUsize>) {
-        let connects = Arc::new(AtomicUsize::new(0));
-        let deps = desktop.files.clone().map(|files| TransferDeps {
-            peer: PayloadPeer {
-                device_id: peer.device_id.clone(),
-                address: setup.remote_addr,
-                certificate: setup.certificate,
-            },
-            files,
-            payloads: setup.payloads,
-            max_queued_receives: setup.limits.max_queued_receives,
-            connects: Arc::clone(&connects),
-        });
-        (
-            Self::start_inner(
-                peer,
-                link,
-                registry,
-                desktop,
-                events,
-                setup.limits,
-                deps,
-                Arc::new(PluginConfig::new()),
-                Vec::new(),
-            ),
-            connects,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_inner(
-        peer: Identity,
-        link: LinkHandle,
-        registry: Arc<Registry>,
-        desktop: Desktop,
-        events: mpsc::Sender<DaemonEvent>,
-        limits: SessionLimits,
-        deps: Option<TransferDeps>,
-        config: Arc<PluginConfig>,
-        plugin_overrides: Vec<(&'static str, bool)>,
-    ) -> Self {
+        let limits = options
+            .transfers
+            .as_ref()
+            .map_or(options.limits, |setup| setup.limits);
+        #[cfg(test)]
+        let connect_probe = options.connect_probe;
+        let deps = match (desktop.files.clone(), options.transfers) {
+            (Some(files), Some(setup)) => Some(TransferDeps {
+                peer: PayloadPeer {
+                    device_id: peer.device_id.clone(),
+                    address: setup.remote_addr,
+                    certificate: setup.certificate,
+                },
+                files,
+                payloads: setup.payloads,
+                max_queued_receives: setup.limits.max_queued_receives,
+                #[cfg(test)]
+                connects: connect_probe.unwrap_or_else(|| Arc::new(AtomicUsize::new(0))),
+            }),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         let (stop_tx, stop_rx) = watch::channel(None);
         let telemetry_revision = Arc::new(AtomicU64::new(1));
@@ -369,11 +250,34 @@ impl DeviceSession {
                 overflow_clipboard_notify,
             },
             deps,
-            config,
-            plugin_overrides,
+            options.config,
+            options.plugin_overrides,
             telemetry_revision,
         ));
         Self { task, handle }
+    }
+
+    /// Start a default-configured session without transfers. Test convenience.
+    #[cfg(test)]
+    pub fn start(
+        peer: Identity,
+        link: LinkHandle,
+        registry: Arc<Registry>,
+        desktop: Desktop,
+        events: mpsc::Sender<DaemonEvent>,
+        limits: SessionLimits,
+    ) -> Self {
+        Self::start_with_options(
+            peer,
+            link,
+            registry,
+            desktop,
+            events,
+            SessionOptions {
+                limits,
+                ..SessionOptions::default()
+            },
+        )
     }
 
     /// Deliver one packet to the session.
@@ -503,6 +407,18 @@ impl SessionHandle {
         }
     }
 
+    async fn request_reply<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<T>) -> SessionInput,
+    ) -> Result<T, SessionError> {
+        let (reply, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(self.delivery_timeout, self.tx.send(build(reply))).await {
+            Ok(Ok(())) => reply_rx.await.map_err(|_| SessionError::Closed),
+            Ok(Err(_)) => Err(SessionError::Closed),
+            Err(_) => Err(SessionError::Full),
+        }
+    }
+
     /// Queue one outbound file and wait for the payload to finish.
     ///
     /// Waits up to the session delivery timeout for room in the session queue,
@@ -515,20 +431,9 @@ impl SessionHandle {
     /// delivery timeout or the session stopped before it replied. Otherwise
     /// returns the file, packet or payload failure.
     pub async fn share_file(&self, path: PathBuf) -> Result<TransferOutcome, TransferError> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx.send(SessionInput::ShareFile { path, reply }),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(SessionError::Closed.into()),
-            Err(_) => return Err(SessionError::Full.into()),
-        }
-        reply_rx
+        self.request_reply(|reply| SessionInput::ShareFile { path, reply })
             .await
-            .map_err(|_| TransferError::Session(SessionError::Closed))?
+            .map_err(TransferError::from)?
     }
 
     /// Execute an outbound plugin action on this session and wait for dispatch.
@@ -538,48 +443,24 @@ impl SessionHandle {
     /// Fails when the session queue is full, the session has closed, or the
     /// plugin rejected or failed the action.
     pub async fn act(&self, action: PluginAction) -> Result<(), String> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx.send(SessionInput::Action { action, reply }),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
-            Err(_) => return Err(SessionError::Full.to_string()),
-        }
-        reply_rx
+        self.request_reply(|reply| SessionInput::Action { action, reply })
             .await
-            .map_err(|_| SessionError::Closed.to_string())?
+            .map_err(|error| error.to_string())?
     }
 
     /// Snapshot structured live telemetry for this active session.
     pub async fn telemetry(&self) -> Option<DeviceTelemetry> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx.send(SessionInput::Telemetry { reply }),
-        )
-        .await
-        {
-            Ok(Ok(())) => reply_rx.await.ok(),
-            _ => None,
-        }
+        self.request_reply(|reply| SessionInput::Telemetry { reply })
+            .await
+            .ok()
     }
 
     /// Fetch on-demand SFTP credentials for this active session, if mounted.
     pub async fn sftp_credentials(&self) -> Option<SftpCredentials> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx.send(SessionInput::SftpCredentials { reply }),
-        )
-        .await
-        {
-            Ok(Ok(())) => reply_rx.await.ok().flatten(),
-            _ => None,
-        }
+        self.request_reply(|reply| SessionInput::SftpCredentials { reply })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Hot-enable or hot-disable one plugin on this active session.
@@ -588,24 +469,13 @@ impl SessionHandle {
     ///
     /// Fails when the session is closed, busy, or the plugin reports an error.
     pub async fn set_plugin_enabled(&self, plugin: String, enabled: bool) -> Result<(), String> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx.send(SessionInput::SetPluginEnabled {
-                plugin,
-                enabled,
-                reply,
-            }),
-        )
+        self.request_reply(|reply| SessionInput::SetPluginEnabled {
+            plugin,
+            enabled,
+            reply,
+        })
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
-            Err(_) => return Err(SessionError::Full.to_string()),
-        }
-        reply_rx
-            .await
-            .map_err(|_| SessionError::Closed.to_string())?
+        .map_err(|error| error.to_string())?
     }
 
     /// Cancel an active or queued inbound or outbound transfer by `transfer_id`.
@@ -617,19 +487,9 @@ impl SessionHandle {
     ///
     /// Fails when the session queue is full or the session has closed.
     pub async fn cancel_transfer(&self, transfer_id: u64) -> Result<bool, String> {
-        let (reply, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(
-            self.delivery_timeout,
-            self.tx
-                .send(SessionInput::CancelTransfer { transfer_id, reply }),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(SessionError::Closed.to_string()),
-            Err(_) => return Err(SessionError::Full.to_string()),
-        }
-        reply_rx.await.map_err(|_| SessionError::Closed.to_string())
+        self.request_reply(|reply| SessionInput::CancelTransfer { transfer_id, reply })
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Stop the session. `on_disconnect` runs before the task exits.
@@ -1472,17 +1332,21 @@ mod tests {
     ) {
         let (events, events_rx) = mpsc::channel(64);
         let (link_tx, link_rx) = mpsc::channel(8);
-        let session = DeviceSession::start_with_transfers(
+        let session = DeviceSession::start_with_options(
             peer_identity(),
             LinkHandle::from_channel(peer_id(), link_tx),
             Arc::new(registry()),
             desktop.desktop(),
             events,
-            TransferSetup {
-                remote_addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
-                certificate: PeerCertificate::parse(certificate).expect("parse the certificate"),
-                payloads,
-                limits: SessionLimits::default(),
+            SessionOptions {
+                transfers: Some(TransferSetup {
+                    remote_addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
+                    certificate: PeerCertificate::parse(certificate)
+                        .expect("parse the certificate"),
+                    payloads,
+                    limits: SessionLimits::default(),
+                }),
+                ..SessionOptions::default()
             },
         );
         (session, events_rx, link_rx)
@@ -1501,17 +1365,23 @@ mod tests {
     ) {
         let (events, events_rx) = mpsc::channel(64);
         let (link_tx, link_rx) = mpsc::channel(8);
-        let (session, probe) = DeviceSession::start_with_probe(
+        let probe = Arc::new(AtomicUsize::new(0));
+        let session = DeviceSession::start_with_options(
             peer_identity(),
             LinkHandle::from_channel(peer_id(), link_tx),
             Arc::new(registry()),
             desktop.desktop(),
             events,
-            TransferSetup {
-                remote_addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
-                certificate: PeerCertificate::parse(certificate).expect("parse the certificate"),
-                payloads,
-                limits: SessionLimits::default(),
+            SessionOptions {
+                transfers: Some(TransferSetup {
+                    remote_addr: SocketAddr::from(([127, 0, 0, 1], 1716)),
+                    certificate: PeerCertificate::parse(certificate)
+                        .expect("parse the certificate"),
+                    payloads,
+                    limits: SessionLimits::default(),
+                }),
+                connect_probe: Some(Arc::clone(&probe)),
+                ..SessionOptions::default()
             },
         );
         (session, events_rx, link_rx, probe)

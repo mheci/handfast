@@ -22,7 +22,7 @@ pub mod update;
 pub mod winui;
 
 mod daemon;
-mod gui_cache;
+mod daemon_state;
 mod identity;
 mod limits;
 mod pairing;

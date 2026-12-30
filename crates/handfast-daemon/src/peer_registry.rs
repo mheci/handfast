@@ -250,18 +250,22 @@ impl PeerRegistry {
         (token, cancel_rx, decision_rx)
     }
 
-    pub(crate) fn cancel_prompt(&mut self, device_id: &DeviceId) {
-        let remove_slot = if let Some(slot) = self.slots.get_mut(device_id) {
-            if let Some(prompt) = slot.prompt.take() {
+    pub(crate) fn cancel_prompt(&mut self, device_id: &DeviceId) -> bool {
+        let (cancelled, remove_slot) = if let Some(slot) = self.slots.get_mut(device_id) {
+            let cancelled = if let Some(prompt) = slot.prompt.take() {
                 let _ = prompt.cancel.send(());
-            }
-            slot.is_empty()
+                true
+            } else {
+                false
+            };
+            (cancelled, slot.is_empty())
         } else {
-            false
+            (false, false)
         };
         if remove_slot {
             self.slots.remove(device_id);
         }
+        cancelled
     }
 
     pub(crate) fn take_prompt(&mut self, device_id: &DeviceId, token: u64) -> bool {
