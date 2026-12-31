@@ -233,14 +233,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-      - uses: DeterminateSystems/magic-nix-cache-action@7a757cab7ee1211f45fdf169aa82f04b7296e697 # main
+      - name: Configure Cachix binary cache (handfast)
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
-          use-flakehub: false
+          name: handfast
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          skipPush: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - run: nix flake lock
       - run: nix flake check --no-update-lock-file --print-build-logs
       - run: |
-          nix build .#handfast --no-update-lock-file --print-build-logs
-          ./result/bin/handfast --version
+          nix build .#handfast --no-update-lock-file --print-build-logs -o result-handfast
+          ./result-handfast/bin/handfast --version
+          nix build .#devShells.x86_64-linux.default --no-update-lock-file --print-build-logs -o result-devshell
+      - name: Push built outputs to handfast.cachix.org and verify signed narinfo
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          handfast_path="$(readlink -f result-handfast)"
+          devshell_path="$(readlink -f result-devshell)"
+          cachix push handfast "$handfast_path" "$devshell_path"
+          store_hash="$(basename "$handfast_path" | cut -d- -f1)"
+          narinfo="$(curl -fsS "https://handfast.cachix.org/${store_hash}.narinfo")"
+          echo "=== Verified https://handfast.cachix.org/${store_hash}.narinfo ==="
+          echo "$narinfo"
+          echo "$narinfo" | grep -q "^Sig: handfast.cachix.org-1:"
 
   testkit-self-test:
     name: testkit self-test

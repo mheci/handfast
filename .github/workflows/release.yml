@@ -25,6 +25,8 @@ on:
         required: false
       WINDOWS_CERT_PASSWORD:
         required: false
+      CACHIX_AUTH_TOKEN:
+        required: false
 
 concurrency:
   group: release-${{ inputs.tag || github.ref }}
@@ -225,11 +227,24 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.tag || '' }}
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-      - uses: DeterminateSystems/magic-nix-cache-action@7a757cab7ee1211f45fdf169aa82f04b7296e697 # main
+      - name: Configure Cachix binary cache (handfast)
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
-          use-flakehub: false
+          name: handfast
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          skipPush: ${{ needs.version.outputs.should_publish != 'true' }}
       - run: nix flake check --print-build-logs
-      - run: nix build .#handfast --no-link --print-build-logs
+      - run: nix build .#handfast --print-build-logs -o result-handfast
+      - name: Push release package to handfast.cachix.org and verify signed narinfo
+        if: needs.version.outputs.should_publish == 'true'
+        run: |
+          handfast_path="$(readlink -f result-handfast)"
+          cachix push handfast "$handfast_path"
+          store_hash="$(basename "$handfast_path" | cut -d- -f1)"
+          narinfo="$(curl -fsS "https://handfast.cachix.org/${store_hash}.narinfo")"
+          echo "=== Verified https://handfast.cachix.org/${store_hash}.narinfo ==="
+          echo "$narinfo"
+          echo "$narinfo" | grep -q "^Sig: handfast.cachix.org-1:"
 
   windows:
     name: windows 11 (x64)

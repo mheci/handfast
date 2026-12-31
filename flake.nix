@@ -1,6 +1,15 @@
 {
   description = "Handfast — clean-room, Rust-native KDE Connect implementation for Linux and Windows";
 
+  nixConfig = {
+    extra-substituters = [
+      "https://handfast.cachix.org"
+    ];
+    extra-trusted-public-keys = [
+      "handfast.cachix.org-1:+WSm4WYHGJQgIobEehl75cQU1Sm5JMd9I8NKqCJu1fg="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
@@ -170,8 +179,12 @@
               to = 1764;
             } nixosEval.config.networking.firewall.allowedTCPPortRanges;
             assert nixosEval.config.systemd.user.services ? handfast;
+            assert builtins.elem "https://handfast.cachix.org" nixosEval.config.nix.settings.substituters;
+            assert builtins.elem
+              "handfast.cachix.org-1:+WSm4WYHGJQgIobEehl75cQU1Sm5JMd9I8NKqCJu1fg="
+              nixosEval.config.nix.settings.trusted-public-keys;
             pkgs.runCommand "handfast-nixos-module-eval" { } ''
-              echo "verified nixosModules.handfast firewall and systemd.user.services.handfast" > "$out"
+              echo "verified nixosModules.handfast firewall, Cachix settings, and systemd.user.services.handfast" > "$out"
             '';
 
           hm-module-eval =

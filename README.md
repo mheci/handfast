@@ -66,13 +66,24 @@ systemctl --user enable --now handfast
 
 ### NixOS and Nix Flakes (`x86_64-linux`, `aarch64-linux`)
 
-Run directly:
+Pre-built binaries for `handfast` and the default development shell are published to Cachix on every push to `main` and every release tag:
+
+- Cache URL: `https://handfast.cachix.org`
+- Public key: `handfast.cachix.org-1:+WSm4WYHGJQgIobEehl75cQU1Sm5JMd9I8NKqCJu1fg=`
+
+Subscribe with Cachix so Nix downloads pre-built binaries instead of compiling from source:
 
 ```sh
-nix run github:mheci/handfast
+cachix use handfast
 ```
 
-Or enable the NixOS module (`nixosModules.handfast`) or Home Manager module (`homeManagerModules.handfast`):
+Run directly with the flake's `nixConfig`:
+
+```sh
+nix run github:mheci/handfast --accept-flake-config
+```
+
+Or enable the NixOS module (`nixosModules.handfast`) or Home Manager module (`homeManagerModules.handfast`). Setting `services.handfast.useCachix = true` (the default) adds `https://handfast.cachix.org` and its public key to `nix.settings`:
 
 ```nix
 {
@@ -84,6 +95,7 @@ Or enable the NixOS module (`nixosModules.handfast`) or Home Manager module (`ho
     openFirewall = true;
     autostart = true;
     withDesktopTools = true;
+    useCachix = true;
   };
 }
 ```

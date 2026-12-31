@@ -48,9 +48,22 @@ in
       default = true;
       description = "Provide standard Wayland/X11 desktop integration binaries (wl-clipboard, xclip, xsel, libnotify, playerctl, wireplumber, xdotool, xdg-utils) on the user service PATH.";
     };
+
+    useCachix = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Configure Nix to pull pre-built Handfast binaries from https://handfast.cachix.org.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    nix.settings = lib.mkIf cfg.useCachix {
+      substituters = lib.mkAfter [ "https://handfast.cachix.org" ];
+      trusted-public-keys = lib.mkAfter [
+        "handfast.cachix.org-1:+WSm4WYHGJQgIobEehl75cQU1Sm5JMd9I8NKqCJu1fg="
+      ];
+    };
+
     environment.systemPackages = [ cfg.package ];
 
     networking.firewall = lib.mkIf cfg.openFirewall {

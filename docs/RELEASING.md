@@ -12,7 +12,7 @@ Releases are cut from a `v<MAJOR>.<MINOR>.<PATCH>` tag matching `[workspace.pack
 | Ubuntu 24.04 LTS, amd64 | `handfast_<version>_ubuntu24.04_amd64.deb` | `ubuntu-26.04` |
 | Fedora, x86_64 | `handfast-<version>-1.fedora.x86_64.rpm` | `fedora:latest` |
 | Arch Linux, x86_64 | `handfast-bin-<pkgver>-1-x86_64.pkg.tar.zst` | `archlinux:latest` |
-| NixOS / Nix Flakes (`x86_64-linux`, `aarch64-linux`) | Verified by `nix flake check` and `nix build .#handfast` | `ubuntu-latest` + Determinate Nix |
+| NixOS / Nix Flakes (`x86_64-linux`, `aarch64-linux`) | Verified by `nix flake check` and `nix build .#handfast`; published to `handfast.cachix.org` | `ubuntu-latest` + Determinate Nix + Cachix |
 | Windows 11, x64 | `handfast-<version>-x64.msi` | `windows-latest` |
 | Linux x86_64, portable | `handfast-x86_64-unknown-linux-gnu` | `rust:1.100-bookworm` |
 | Windows x64, portable (signed releases) | `handfast-x86_64-pc-windows-msvc.exe`, `handfast-x86_64-pc-windows-msvc-winui.zip` | `windows-latest` |
@@ -34,16 +34,17 @@ Dependency updates are managed by Mend Renovate (`renovate.json`) across Cargo, 
 3. Run `cargo run -p xtask -- check` (and `dotnet test` / `dotnet run --project ui/winui-tests/Handfast.WinUI.Tests.csproj -c Release -p:Platform=x64` on Windows).
 4. Commit and push to `main`. `auto-release.yml` will tag `v<version>` and trigger `release.yml` automatically (or push `git tag -a v<version> -m "Release v<version>" && git push origin v<version>`).
 
-## Windows code signing
+## Windows code signing and Cachix publishing
 
-The Windows job signs the executables, `handfast_daemon.dll`, and `.msi` with `signtool` (`SHA256`, DigiCert timestamp) and runs `signtool verify /pa /all` when both repository secrets are configured:
+The Windows job signs the executables, `handfast_daemon.dll`, and `.msi` with `signtool` (`SHA256`, DigiCert timestamp) and runs `signtool verify /pa /all` when both Windows signing secrets are configured. The Nix flake jobs push built store paths to `https://handfast.cachix.org` on `main` pushes and release tags when `CACHIX_AUTH_TOKEN` is configured:
 
 | Secret | Value |
 | --- | --- |
 | `WINDOWS_CERT_PFX_BASE64` | Single-line Base64 of a trusted code-signing PFX |
 | `WINDOWS_CERT_PASSWORD` | PFX password |
+| `CACHIX_AUTH_TOKEN` | Read/write auth token for the `handfast` Cachix cache |
 
-Without those secrets, the release still publishes an unsigned `.msi`, but skips Windows portable updater assets because `handfast update` refuses unsigned binaries.
+Without the Windows secrets, the release still publishes an unsigned `.msi`, but skips Windows portable updater assets because `handfast update` refuses unsigned binaries.
 
 ## Local package commands
 
