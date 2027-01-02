@@ -8,8 +8,8 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-handfast-desktop = { path = "../handfast-desktop", version = "0.5.1" }
-handfast-proto = { path = "../handfast-proto", version = "0.5.1" }
+handfast-desktop = { path = "../handfast-desktop", version = "0.5.2" }
+handfast-proto = { path = "../handfast-proto", version = "0.5.2" }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -7,6 +7,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.2] - 2027-01-02
+
+### Fixes & Performance
+
+- fix(deps): update rust crate thiserror to 2.0.32 (#351) (`eb771be`)
+- fix(deps): update cargo runtime minor and patch dependencies (#349) (`7da87a5`)
+- fix(deps): update cargo runtime minor and patch dependencies (#346) (`f03dbb8`)
+
+### Maintenance
+
+- chore(ci): update dependency rust to nightly-2027-01-02 (#352) (`21a7005`)
+- chore(ci): update taiki-e/install-action digest to 81b89d4 (#350) (`78872b4`)
+- chore(ci): update github actions and ci containers (#348) (`a0dd0e8`)
+- chore(ci): update github actions and ci containers (#347) (`3a5ee61`)
+- chore(nix): configure handfast.cachix.org binary cache (`ea8f6a9`)
+- chore(fuzz): update rust crate serde_json to 1.0.158 (#345) (`5533ba2`)
+- chore(ci): update github actions and ci containers (#344) (`9209d23`)
+
 ## [0.5.1] - 2026-12-30
 
 ### Fixed
